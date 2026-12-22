@@ -1,0 +1,108 @@
+{
+ "type": "json_schema",
+ "json_schema": {
+  "name": "record",
+  "strict": true,
+  "schema": {
+   "type": "object",
+   "properties": {
+    "description": {
+     "type": "string",
+     "minLength": 80
+    },
+    "woman_role": {
+     "type": "string",
+     "enum": [
+      "none",
+      "incidental",
+      "informative",
+      "the_view"
+     ]
+    },
+    "revealing": {
+     "type": "boolean"
+    },
+    "bare_parts": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "female_breasts",
+       "buttocks",
+       "genitals"
+      ]
+     },
+     "maxItems": 3
+    },
+    "genital_object": {
+     "type": "string",
+     "enum": [
+      "yes",
+      "unsure",
+      "no"
+     ]
+    },
+    "sexual_activity": {
+     "type": "boolean"
+    },
+    "meant_to_arouse": {
+     "type": "boolean"
+    },
+    "public_art": {
+     "type": "boolean"
+    },
+    "kpop": {
+     "type": "boolean"
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "photo",
+      "video_frame",
+      "app_or_web_page",
+      "desktop",
+      "game",
+      "map",
+      "document",
+      "drawing_or_render",
+      "image_grid",
+      "other"
+     ]
+    },
+    "tags": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "maxItems": 10
+    },
+    "title": {
+     "type": "string"
+    },
+    "app_or_site": {
+     "type": "string"
+    },
+    "location": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "description",
+    "woman_role",
+    "revealing",
+    "bare_parts",
+    "genital_object",
+    "sexual_activity",
+    "meant_to_arouse",
+    "public_art",
+    "kpop",
+    "kind",
+    "tags",
+    "title",
+    "app_or_site",
+    "location"
+   ],
+   "additionalProperties": false
+  }
+ }
+}

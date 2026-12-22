@@ -196,6 +196,12 @@ window.categorizerAPI = {
   getPipelineOverview: (root, scope = null) => invoke('get_pipeline_overview', { root, scope }),
   previewRules: root => invoke('preview_rules', { root }),
   applyRulesNow: root => invoke('apply_rules_now', { root }),
+  getRatingOverview: root => invoke('get_rating_overview', { root }),
+  setRatingsInUse: (root, inUse) => invoke('set_ratings_in_use', { root, inUse }),
+  refreshSearchIndex: root => invoke('refresh_search_index', { root }),
+  searchImages: (root, query) => invoke('search_images', { root, query }),
+  onSearchIndexProgress: callback => event.listen('search-index-progress', message => callback(message.payload)),
+  askAgainUnanswered: root => invoke('ask_again_unanswered', { root }),
 
   // The K-pop category's accounting and its learned titles. Adding or removing one puts it into
   // effect immediately (the rules are re-applied and saved) and returns the fresh overview.

@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use image::ExtendedColorType;
 
+use crate::records;
+
 /// Longest edge (px) the image is downscaled to before sending. Big enough to keep a title bar and
 /// road signs legible to the model, small enough to keep the request light.
 pub const MAX_EDGE: u32 = 1280;
@@ -30,15 +32,6 @@ pub const MAX_EDGE: u32 = 1280;
 /// that was never reconfigured.
 pub const RETRY_MAX_EDGE: u32 = 896;
 const JPEG_QUALITY: u8 = 82;
-
-/// Completion-token ceiling per description. Deliberately generous: modern local vision models
-/// (e.g. Gemma 4) are *reasoning* models that spend hundreds–thousands of tokens "thinking" in a
-/// separate `reasoning_content` channel BEFORE writing the answer into `content`. At the old value
-/// of 512, reasoning on a busy screenshot consumed the whole budget and the response was cut off
-/// (finish_reason: length) with an EMPTY `content` — which read to the app as "no text content" and
-/// failed the image. A ceiling only caps runaway generations; well-behaved ones stop early on their
-/// own, so raising it costs nothing on the common path while letting reasoning models finish.
-const MAX_COMPLETION_TOKENS: u32 = 4096;
 
 /// Idle TTL, in seconds, attached to every chat request this process sends — `0` sends none.
 ///
@@ -87,17 +80,6 @@ pub enum ModelState {
     /// residency — the OpenAI-compatible `/v1/models` lists every *downloaded* model regardless.
     Unknown,
 }
-
-/// The instruction that shapes every description. Bump `PROMPT_VERSION` in lib.rs when this changes
-/// so re-runs can be reasoned about. It deliberately asks the model to (a) read any window/app title
-/// bar text and (b) name any location, which is what makes the output useful for geo work.
-pub const DESCRIBE_PROMPT: &str = "You are describing an image so another AI can understand and find it later from your text alone, without ever seeing the picture. \
-First, read any application or browser/window title-bar text, tab title, or prominent on-screen UI caption, and quote it verbatim if present. \
-Then write a concise, factual description that covers: the kind of content (photo, screenshot, app, game, map, video still); \
-the location — name any country, region, city, road, or landmark that is either visible in the scene or stated in a title; \
-notable objects, on-screen text, and the activity or subject. \
-If the content indicates a geographic place, state that place explicitly on its own short line beginning 'Location:'. \
-Describe only what is actually visible or written. Use 3 to 6 sentences. Do not add commentary about being an AI.";
 
 /// Encodes bytes as standard (padded) base64. Kept dependency-free — it is a few lines and avoids
 /// pulling in a crate just for the data URL.
@@ -174,91 +156,69 @@ pub fn build_probe_agent() -> ureq::Agent {
         .build()
 }
 
-/// Describes one image via the endpoint, returning the model's trimmed prose.
+/// Asks for one image's structured record (`records`) — what the Describe pass uses.
 ///
-/// `api_key`, when `Some`, is sent as an `Authorization: Bearer <key>` header — LM Studio rejects
-/// every request with `invalid_api_key` when its "Require API token" auth is on and no token is
-/// supplied, so this is what makes the pass work against a token-protected server.
+/// `api_key`, when `Some`, is sent as an `Authorization: Bearer <key>` header — LM Studio rejects every
+/// request with `invalid_api_key` when its "Require API token" auth is on and no token is supplied.
+/// `max_edge` is [`MAX_EDGE`] normally, [`RETRY_MAX_EDGE`] for the one smaller retry after an image took
+/// the model server down.
 ///
-/// `max_edge` is the longest edge the picture is downscaled to: [`MAX_EDGE`] normally,
-/// [`RETRY_MAX_EDGE`] for the Describe pass's one smaller retry after an image took the model
-/// server down.
-pub fn describe_image(
+/// It replaced a free-prose request, and three things about it were measured on 2026-12-22 (`records`,
+/// module doc): the answer is held to `records::SCHEMA`, without which this model refuses about a third of explicit
+/// images; reasoning is off, which these models otherwise spend the token budget on; and the server
+/// answering with nothing usable is a `Reply`, not an error, so it is recorded instead of retried every
+/// night.
+pub fn catalogue_image(
     agent: &ureq::Agent,
     endpoint: &str,
     model: &str,
     api_key: Option<&str>,
-    prompt: &str,
     path: &Path,
     max_edge: u32,
-) -> Result<String, String> {
+) -> Result<records::Reply, String> {
+    const SCHEMA_SLOT: &str = "@record-schema@";
     let data_url = image_to_jpeg_data_url(path, max_edge)?;
-
     let body = with_idle_ttl(serde_json::json!({
         "model": model,
         "messages": [{
             "role": "user",
             "content": [
-                { "type": "text", "text": prompt },
+                { "type": "text", "text": records::prompt() },
                 { "type": "image_url", "image_url": { "url": data_url } }
             ]
         }],
-        "max_tokens": MAX_COMPLETION_TOKENS,
-        "temperature": 0.2,
+        "max_tokens": records::MAX_COMPLETION_TOKENS,
+        "temperature": 0,
+        "reasoning_effort": "none",
+        "response_format": SCHEMA_SLOT,
         "stream": false
     }));
-    let body_str = serde_json::to_string(&body).map_err(|e| format!("Failed to build request: {e}"))?;
+    // Spliced in as text: a `Value` would sort the fields, and the model answers in schema order.
+    let body = serde_json::to_string(&body)
+        .map_err(|e| format!("Failed to build request: {e}"))?
+        .replacen(&format!("\"{SCHEMA_SLOT}\""), records::SCHEMA, 1);
 
     let mut request = agent.post(endpoint).set("Content-Type", "application/json");
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         request = request.set("Authorization", &format!("Bearer {key}"));
     }
-
-    let response = match request.send_string(&body_str) {
+    let response = match request.send_string(&body) {
         Ok(response) => response,
-        // Surface the server's own error body (LM Studio's is explicit, e.g. "An LM Studio API
-        // token is required…" or "no model loaded") instead of a bare status code, so the failure
-        // is actionable in the UI toast rather than a mystery.
         Err(ureq::Error::Status(code, response)) => return Err(status_error(endpoint, code, response)),
         Err(error) => return Err(format!("Vision request to {endpoint} failed: {error}")),
     };
-
-    let response_text = response
-        .into_string()
-        .map_err(|e| format!("Failed to read vision response: {e}"))?;
+    let text = response.into_string().map_err(|e| format!("Failed to read vision response: {e}"))?;
     let json: serde_json::Value =
-        serde_json::from_str(&response_text).map_err(|e| format!("Vision response was not JSON: {e}"))?;
-
-    let choice = &json["choices"][0];
-    let content = choice["message"]["content"].as_str().map(str::trim).unwrap_or("");
-    if !content.is_empty() {
-        return Ok(content.to_string());
+        serde_json::from_str(&text).map_err(|e| format!("Vision response was not JSON: {e}"))?;
+    match json["choices"].get(0) {
+        Some(choice) => Ok(records::parse_reply(choice)),
+        // LM Studio answers some failures with 200 and an `error` body: the server's trouble, not an
+        // answer about the picture.
+        None => Err(format!(
+            "The endpoint answered without a result: {}",
+            text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect::<String>()
+        )),
     }
-
-    // Empty `content`. The dominant cause with local reasoning models: the model spent the whole
-    // token budget in its `reasoning_content` channel and got cut off (finish_reason: length) before
-    // emitting an answer. Diagnose it specifically so the toast is actionable instead of a raw JSON
-    // dump — this is exactly what made Gemma-4 "error with no useful output".
-    let finish = choice["finish_reason"].as_str().unwrap_or("unknown");
-    let reasoned = choice["message"]["reasoning_content"].as_str().map(|s| !s.trim().is_empty()).unwrap_or(false);
-    if reasoned && finish == "length" {
-        return Err(format!(
-            "The model used its entire {MAX_COMPLETION_TOKENS}-token budget on internal reasoning and \
-             never wrote a description (finish_reason: length). This is a 'thinking' model that ran \
-             out of room — use a vision model that answers without a long reasoning phase."
-        ));
-    }
-    if reasoned {
-        return Err(format!(
-            "The model produced only internal reasoning and no description (finish_reason: {finish}). \
-             It may not actually support image input in this configuration."
-        ));
-    }
-    let preview: String = response_text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
-    Err(format!(
-        "The model returned an empty description (finish_reason: {finish}) — it likely can't read \
-         images. Pick a vision-capable model. Raw response: {preview}"
-    ))
 }
 
 /// Sends a text-only chat completion and returns the model's trimmed reply.
@@ -432,7 +392,7 @@ mod tests {
     // empty-content diagnosis — against an actual model. Set ICAT_LIVE_ENDPOINT, ICAT_LIVE_MODEL,
     // ICAT_TEST_TITLE_IMAGE (and ICAT_LIVE_TOKEN if the server needs one) to run it; otherwise skips.
     #[test]
-    fn describe_image_hits_live_endpoint() {
+    fn catalogue_image_hits_live_endpoint() {
         let (Ok(endpoint), Ok(model), Ok(image)) = (
             std::env::var("ICAT_LIVE_ENDPOINT"),
             std::env::var("ICAT_LIVE_MODEL"),
@@ -443,12 +403,13 @@ mod tests {
         };
         let token = std::env::var("ICAT_LIVE_TOKEN").ok();
         let agent = build_agent();
-        let result = describe_image(&agent, &endpoint, &model, token.as_deref(), DESCRIBE_PROMPT, std::path::Path::new(&image), MAX_EDGE);
+        let result = catalogue_image(&agent, &endpoint, &model, token.as_deref(), std::path::Path::new(&image), MAX_EDGE);
         match result {
-            Ok(text) => {
-                eprintln!("LIVE DESCRIBE OK ({} chars):\n{text}", text.len());
-                assert!(!text.trim().is_empty(), "description must not be empty");
+            Ok(records::Reply::Record(record)) => {
+                eprintln!("LIVE DESCRIBE OK ({} chars), rated {:?}", record.description.len(), records::rate(&record.facts));
+                assert!(!record.description.trim().is_empty(), "description must not be empty");
             }
+            Ok(other) => panic!("live describe gave no record: {other:?}"),
             Err(error) => panic!("live describe failed: {error}"),
         }
     }
@@ -509,6 +470,55 @@ mod tests {
         assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
         assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    /// The whole request over a real socket: the schema arrives with its fields in the order written
+    /// (the model answers in that order), and the reply comes back as a record.
+    #[test]
+    fn the_request_carries_the_schema_in_order_and_reads_the_record_back() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("icat-catalogue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("one.png");
+        image::RgbImage::from_pixel(64, 48, image::Rgb([90u8, 90, 90])).save(&path).expect("write test image");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut seen = Vec::new();
+            let mut buffer = [0u8; 65536];
+            loop {
+                let read = socket.read(&mut buffer).expect("read");
+                seen.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&seen);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse().unwrap()))
+                        .expect("a length");
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+            }
+            let record = r#"{"description":"A grey field.","woman_role":"none","revealing":false,"bare_parts":[],"genital_object":"no","sexual_activity":false,"meant_to_arouse":false,"public_art":false,"kpop":false,"kind":"other","tags":["grey"],"title":"","app_or_site":"","location":""}"#;
+            let reply = serde_json::json!({ "choices": [{ "message": { "content": record }, "finish_reason": "stop" }] }).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).expect("reply");
+            String::from_utf8_lossy(&seen).into_owned()
+        });
+
+        let reply = catalogue_image(&build_agent(), &endpoint, "stub", None, &path, MAX_EDGE).expect("an answer");
+        let records::Reply::Record(record) = reply else { panic!("expected a record, got {reply:?}") };
+        assert_eq!(record.description, "A grey field.");
+
+        let sent = server.join().expect("server");
+        let body: serde_json::Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).expect("valid JSON sent");
+        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert_eq!(body["reasoning_effort"], "none");
+        let schema = &sent[sent.find("\"json_schema\"").expect("schema sent")..];
+        assert!(schema.find("\"description\"").unwrap() < schema.find("\"woman_role\"").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Decodes standard padded base64 — the inverse of `base64_encode`, for tests only.

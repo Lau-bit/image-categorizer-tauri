@@ -30,4 +30,6 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 ort = { version = "2.0.0-rc.9", features = ["ndarray"] }
 ndarray = "0.17"
 ureq = "2"
+# The per-image records database (`records.rs`).
+rusqlite = { version = "0.37", features = ["bundled"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }

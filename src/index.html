@@ -175,12 +175,15 @@
             </span>
           </div>
           <div class="top-actions">
-            <input id="search-input" class="search-input" type="search" placeholder="Search images">
+            <input id="search-input" class="search-input" type="search" placeholder="Search images — what they show, titles, text"
+              title="Every word has to match, anywhere: description, title, tags, place, filename or text on screen.&#10;&quot;exact phrase&quot; · -without · title: tag: place: text: name: · rating:nudity">
             <select id="sort-select" class="sort-select" title="Sort images">
+              <option value="relevance">Best match</option>
               <option value="newest">Newest</option>
               <option value="name">Name</option>
               <option value="size">Size</option>
             </select>
+            <span class="search-note hidden" id="search-note" role="status"></span>
             <div class="analysis-controls" id="analysis-controls">
               <span class="analysis-label">Analyze:</span>
               <label class="analysis-type-check" title="Run OCR text analysis, classifying images as Low Text / High Text">
@@ -532,6 +535,10 @@
           <div class="pipe-totals" id="pipe-totals"></div>
 
           <div class="pipe-cards">
+            <div class="pipe-card pipe-card-wide">
+              <h2>Content rating</h2>
+              <div id="pipe-rating"></div>
+            </div>
             <div class="pipe-card">
               <h2>Classification rules</h2>
               <div id="pipe-rules"></div>

@@ -39,6 +39,8 @@ pub fn default_secs_per_item(pass: &str) -> f64 {
         "chunk" => 0.023,
         "ocr" | "text" => 0.085,
         "nsfw" => 0.12,
+        // Measured 2026-12-22 over 915 images, four at a time: 38 a minute.
+        "records" => 1.6,
         _ => 0.1,
     }
 }

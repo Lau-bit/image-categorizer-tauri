@@ -152,6 +152,7 @@ const els = {
   pipeAsOf: document.getElementById('pipe-asof'),
   pipeSteps: document.getElementById('pipe-steps'),
   pipeTotals: document.getElementById('pipe-totals'),
+  pipeRating: document.getElementById('pipe-rating'),
   pipeRules: document.getElementById('pipe-rules'),
   pipeKpopReasons: document.getElementById('pipe-kpop-reasons'),
   pipeKpopLearned: document.getElementById('pipe-kpop-learned'),
@@ -234,6 +235,7 @@ const els = {
   sidebarToggle: document.getElementById('sidebar-toggle'),
   mainDropTarget: document.getElementById('main-drop-target'),
   searchInput: document.getElementById('search-input'),
+  searchNote: document.getElementById('search-note'),
   statusMessage: document.getElementById('status-message'),
   statusDismiss: document.getElementById('status-dismiss'),
   sortSelect: document.getElementById('sort-select'),
@@ -917,11 +919,23 @@ function visibleImages() {
     images = images.filter(image => !image.category);
   } else if (state.currentView === 'category') {
     images = images.filter(image => image.category === state.currentCategory);
+  } else if (state.currentView === 'imageSet') {
+    const { rating, hashes } = state.imageSet;
+    images = images.filter(image => (hashes ? hashes.has(image.hash) : image.rating === rating));
   }
 
   const query = state.search.trim().toLowerCase();
   if (query) {
-    images = images.filter(image => `${image.name} ${image.relativePath}`.toLowerCase().includes(query));
+    // The index has the words; a plain substring of the filename still counts too, because part of a
+    // timestamp ("0720_0813") is not the beginning of any word. Until the first answer for these words
+    // arrives, that substring is all there is to go by.
+    const found = state.found?.query === query ? state.found.rank : null;
+    images = images.filter(image => found?.has(image.hash)
+      || `${image.name} ${image.relativePath}`.toLowerCase().includes(query));
+    if (found && state.sort === 'relevance') {
+      const rank = image => found.get(image.hash)?.rank ?? Infinity;
+      return [...images].sort((a, b) => rank(a) - rank(b) || b.modifiedMs - a.modifiedMs);
+    }
   }
 
   images = [...images];
@@ -1144,6 +1158,8 @@ function renderHeader() {
     els.viewTitle.textContent = 'Analysis';
   } else if (state.currentView === 'geoSet') {
     els.viewTitle.textContent = state.geoSetTitle || 'Country Set';
+  } else if (state.currentView === 'imageSet') {
+    els.viewTitle.textContent = state.imageSet.title;
   } else {
     els.viewTitle.textContent = state.currentCategory || 'Category';
   }
@@ -1173,8 +1189,24 @@ function percent(value) {
   return `${Math.round(Number(value) * 100)}%`;
 }
 
+const RATING_LABELS = {
+  safe: 'Safe',
+  suggestive: 'Suggestive',
+  nudity: 'Nudity',
+  explicit: 'Explicit',
+  unsure: 'Unsure',
+  refused: 'Possible refusal',
+};
+
 function analysisSummary(image) {
   const lines = [];
+  const snippet = state.search.trim() && state.found?.rank.get(image.hash)?.snippet;
+  if (snippet) lines.push(snippet);
+  if (image.rating) {
+    lines.push(image.rating === 'refused'
+      ? 'Rating: none — the model may have refused this image'
+      : `Rating: ${RATING_LABELS[image.rating]}`);
+  }
   if (image.nsfwScore != null) {
     const threshold = state.library?.nsfwScoreThreshold ?? 0.45;
     const suggestiveThreshold = state.library?.suggestiveScoreThreshold ?? 0.5;
@@ -1253,8 +1285,10 @@ function buildImageCard(image) {
   const badge = classifiedBy === 'manual' ? ' · manual'
     : (classifiedBy === 'auto' || classifiedBy?.startsWith('auto-')) ? ' · auto'
     : '';
-  const nsfwBadge = image.nsfwScore != null
-    ? ` · ${Math.round(image.nsfwScore * 100)}% explicit`
+  // The rating once there is one: NudeNet's percentage beside it would be a second opinion that no
+  // longer decides anything.
+  const nsfwBadge = image.rating ? ` · ${image.rating === 'refused' ? '⚠ possible refusal' : RATING_LABELS[image.rating]}`
+    : image.nsfwScore != null ? ` · ${Math.round(image.nsfwScore * 100)}% explicit`
     : '';
   card.querySelector('.file-meta').textContent =
     `${formatDate(image.modifiedMs)} · ${formatBytes(image.size)}${folderText}${nsfwBadge}${badge}`;
@@ -1336,6 +1370,57 @@ function onGridScroll() {
     if (window_.startIndex === state.virtualStart && window_.endIndex === state.virtualEnd) return;
     renderVirtualWindow(images, window_);
   });
+}
+
+function setSort(sort) {
+  state.sort = sort;
+  els.sortSelect.value = sort;
+}
+
+const SEARCH_DELAY_MS = 180;
+
+function queueSearch() {
+  clearTimeout(state.searchTimer);
+  if (!state.search.trim()) {
+    state.found = null;
+    renderSearchNote();
+    return;
+  }
+  state.searchTimer = setTimeout(() => void runSearch(), SEARCH_DELAY_MS);
+}
+
+async function runSearch() {
+  const root = state.library?.root;
+  const query = state.search.trim().toLowerCase();
+  if (!root || !query) return;
+  try {
+    // Asked first so the answer below is never the only one: when the index is behind, its finish
+    // (`onSearchIndexProgress`) runs this search again.
+    state.indexing = await window.categorizerAPI.refreshSearchIndex(root) ? (state.indexing || {}) : null;
+    const found = await window.categorizerAPI.searchImages(root, query);
+    if (state.search.trim().toLowerCase() !== query) return;   // typed on since
+    state.found = {
+      query,
+      loose: found.loose,
+      rank: new Map(found.hits.map((hit, rank) => [hit.hash, { rank, snippet: hit.snippet }])),
+    };
+  } catch (error) {
+    showToast(errorText(error));
+    return;
+  }
+  renderImages();
+  renderSearchNote();
+}
+
+function renderSearchNote() {
+  const notes = [];
+  if (state.found && state.search.trim()) {
+    notes.push(`${formatCount(visibleImages().length)} found`);
+    if (state.found.loose) notes.push('none has every word');
+  }
+  if (state.indexing?.total) notes.push(`indexing ${formatCount(state.indexing.done)} of ${formatCount(state.indexing.total)}`);
+  els.searchNote.textContent = notes.join(' · ');
+  els.searchNote.classList.toggle('hidden', !notes.length);
 }
 
 function renderImages() {
@@ -1465,6 +1550,8 @@ async function refreshAll() {
   // Geo is a read of three small sidecars, so the sidebar tally can be filled in without making
   // the scan wait on it.
   if (state.library) void loadGeoSummaryOnly();
+  // So the first search finds the index ready rather than starting it.
+  if (state.library) void window.categorizerAPI.refreshSearchIndex(state.library.root).catch(() => {});
   // A rescan rewrote the very records the scheduled queue is counted from, so its numbers are now
   // one scan out of date — including the moment a Rescan is what clears the last of the backlog.
   void loadAutoRefreshQueue();
@@ -1490,6 +1577,17 @@ function selectUnclassified() {
   pushNavEntry(navEntry('unclassified'));
   state.currentView = 'unclassified';
   state.currentCategory = null;
+  render();
+}
+
+// Images picked out by the Content rating card: one rating, or the images one move would take. Reached
+// only from there (and by Back / Forward), so it has no sidebar entry.
+function selectImageSet(imageSet) {
+  cancelPointerDrag();
+  pushNavEntry(navEntry('imageSet', { imageSet }));
+  state.currentView = 'imageSet';
+  state.currentCategory = null;
+  state.imageSet = imageSet;
   render();
 }
 
@@ -1522,12 +1620,13 @@ function navEntry(view, extra = {}) {
     category: extra.category ?? null,
     geoSetId: extra.geoSetId ?? null,
     geoSetTitle: extra.geoSetTitle ?? null,
+    imageSet: extra.imageSet ?? null,
     scroll: { main: 0, geo: 0, geoSets: 0 },
   };
 }
 
 function navKey(entry) {
-  return `${entry.view}|${entry.category || ''}|${entry.geoSetId || ''}`;
+  return `${entry.view}|${entry.category || ''}|${entry.geoSetId || ''}|${entry.imageSet?.title || ''}`;
 }
 
 function currentNavEntry() {
@@ -1544,6 +1643,7 @@ function navEntryLabel(entry) {
   if (entry.view === 'dashboard') return 'Dashboard';
   if (entry.view === 'analysis') return 'Analysis';
   if (entry.view === 'geoSet') return entry.geoSetTitle || 'country set';
+  if (entry.view === 'imageSet') return entry.imageSet.title;
   return entry.category || 'category';
 }
 
@@ -1678,6 +1778,7 @@ async function applyNavEntry(entry) {
 
     state.currentView = entry.view;
     state.currentCategory = entry.view === 'category' ? entry.category : null;
+    if (entry.view === 'imageSet') state.imageSet = entry.imageSet;
     if (entry.view === 'geoSet') {
       state.geoSetImages = images;
       state.geoSetTitle = entry.geoSetTitle;
@@ -3460,20 +3561,14 @@ function newImageCount(types) {
 }
 
 // Describe's number is measured against the library as it stands right now, and the passes queued
-// ahead of it change what it will see by the time it runs: Explicit scores the images Describe
-// refuses to look at unscored, and Video Dedup rebuilds the plan deciding which frames are sampled.
+// ahead of it change what it will see by the time it runs: Video Dedup rebuilds the plan deciding
+// which frames of a video come last.
 // Saying so is the difference between a number that looks wrong later and one that was honest.
 function pendingCountCaveat(types) {
   const pending = state.library?.pending;
   if (!pending || !types.includes('vision')) return '';
   const notes = [];
-  const unscored = pending.visionSkippedUnscored || 0;
-  if (unscored > 0) {
-    notes.push(types.includes('nsfw')
-      ? `${formatCount(unscored)} more unlock once Explicit has scored them`
-      : `${formatCount(unscored)} stay out until Explicit is run`);
-  }
-  if (types.includes('chunk')) notes.push('Video Dedup rebuilds the sample plan first');
+  if (types.includes('chunk')) notes.push('Video Dedup rebuilds the sample plan first, which changes the order');
   if (!notes.length) return '';
   return ` Describe's ${formatCount(newImageCount(['vision']))} is a snapshot — ${notes.join('; ')}.`;
 }
@@ -3520,10 +3615,7 @@ function renderAnalysisPending() {
   ];
   if (types.includes('vision')) {
     lines.push(
-      `Describe skips: ${formatCount(pending.visionSkippedUnscored)} not yet Explicit-analyzed, `
-      + `${formatCount(pending.visionSkippedExplicit)} explicit, `
-      + `${formatCount(pending.visionSkippedVideo)} deduped video frames, `
-      + `${formatCount(pending.visionSkippedCategory)} in omitted categories, `
+      `Describe skips: ${formatCount(pending.visionSkippedCategory)} in omitted categories, `
       + `${formatCount(pending.visionSkippedQuarantined)} set aside for crashing the model server`,
     );
   }
@@ -4090,8 +4182,25 @@ function installEvents() {
   els.cancelAnalysisButton.addEventListener('click', cancelCurrentAnalysis);
   els.openFolderButton.addEventListener('click', openCurrentRootFolder);
   els.searchInput.addEventListener('input', () => {
+    const wasSearching = Boolean(state.search.trim());
     state.search = els.searchInput.value;
+    const searching = Boolean(state.search.trim());
+    // Best match is what a search is for, and means nothing without one — so it comes and goes with
+    // the words, unless another order is picked while they are there.
+    if (searching && !wasSearching) {
+      state.sortBeforeSearch = state.sort;
+      setSort('relevance');
+    } else if (!searching && wasSearching && state.sort === 'relevance') {
+      setSort(state.sortBeforeSearch || 'newest');
+    }
     renderImages();
+    queueSearch();
+  });
+  window.categorizerAPI.onSearchIndexProgress(progress => {
+    if (progress.error) showToast(`Search index: ${progress.error}`);
+    state.indexing = progress.finished ? null : progress;
+    renderSearchNote();
+    if (progress.finished && state.search.trim()) void runSearch();
   });
   els.sortSelect.addEventListener('change', () => {
     state.sort = els.sortSelect.value;
@@ -4378,7 +4487,7 @@ function installAutoRunBanner() {
 // The ones the app creates and maintains itself (`ensure_analysis_categories` in lib.rs, and K-pop
 // from the title rule in `kpop.rs`). Every other category in the library is one the user typed,
 // which is the whole distinction the "Categories you made yourself" card exists to draw.
-const BUILT_IN_CATEGORIES = new Set(['Explicit', 'Suggestive', 'Mosaic', 'Low Text', 'High Text', 'K-pop']);
+const BUILT_IN_CATEGORIES = new Set(['Explicit', 'Nudity', 'Suggestive', 'Mosaic', 'Low Text', 'High Text', 'K-pop']);
 
 // `classified_by` as the backend stamps it. `auto` is the text pass, `auto-nsfw` the explicit one,
 // `auto-suggestive` its milder threshold, `auto-mosaic` the description rule, `auto-kpop` the
@@ -4390,6 +4499,7 @@ const CLASSIFIER_LABELS = {
   auto: 'Text pass',
   'auto-nsfw': 'Explicit pass',
   'auto-suggestive': 'Suggestive rule',
+  'auto-rating': 'Content rating',
   'auto-mosaic': 'Mosaic rule',
   'auto-ui': 'App/web UI rule',
   'auto-kpop': 'K-pop title rule',
@@ -4867,16 +4977,11 @@ function renderDashboardCoverage(stats) {
 
   const skips = state.library?.pending;
   if (skips) {
-    const skipped = (skips.visionSkippedVideo || 0) + (skips.visionSkippedExplicit || 0)
-      + (skips.visionSkippedCategory || 0) + (skips.visionSkippedUnscored || 0)
-      + (skips.visionSkippedQuarantined || 0);
+    const skipped = (skips.visionSkippedCategory || 0) + (skips.visionSkippedQuarantined || 0);
     if (skipped > 0) {
       container.append(dashCaption(
         `Describe leaves ${formatCount(skipped)} images alone on purpose: `
-        + `${formatCount(skips.visionSkippedVideo)} duplicate video frames, `
         + `${formatCount(skips.visionSkippedCategory)} in omitted categories, `
-        + `${formatCount(skips.visionSkippedExplicit)} explicit, `
-        + `${formatCount(skips.visionSkippedUnscored)} not yet scored, `
         + `${formatCount(skips.visionSkippedQuarantined)} set aside for crashing the model server. `
         + 'They are not counted above.'));
     }
@@ -5226,13 +5331,15 @@ async function loadPipeline() {
   state.pipeError = null;
   renderPipeline();
   try {
-    const [pipeline, kpop] = await Promise.all([
+    const [pipeline, kpop, rating] = await Promise.all([
       window.categorizerAPI.getPipelineOverview(root, currentPipeScope()),
       window.categorizerAPI.getKpopOverview(root),
+      window.categorizerAPI.getRatingOverview(root),
     ]);
     if (token !== state.pipeToken) return;
     state.pipeline = pipeline;
     state.kpop = kpop;
+    state.rating = rating;
   } catch (error) {
     if (token !== state.pipeToken) return;
     state.pipeError = errorText(error);
@@ -5290,6 +5397,7 @@ function renderPipeline() {
     els.pipeAsOf.textContent = state.pipeLoading ? 'Counting…' : '';
     els.pipeSteps.replaceChildren(pipeElement('p', 'pipe-note', state.library ? 'Counting…' : 'Choose a root folder first.'));
     els.pipeTotals.replaceChildren();
+    els.pipeRating.replaceChildren();
     els.pipeRules.replaceChildren();
     els.pipeKpopReasons.replaceChildren();
     els.pipeKpopLearned.replaceChildren();
@@ -5304,6 +5412,7 @@ function renderPipeline() {
 
   els.pipeSteps.replaceChildren(...pipeline.steps.map(renderPipeStep), renderRulesStep(pipeline.rules));
   renderPipeTotals(pipeline);
+  renderPipeRating(state.rating);
   renderPipeRules(pipeline.rules);
   renderKpopReasons(state.kpop);
   renderKpopLearned(state.kpop);
@@ -5443,6 +5552,86 @@ function categoryName(name) {
   return name == null ? 'Unclassified' : name;
 }
 
+function renderPipeRating(rating) {
+  if (!rating) {
+    els.pipeRating.replaceChildren(pipeElement('p', 'pipe-note', state.pipeLoading ? 'Counting…' : 'Not counted yet.'));
+    return;
+  }
+  const parts = [];
+  const rated = Object.values(rating.counts).reduce((sum, count) => sum + count, 0);
+  parts.push(pipeElement('p', 'pipe-note', rated
+    ? `${formatCount(rated)} of ${formatCount(rating.images)} images rated. Click a rating to see its images.`
+    : 'No image has a content rating yet. Describe writes them, likely explicit images first.'));
+
+  const chips = pipeElement('div', 'rating-chips');
+  for (const [key, label] of Object.entries(RATING_LABELS)) {
+    const count = rating.counts[key] || 0;
+    if (key === 'refused' && !count) continue;
+    const chip = pipeElement('button', 'rating-chip');
+    chip.type = 'button';
+    chip.disabled = !count;
+    chip.append(pipeElement('span', null, key === 'refused' ? `⚠ ${label}` : label), pipeElement('strong', null, formatCount(count)));
+    chip.addEventListener('click', () => selectImageSet({ title: `Rated ${label}`, rating: key }));
+    chips.append(chip);
+  }
+  parts.push(chips);
+
+  // Refusals are named by model, because the remedy is a different one: asking the same model again
+  // gets the same answer.
+  if (rating.refused.length || rating.blank.length) {
+    const box = pipeElement('div', 'rating-refusals');
+    for (const entry of rating.refused) {
+      box.append(pipeElement('div', null, `⚠ ${entry.model} may have refused ${imageCountLabel(entry.count)}. Latest: “${entry.example}”`));
+    }
+    for (const entry of rating.blank) {
+      box.append(pipeElement('div', null, `${entry.model} gave no usable answer for ${imageCountLabel(entry.count)}. Latest: ${entry.example}`));
+    }
+    box.append(pipeElement('div', 'pipe-note', 'None of these count as Safe; they stay in the category they had. To try again, pick another model in Settings first if it was a refusal.'));
+    const again = pipeElement('button', 'button compact', 'Ask again next run');
+    again.type = 'button';
+    again.disabled = state.analyzing || state.rulesBusy;
+    again.addEventListener('click', () => void askAgainUnanswered());
+    box.append(again);
+    parts.push(box);
+  }
+
+  const actions = pipeElement('div', 'rating-actions');
+  if (rating.inUse) {
+    parts.push(pipeElement('p', 'pipe-note', 'Ratings decide Explicit, Nudity and Suggestive. Images without one still go by NudeNet.'));
+    const off = pipeElement('button', 'button compact ghost', state.rulesBusy ? 'Working…' : 'Go back to NudeNet');
+    off.type = 'button';
+    off.disabled = state.analyzing || state.rulesBusy;
+    off.addEventListener('click', () => void setRatingsInUse(false));
+    actions.append(off);
+  } else if (rated) {
+    parts.push(pipeElement('p', 'pipe-note', rating.preview.length
+      ? `Ratings are not in use yet. Using them would move ${imageCountLabel(rating.preview.length)} — click a line to look at them first:`
+      : 'Ratings are not in use yet. Using them would move nothing right now.'));
+    const groups = new Map();
+    for (const move of rating.preview) {
+      const path = `${categoryName(move.from)} → ${categoryName(move.to)}`;
+      if (!groups.has(path)) groups.set(path, new Set());
+      groups.get(path).add(move.hash);
+    }
+    const table = pipeElement('div', 'pipe-move-table');
+    for (const [path, hashes] of [...groups].sort((a, b) => b[1].size - a[1].size)) {
+      const link = pipeElement('button', 'pipe-move-link', path);
+      link.type = 'button';
+      link.addEventListener('click', () => selectImageSet({ title: `Would move: ${path}`, hashes }));
+      table.append(pipeElement('span', 'pipe-move-count', formatCount(hashes.size)), link);
+    }
+    parts.push(table);
+    const on = pipeElement('button', 'button compact', state.rulesBusy ? 'Applying…' : 'Use content ratings');
+    on.type = 'button';
+    on.disabled = state.analyzing || state.rulesBusy;
+    on.title = 'From then on, new ratings take effect as they are made. Images you sorted by hand never move, and you can go back.';
+    on.addEventListener('click', () => void setRatingsInUse(true));
+    actions.append(on);
+  }
+  if (actions.childElementCount) parts.push(actions);
+  els.pipeRating.replaceChildren(...parts);
+}
+
 function renderPipeRules(rules) {
   const library = state.library;
   const list = pipeElement('ol', 'pipe-rule-list');
@@ -5452,10 +5641,18 @@ function renderPipeRules(rules) {
   const area = Math.round((library?.ocrAreaThreshold ?? 0) * 100);
   for (const text of [
     'Anything you sorted by hand stays where you put it.',
-    `Explicit — the NudeNet score is ${nsfw}% or more.`,
+    ...(state.rating?.inUse ? [
+      'Explicit, then Nudity — the image\'s content rating says so.',
+    ] : []),
+    `Explicit — ${state.rating?.inUse ? 'not rated yet, or Unsure, and ' : ''}the NudeNet score is ${nsfw}% or more.`,
     'Mosaic — its description says it is made of smaller images: a grid, a collage, an image search, a feed of thumbnails.',
-    `Suggestive — a covered breast, buttocks or groin, or the explicit score, reaches ${suggestive}%.`,
-    'K-pop — would be Low Text, and its title, its description or a learned title says K-pop (see the K-pop cards).',
+    ...(state.rating?.inUse ? [
+      'K-pop — would otherwise be Low Text or Suggestive, and its title, its description, its record or a learned title says K-pop (see the K-pop cards).',
+      `Suggestive — the content rating says so; without a rating, NudeNet's covered score reaches ${suggestive}%.`,
+    ] : [
+      `Suggestive — a covered breast, buttocks or groin, or the explicit score, reaches ${suggestive}%.`,
+      'K-pop — would be Low Text, and its title, its description or a learned title says K-pop (see the K-pop cards).',
+    ]),
     `Low Text — at most ${words} words and ${area}% of the image covered by text, and its description does not call it an app or web page; otherwise High Text.`,
   ]) {
     list.append(pipeElement('li', null, text));
@@ -5489,6 +5686,7 @@ const KPOP_REASON_ROWS = [
   ['byTabStrip', 'K-pop tab + a music video on screen', 'Several tabs were open; one is K-pop and the description says the picture is a music video. Music-player tabs (Deezer, Spotify) never count.'],
   ['byLead', 'Description says K-pop', 'No usable title, but the description opens by naming K-pop or a K-pop act ("an album cover for the K-pop group…").'],
   ['bySameVideo', 'Same video as described K-pop frames', 'Describe samples ~10 frames per video; when they say K-pop, the video\'s other frames follow.'],
+  ['bySeen', 'The model saw K-pop', 'No title says so, but the image\'s record does. Counts only once content ratings decide categories.'],
   ['byNeighbour', 'Between two K-pop frames', 'No title of its own, captured within 2 minutes of K-pop frames on both sides.'],
   ['handSorted', 'Sorted by hand', 'You put these in K-pop yourself.'],
 ];
@@ -5624,8 +5822,8 @@ async function runAllPendingSteps() {
   const secs = steps.reduce((sum, step) => sum + step.pendingSecs, 0);
   const lines = steps.map(step => `${step.label}: ${formatCount(step.pending)} — ≈ ${formatDuration(step.pendingSecs)}`);
   if (!window.confirm(`Run every pending step in ${scopeLabel(scope)}, in order?\n\n${lines.join('\n')}\n\nAbout ${formatDuration(secs)} in all. You can stop part way.`)) return;
-  // Pipeline order is the backend's: Explicit before Describe (which skips unscored images), titles
-  // before Describe (which reads the sample plan they build).
+  // Pipeline order is the backend's: Explicit and titles before Describe, which takes what they found
+  // into account for its order.
   state.analysisQueue = steps.map(step => ({ type: step.key, force: false, scope }));
   setInteractionsLocked(true);
   await runNextInQueue();
@@ -5638,6 +5836,40 @@ async function refreshAfterCategoryChange(message) {
   render();
   setStatus(message);
   void loadPipeline();
+}
+
+async function setRatingsInUse(inUse) {
+  const root = state.library?.root;
+  if (!root || state.analyzing || state.rulesBusy) return;
+  state.rulesBusy = true;
+  renderPipeline();
+  try {
+    const diff = await window.categorizerAPI.setRatingsInUse(root, inUse);
+    state.rulesBusy = false;
+    await refreshAfterCategoryChange(`${inUse ? 'Content ratings in use' : 'Back to NudeNet'} — ${imageCountLabel(diff.changed)} moved`);
+    // The Text pass skips explicit images, so one that turns out not to be has no word count to file
+    // it by. Counting them takes seconds; without it they would sit in Unclassified until tonight.
+    if (diff.moves.some(move => move.to == null)) {
+      state.analysisQueue = [{ type: 'text', force: false, scope: { category: '' } }];
+      setInteractionsLocked(true);
+      await runNextInQueue();
+    }
+  } catch (error) {
+    state.rulesBusy = false;
+    showToast(errorText(error), { sticky: true });
+    renderPipeline();
+  }
+}
+
+async function askAgainUnanswered() {
+  const root = state.library?.root;
+  if (!root || state.analyzing) return;
+  try {
+    const count = await window.categorizerAPI.askAgainUnanswered(root);
+    await refreshAfterCategoryChange(`${imageCountLabel(count)} back in Describe's queue`);
+  } catch (error) {
+    showToast(errorText(error), { sticky: true });
+  }
 }
 
 async function applyRulesNow() {
@@ -5867,13 +6099,6 @@ function renderAutoQueueFolder(folder, passes) {
     const chip = document.createElement('span');
     chip.className = `auto-queue-chip${count ? '' : ' is-clear'}`;
     chip.textContent = `${AUTO_PASS_LABEL[pass] || pass} ${formatCount(count)}`;
-    if (pass === 'vision' && folder.visionUnlockable > 0) {
-      // Describe's count is a snapshot taken before scoring: an unscored image is invisible to it
-      // and becomes its work later in the very same run. "Describe 0" out of thousands reads as a
-      // bug until the number that went missing is on screen too.
-      chip.textContent += ` (+${formatCount(folder.visionUnlockable)} once scored)`;
-      chip.classList.remove('is-clear');
-    }
     chips.append(chip);
   }
   body.append(chips);

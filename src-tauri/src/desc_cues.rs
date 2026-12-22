@@ -329,10 +329,20 @@ pub fn refresh<'a>(root: &Path, described: impl IntoIterator<Item = (&'a str, u3
 
     let desc_dir = root.join(crate::VISION_DESC_DIR_NAME);
     let mut map: CueMap = (*current).clone();
+    // An image described before records existed keeps the reading it was filed by. The K-pop, Mosaic
+    // and app-page rules were tuned on that prose, and the newer descriptions word things differently:
+    // over 572 images described both ways, re-reading would have flipped those rules on 45 — categories
+    // changing because of a rewrite, with nothing about the picture having changed.
+    let originals = crate::records::originals(root, stale.iter().map(|(hash, _)| *hash));
     for (hash, chars) in stale {
         // A record that claims a description with no file behind it gets an empty entry, so it is
         // not looked for again on every save.
-        let mut cue = read_description(&desc_dir, hash).map(|text| parse(&text)).unwrap_or_default();
+        let mut cue = originals
+            .get(hash)
+            .cloned()
+            .or_else(|| read_description(&desc_dir, hash))
+            .map(|text| parse(&text))
+            .unwrap_or_default();
         // Keyed to the RECORD's count, whatever the file holds — it is what the next refresh
         // compares against, and a mismatch would have this file re-read on every save.
         cue.chars = chars;

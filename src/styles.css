@@ -4022,6 +4022,65 @@ body.light-mode .pipe-kind.is-llm { color: #6d3fb0; }
   font-size: 12.5px;
 }
 
+.search-note {
+  color: var(--muted);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.rating-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rating-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.rating-chip:hover:not(:disabled) { background: var(--panel); }
+.rating-chip:disabled { opacity: 0.5; cursor: default; }
+.rating-chip strong { font-variant-numeric: tabular-nums; }
+
+.rating-refusals {
+  display: grid;
+  gap: 5px;
+  padding: 9px 11px;
+  border: 1px solid #d9a54a;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+.rating-refusals .button { margin-top: 3px; }
+
+.rating-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pipe-move-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
 .pipe-move-count {
   text-align: right;
   font-weight: 700;

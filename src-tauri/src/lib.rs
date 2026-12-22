@@ -62,8 +62,15 @@ mod ui_screen;
 // How fast each pass runs on this machine, for the Analysis panel's time estimates.
 mod pass_timings;
 
+// The structured record the vision model writes per image, and the content rating worked out of it.
+mod records;
+use records::Rating;
+
+// Search over titles, descriptions, tags, places, filenames and on-screen text.
+mod search;
+
 mod vision;
-use vision::{build_agent, list_models, warm_model, DESCRIBE_PROMPT};
+use vision::{build_agent, list_models, warm_model};
 
 mod model_lease;
 
@@ -120,8 +127,17 @@ const OCR_TEXT_DIR_NAME: &str = ".image-categorizer-ocr-text";
 const CHUNK_PLAN_FILE_NAME: &str = ".image-categorizer-chunks.json";
 const VISION_DESC_DIR_NAME: &str = ".image-categorizer-descriptions";
 const VISION_INDEX_FILE_NAME: &str = "index.json";
-const VISION_DESC_SCHEMA_VERSION: u32 = 1;
-const VISION_PROMPT_VERSION: u32 = 1;
+const VISION_DESC_SCHEMA_VERSION: u32 = 2;
+/// Images sent to the model side by side. LM Studio runs four slots; measured 2026-12-22, one at a
+/// time gives 14 images a minute and four give 39.
+const VISION_PARALLEL: usize = 4;
+/// The Describe pass's key in the timings file. Not "vision": that holds runs of the older pass — one
+/// image at a time, a different model and prompt — and pooled with them the estimate reads 101 hours for
+/// about 30.
+const VISION_TIMING: &str = "records";
+/// How often a running Describe pass commits the sidecar. Each record is already safe in the records
+/// database the moment it arrives; the commit rewrites a 45 MB file and re-applies every rule.
+const VISION_COMMIT_EVERY: Duration = Duration::from_secs(20);
 
 // Fraction of the frame height OCRed for the title bar, and how many frames per confirmed video the
 // chunk plan samples for the vision pass. Fixed defaults for this first version.
@@ -150,9 +166,17 @@ const EXPLICIT_CATEGORY: &str = "Explicit";
 // picked against the live library (64,797 scored, 2026-10-28): 389 images, 183 of them K-pop
 // frames — stage outfits are what NudeNet's covered classes see. 0.40 doubles that to 677.
 const DEFAULT_SUGGESTIVE_THRESHOLD: f32 = 0.5;
+/// NudeNet scores from which an image is rated ahead of the rest. Far below the category thresholds on
+/// purpose: these only decide the order, and of the 170 explicit images NudeNet had missed, 81% still
+/// scored 0.05 or more.
+const RATE_FIRST_EXPLICIT_SCORE: f32 = 0.05;
+const RATE_FIRST_COVERED_SCORE: f32 = 0.25;
 const SUGGESTIVE_CATEGORY: &str = "Suggestive";
 const CLASSIFIED_BY_NSFW: &str = "auto-nsfw";
 const CLASSIFIED_BY_SUGGESTIVE: &str = "auto-suggestive";
+const NUDITY_CATEGORY: &str = "Nudity";
+/// Explicit, Nudity or Suggestive, decided by the image's record (`records::rate`) rather than NudeNet.
+const CLASSIFIED_BY_RATING: &str = "auto-rating";
 const ROOT_SOURCE_FOLDER: &str = "Root";
 const NUDENET_MODEL_DOWNLOAD_URL: &str =
     "https://files.pythonhosted.org/packages/1c/ee/1aa02d44ba958cc77e16ff1e41a0aac5e721037db7bf62b9c9d124917f87/nudenet-3.4.2-py3-none-any.whl";
@@ -351,6 +375,15 @@ struct LibraryConfig {
     // already in the library is indexed, and opting a folder out is the rare case.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     text_index_excluded_folders: Vec<String>,
+    // Whether the content ratings decide categories. Off until the user has seen the preview and said
+    // so: every scan re-applies the rules, so without this the first Describe run would start moving
+    // images by itself. While off, NudeNet decides exactly as before and ratings only accumulate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ratings_in_use: bool,
+    // Why the file on disk could not be read, when it exists and could not. Such a config is empty, and
+    // `save_library_config` refuses it: saving would replace the whole library with nothing.
+    #[serde(skip)]
+    unreadable: Option<String>,
     // Extra names for the K-pop rule, one per line in `KPOP_TERMS_FILE_NAME` beside the sidecar.
     // Never serialized: a new debut group is something to type into a small text file, not into a
     // 35 MB JSON document. Filled by `load_library_config`.
@@ -369,6 +402,9 @@ struct LibraryConfig {
     // a caller that has just refreshed them.
     #[serde(skip)]
     desc_cues: Option<Arc<desc_cues::CueMap>>,
+    // Content ratings handed in directly, ahead of the ones `root` would load — for tests.
+    #[serde(skip)]
+    ratings: Option<Arc<records::RatingMap>>,
 }
 
 /// Additions to the built-in K-pop name list (`kpop.rs`), one per line, `#` for comments. Read on
@@ -532,6 +568,8 @@ struct ImageView {
     // Non-empty when this frame was identified as belonging to a video of this title.
     video_title: Option<String>,
     vision_desc_chars: Option<u32>,
+    // What the image's record says (`records::rate`), whether or not ratings decide categories yet.
+    rating: Option<Rating>,
 }
 
 #[derive(Debug, Serialize)]
@@ -579,9 +617,6 @@ struct PendingAnalysis {
     /// False when the library has source folders and every one of them is switched off — which is
     /// otherwise indistinguishable from a fully analyzed library, since both report zero pending.
     any_folder_included: bool,
-    vision_skipped_unscored: usize,
-    vision_skipped_explicit: usize,
-    vision_skipped_video: usize,
     vision_skipped_category: usize,
     /// Set aside for taking the model server down twice — see `ImageRecord::vision_quarantined_at`.
     vision_skipped_quarantined: usize,
@@ -593,9 +628,6 @@ impl Default for PendingAnalysis {
             by_pass_mask: vec![0; PASS_MASK_COUNT],
             eligible_images: 0,
             any_folder_included: true,
-            vision_skipped_unscored: 0,
-            vision_skipped_explicit: 0,
-            vision_skipped_video: 0,
             vision_skipped_category: 0,
             vision_skipped_quarantined: 0,
         }
@@ -890,11 +922,37 @@ fn sidecar_path(root: &Path) -> PathBuf {
     root.join(SIDECAR_FILE_NAME)
 }
 
+/// How often, and how far apart, an unreadable sidecar is read again. Another program rewriting it in
+/// place leaves it broken for some 25 ms; one that stays broken for a second is broken.
+const SIDECAR_READ_ATTEMPTS: u32 = 20;
+const SIDECAR_READ_RETRY: Duration = Duration::from_millis(50);
+/// How long a save waits for a program that has the file open and does not let it be replaced — a virus
+/// scanner, a backup, a script. Well inside the 15 s other writers wait for `SidecarLock`.
+const SIDECAR_REPLACE_ATTEMPTS: u32 = 100;
+
+/// Loads the library. No file yet is an empty library; a file that is there and cannot be read is NOT —
+/// it comes back empty but marked `unreadable`, which every save refuses. Until 2026-12-22 the two were
+/// the same, so one read landing in the middle of another program's write, followed by any save, would
+/// have replaced every record, hand-sorted categories included.
 fn load_library_config(root: &Path) -> LibraryConfig {
-    let mut config = fs::read_to_string(sidecar_path(root))
-        .ok()
-        .and_then(|data| serde_json::from_str::<LibraryConfig>(&data).ok())
-        .unwrap_or_default();
+    let path = sidecar_path(root);
+    let read = || match fs::read_to_string(&path) {
+        Ok(data) => serde_json::from_str::<LibraryConfig>(&data).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LibraryConfig::default()),
+        Err(error) => Err(error.to_string()),
+    };
+    let mut loaded = read();
+    for _ in 1..SIDECAR_READ_ATTEMPTS {
+        if loaded.is_ok() {
+            break;
+        }
+        std::thread::sleep(SIDECAR_READ_RETRY);
+        loaded = read();
+    }
+    let mut config = loaded.unwrap_or_else(|error| {
+        eprintln!("{} cannot be read: {error}", path.display());
+        LibraryConfig { unreadable: Some(error), ..LibraryConfig::default() }
+    });
     config.kpop_extra_terms = load_kpop_terms(root);
     config.kpop_learned = kpop_learned::load(root).titles;
     config.root = Some(root.to_path_buf());
@@ -917,11 +975,44 @@ fn refresh_desc_cues(root: &Path, config: &mut LibraryConfig, persist: bool) {
     config.desc_cues = Some(cues);
 }
 
+/// Writes the library through a temporary file and a rename, so a reader sees the old file or the new
+/// one and never half of either, and a crash part-way leaves the old one.
 fn save_library_config(root: &Path, config: &LibraryConfig) -> Result<(), String> {
+    static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let path = sidecar_path(root);
+    if let Some(error) = &config.unreadable {
+        return Err(format!(
+            "Nothing was saved: {} exists but cannot be read ({error}). Saving now would replace the \
+             whole library with an empty one. Restore it from a .bak copy beside it.",
+            path.display()
+        ));
+    }
     let data = serde_json::to_string_pretty(config)
         .map_err(|error| format!("Failed to serialize library data: {error}"))?;
-    fs::write(sidecar_path(root), data)
-        .map_err(|error| format!("Failed to save library data: {error}"))
+    let failed = |error: io::Error| format!("Failed to save library data: {error}");
+    let temporary = root.join(format!(
+        "{SIDECAR_FILE_NAME}.{}.{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = File::create(&temporary)
+        .and_then(|mut file| io::Write::write_all(&mut file, data.as_bytes()).and_then(|()| file.sync_all()));
+    // Windows refuses the rename while another program holds the file open without sharing deletes.
+    let result = written.and_then(|()| {
+        let mut renamed = fs::rename(&temporary, &path);
+        for _ in 1..SIDECAR_REPLACE_ATTEMPTS {
+            if renamed.is_ok() {
+                break;
+            }
+            std::thread::sleep(SIDECAR_READ_RETRY);
+            renamed = fs::rename(&temporary, &path);
+        }
+        renamed
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(failed)
 }
 
 fn now_iso() -> String {
@@ -1374,7 +1465,7 @@ fn ensure_analysis_categories(config: &mut LibraryConfig) {
 /// other caller drops it).
 fn reclassify_text_categories(config: &mut LibraryConfig) -> HashMap<String, KpopReason> {
     let any_analyzed = config.images.values().any(|record| record.ocr_word_count.is_some());
-    if !any_analyzed {
+    if !any_analyzed && !config.ratings_in_use {
         return HashMap::new();
     }
 
@@ -1408,6 +1499,18 @@ fn reclassify_text_categories(config: &mut LibraryConfig) -> HashMap<String, Kpo
             // and raising the NSFW threshold later released the image with no text data to classify
             // it by, forcing an expensive re-OCR. Keeping the data costs nothing and changes nothing
             // about which category wins.
+            continue;
+        }
+        // Suggestive, where it comes after K-pop: a K-pop frame goes on to the rules below, which put
+        // it in K-pop, or in High Text when it is one to read.
+        if let Some((category, classified_by)) =
+            leading.suggestive_after_kpop(hash, record).filter(|_| !kpop.contains_key(hash))
+        {
+            if record.category.as_deref() != Some(category) {
+                record.category = Some(category.to_string());
+                record.classified_by = Some(classified_by.to_string());
+                record.classified_at = Some(now_iso());
+            }
             continue;
         }
         let (Some(word_count), Some(area_ratio)) = (record.ocr_word_count, record.ocr_text_area_ratio) else {
@@ -1454,6 +1557,8 @@ enum KpopReason {
     /// quoted with a K-pop title. Describe samples ~10 frames per video, so without this the rest
     /// of a video the descriptions identified stayed Low Text.
     SameVideo,
+    /// The image's record says it shows K-pop (only once ratings are in use).
+    Seen,
     /// No title of its own, captured between two K-pop frames.
     Neighbour,
 }
@@ -1464,6 +1569,15 @@ fn kpop_cues(config: &LibraryConfig) -> Arc<desc_cues::CueMap> {
         .desc_cues
         .clone()
         .or_else(|| config.root.as_deref().map(desc_cues::shared))
+        .unwrap_or_default()
+}
+
+/// The content ratings: the ones handed in, else this library's database.
+fn content_ratings(config: &LibraryConfig) -> Arc<records::RatingMap> {
+    config
+        .ratings
+        .clone()
+        .or_else(|| config.root.as_deref().map(records::shared))
         .unwrap_or_default()
 }
 
@@ -1564,6 +1678,8 @@ fn kpop_frames(
             }
             matcher.describes_kpop(&cue.lead).then_some(KpopReason::Lead)
         });
+        let reason = reason
+            .or_else(|| (low_text_candidate && leading.content.seen_as_kpop(hash)).then_some(KpopReason::Seen));
         if let Some(reason) = reason {
             matched.insert(hash.clone(), reason);
         }
@@ -1793,6 +1909,7 @@ fn scan_and_reconcile_cancellable(
     let mut category_counts: HashMap<String, usize> = config.categories.iter().map(|name| (name.clone(), 0)).collect();
     let mut unclassified_count = 0usize;
     let mut image_views = Vec::with_capacity(all_images.len());
+    let ratings = content_ratings(&config);
 
     for image in &all_images {
         let record = config.images.get(&image.hash).cloned().unwrap_or_default();
@@ -1824,6 +1941,7 @@ fn scan_and_reconcile_cancellable(
             // "title strip scanned, not a video" and should read as blank in the UI.
             video_title: record.video_title.filter(|title| !title.is_empty()),
             vision_desc_chars: record.vision_desc_chars,
+            rating: ratings.get(&image.hash).map(|rated| rated.rating),
         });
     }
 
@@ -2089,18 +2207,11 @@ fn analysis_has_included_folder(view: &LibraryView, config: &LibraryConfig) -> b
 /// already the classification, and running OCR over them buys nothing.
 fn pending_text<'a>(view: &'a LibraryView, config: &LibraryConfig, force: bool) -> Vec<&'a ImageView> {
     let scope = AnalysisScope::new(config);
-    let threshold = nsfw_threshold(config);
+    let rule = ContentRule::of(config);
     view.images
         .iter()
         .filter(|image| scope.includes(config, image))
-        .filter(|image| {
-            config
-                .images
-                .get(&image.hash)
-                .and_then(|record| record.nsfw_score)
-                .map(|score| score < threshold)
-                .unwrap_or(true)
-        })
+        .filter(|image| !config.images.get(&image.hash).is_some_and(|record| rule.outranks_text(&image.hash, record)))
         .filter(|image| {
             force
                 || config
@@ -2187,18 +2298,25 @@ fn title_reading_pending(record: &ImageRecord, korean: bool) -> bool {
 /// "3 images to describe" out of 13,000 reads as a bug until you can see where the rest went.
 #[derive(Debug, Clone, Copy, Default)]
 struct VisionSkips {
-    /// Video frames the chunk plan did not sample.
-    video: usize,
-    explicit: usize,
-    /// Not yet Explicit-analyzed. Describe refuses to look at an unscored image, so these are work
-    /// the Explicit pass unlocks rather than work that is done.
-    unscored: usize,
     category: usize,
     /// Set aside after taking the model server down at both sizes (`vision_quarantined_at`).
     quarantined: usize,
 }
 
-/// Images the vision model still has to describe, plus the tally of what was skipped and why.
+/// Images the vision model still has to look at, most useful first, plus the tally of what was
+/// skipped and why.
+///
+/// "Still has to" means it has no record. A description from before records existed does not count: it
+/// says nothing about the content rating. A refused or unusable answer DOES count as looked at — asking
+/// the same model the same question every night gets the same answer; the panel's "Ask again" clears
+/// those (`records::forget_unanswered`).
+///
+/// Every image is eligible, explicit ones and all frames of a video included, because every image needs
+/// a rating. What used to be skips became an order, so the hours go where they matter first:
+/// 1. never described, and not a surplus video frame — in practice, what was captured since last time;
+/// 2. NudeNet saw something, or it is a grid of small pictures;
+/// 3. everything already described, newest first;
+/// 4. the frames of a video beyond the ones the chunk plan sampled.
 fn pending_vision<'a>(
     view: &'a LibraryView,
     config: &LibraryConfig,
@@ -2206,80 +2324,55 @@ fn pending_vision<'a>(
     force: bool,
 ) -> (Vec<&'a ImageView>, VisionSkips) {
     let scope = AnalysisScope::new(config);
-    let threshold = nsfw_threshold(config);
+    let ratings = content_ratings(config);
 
-    // The chunk plan decides which video frames are allowed (only the sampled ones) and which
-    // hashes are video members at all (the rest are non-video and always eligible).
-    let mut selected: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut video_members: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    if let Some(plan) = plan {
-        for group in &plan.groups {
-            for hash in &group.member_hashes {
-                video_members.insert(hash.as_str());
-            }
-            for hash in &group.selected_hashes {
-                selected.insert(hash.as_str());
-            }
-        }
+    let mut surplus_frames: HashSet<&str> = HashSet::new();
+    for group in plan.iter().flat_map(|plan| &plan.groups) {
+        let selected: HashSet<&str> = group.selected_hashes.iter().map(String::as_str).collect();
+        surplus_frames.extend(group.member_hashes.iter().map(String::as_str).filter(|hash| !selected.contains(hash)));
     }
 
     let mut skips = VisionSkips::default();
-    let pending = view
-        .images
-        .iter()
-        .filter(|image| scope.folder_included(image))
-        .filter(|image| {
-            // Omitted categories (e.g. "High Text", already covered by OCR) never reach the
-            // vision model — this is where the token savings the user asked for come from.
-            if !scope.category_included(config, image) {
-                skips.category += 1;
-                return false;
-            }
-            true
-        })
-        .filter(|image| {
-            if video_members.contains(image.hash.as_str()) && !selected.contains(image.hash.as_str()) {
-                skips.video += 1;
-                return false;
-            }
-            true
-        })
-        .filter(|image| match config.images.get(&image.hash).and_then(|r| r.nsfw_score) {
-            Some(score) if score >= threshold => {
-                skips.explicit += 1;
-                false
-            }
-            Some(_) => true,
-            None => {
-                skips.unscored += 1;
-                false
-            }
-        })
-        .filter(|image| {
-            // An image that took the model server down at both sizes is not offered again — least of
-            // all the next night, which is exactly when it would do it again. A forced re-describe
-            // still tries it: that is a person asking.
-            let quarantined = !force
-                && config
-                    .images
-                    .get(&image.hash)
-                    .is_some_and(|record| record.vision_quarantined_at.is_some());
-            if quarantined {
-                skips.quarantined += 1;
-            }
-            !quarantined
-        })
-        .filter(|image| {
-            force
-                || config
-                    .images
-                    .get(&image.hash)
-                    .map(|record| record.vision_desc_chars.is_none())
-                    .unwrap_or(true)
-        })
-        .collect();
-
-    (pending, skips)
+    let mut pending: Vec<(u8, &'a ImageView)> = Vec::new();
+    for image in view.images.iter().filter(|image| scope.folder_included(image)) {
+        if !force && ratings.contains_key(&image.hash) {
+            continue;
+        }
+        let record = config.images.get(&image.hash);
+        // The three content categories are this pass's own output. Leaving one out of analysis has
+        // always meant "do not spend OCR on these", and an image filed as Explicit by NudeNet is
+        // exactly the one whose rating is wanted.
+        let own_output = matches!(
+            record.and_then(|record| record.category.as_deref()),
+            Some(EXPLICIT_CATEGORY | NUDITY_CATEGORY | SUGGESTIVE_CATEGORY)
+        );
+        if !own_output && !scope.category_included(config, image) {
+            skips.category += 1;
+            continue;
+        }
+        // An image that took the model server down at both sizes is not offered again — least of all
+        // the next night, which is exactly when it would do it again. A forced re-describe still
+        // tries it: that is a person asking.
+        if !force && record.is_some_and(|record| record.vision_quarantined_at.is_some()) {
+            skips.quarantined += 1;
+            continue;
+        }
+        let surplus = surplus_frames.contains(image.hash.as_str());
+        let hinted = record.is_some_and(|record| {
+            record.nsfw_score.is_some_and(|score| score >= RATE_FIRST_EXPLICIT_SCORE)
+                || suggestive_score(record).is_some_and(|score| score >= RATE_FIRST_COVERED_SCORE)
+                || matches!(record.category.as_deref(), Some(mosaic::MOSAIC_CATEGORY | EXPLICIT_CATEGORY | SUGGESTIVE_CATEGORY))
+        });
+        let turn = match (hinted, surplus) {
+            (_, false) if record.map_or(true, |record| record.vision_desc_chars.is_none()) && !hinted => 0,
+            (true, _) => 1,
+            (false, false) => 2,
+            (false, true) => 3,
+        };
+        pending.push((turn, image));
+    }
+    pending.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.modified_ms.cmp(&a.1.modified_ms)));
+    (pending.into_iter().map(|(_, image)| image).collect(), skips)
 }
 
 /// Tallies every pass's outstanding work in one walk of the scan that just finished, through the
@@ -2317,9 +2410,6 @@ fn pending_analysis(view: &LibraryView, config: &LibraryConfig, plan: Option<&Ch
         by_pass_mask,
         eligible_images: view.images.iter().filter(|image| scope.includes(config, image)).count(),
         any_folder_included: analysis_has_included_folder(view, config),
-        vision_skipped_unscored: skips.unscored,
-        vision_skipped_explicit: skips.explicit,
-        vision_skipped_video: skips.video,
         vision_skipped_category: skips.category,
         vision_skipped_quarantined: skips.quarantined,
     }
@@ -3652,6 +3742,191 @@ fn preview_rules(root: String) -> Result<RulesDiff, String> {
     Ok(apply_rules(&mut config).0)
 }
 
+/// One image the content ratings would move.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RatedMove {
+    hash: String,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+/// The Analysis panel's Content rating card.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RatingOverview {
+    in_use: bool,
+    images: usize,
+    /// Images per rating key, over the images still in the library.
+    counts: BTreeMap<&'static str, usize>,
+    refused: Vec<records::Unanswered>,
+    blank: Vec<records::Unanswered>,
+    /// What switching the ratings on would move — or, once they are on, nothing.
+    preview: Vec<RatedMove>,
+}
+
+#[tauri::command(async)]
+fn get_rating_overview(root: String) -> Result<RatingOverview, String> {
+    let root = root_path(&root)?;
+    let mut config = load_library_config(&root);
+    refresh_desc_cues(&root, &mut config, false);
+    learn_kpop_titles(&root, &mut config, false)?;
+    let ratings = content_ratings(&config);
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for hash in config.images.keys() {
+        if let Some(rated) = ratings.get(hash) {
+            *counts.entry(rated.rating.key()).or_insert(0) += 1;
+        }
+    }
+    let in_use = config.ratings_in_use;
+    let mut preview = Vec::new();
+    if !in_use && !ratings.is_empty() {
+        // Against today's rules re-applied, not against what is on disk: a move some other rule is
+        // about to make anyway is not the ratings' doing.
+        apply_rules(&mut config);
+        let before: HashMap<String, Option<String>> =
+            config.images.iter().map(|(hash, record)| (hash.clone(), record.category.clone())).collect();
+        config.ratings_in_use = true;
+        apply_rules(&mut config);
+        for (hash, record) in &config.images {
+            let from = before.get(hash).cloned().flatten();
+            if from != record.category {
+                preview.push(RatedMove { hash: hash.clone(), from, to: record.category.clone() });
+            }
+        }
+    }
+    Ok(RatingOverview {
+        in_use,
+        images: config.images.len(),
+        counts,
+        refused: records::unanswered(&root, "refused"),
+        blank: records::unanswered(&root, "blank"),
+        preview,
+    })
+}
+
+/// Switches the content ratings on or off as what decides Explicit, Nudity and Suggestive, and
+/// re-applies the rules. Reversible either way: neither the ratings nor NudeNet's scores are touched,
+/// and images sorted by hand never move.
+#[tauri::command(async)]
+fn set_ratings_in_use(root: String, in_use: bool) -> Result<RulesDiff, String> {
+    let root = root_path(&root)?;
+    let _sidecar_lock = SidecarLock::acquire(&root);
+    let mut config = load_library_config(&root);
+    refresh_desc_cues(&root, &mut config, true);
+    learn_kpop_titles(&root, &mut config, true)?;
+    config.ratings_in_use = in_use;
+    let (diff, _) = apply_rules(&mut config);
+    ensure_analysis_categories(&mut config);
+    save_library_config(&root, &config)?;
+    Ok(diff)
+}
+
+/// What the search index covers: every image except those in folders kept out of the text index, a
+/// switch that has always meant "do not make this folder searchable".
+fn search_sources(config: &LibraryConfig) -> Vec<search::Source> {
+    let excluded: HashSet<&str> = config.text_index_excluded_folders.iter().map(String::as_str).collect();
+    config
+        .images
+        .iter()
+        .filter(|(_, record)| !record.last_known_path.is_empty())
+        .filter(|(_, record)| excluded.is_empty() || !excluded.contains(record_source_folder(&record.last_known_path)))
+        .map(|(hash, record)| search::Source {
+            hash: hash.clone(),
+            path: record.last_known_path.clone(),
+            video_title: record.video_title.clone().unwrap_or_default(),
+            desc_chars: record.vision_desc_chars,
+            ocr_chars: record.ocr_text_chars,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchIndexProgress {
+    done: usize,
+    total: usize,
+    finished: bool,
+    error: Option<String>,
+}
+
+/// Brings the search index up to date in the background, unless it is, or somebody already is. Returns
+/// whether a build is running. A running Describe pass saves every 20 seconds, so this is asked for on
+/// a search rather than on every change.
+#[tauri::command(async)]
+fn refresh_search_index(app: AppHandle, root: String) -> Result<bool, String> {
+    let root = root_path(&root)?;
+    if search::BUILDING.try_lock().is_err() {
+        return Ok(true);
+    }
+    if search::is_current(&root) {
+        return Ok(false);
+    }
+    std::thread::spawn(move || {
+        let Ok(_building) = search::BUILDING.try_lock() else { return };
+        let say = |progress: SearchIndexProgress| {
+            let _ = app.emit("search-index-progress", progress);
+        };
+        let config = load_library_config(&root);
+        // An empty stand-in would empty the index too.
+        if let Some(error) = config.unreadable {
+            say(SearchIndexProgress { done: 0, total: 0, finished: true, error: Some(error) });
+            return;
+        }
+        let sources = search_sources(&config);
+        let result = search::sync(&root, &sources, |done, total| {
+            say(SearchIndexProgress { done, total, finished: false, error: None });
+        });
+        say(match result {
+            Ok(report) => SearchIndexProgress { done: report.updated, total: report.updated, finished: true, error: None },
+            Err(error) => SearchIndexProgress { done: 0, total: 0, finished: true, error: Some(error) },
+        });
+    });
+    Ok(true)
+}
+
+/// How many hits carry the text that matched. The grid shows a few dozen cards; the rest are ranked
+/// only.
+const SEARCH_SNIPPETS: usize = 300;
+
+/// Everything matching `query`, best first. The frontend narrows it to the view on screen.
+#[tauri::command(async)]
+fn search_images(root: String, query: String) -> Result<search::Found, String> {
+    let root = root_path(&root)?;
+    find_images(&root, &query, SEARCH_SNIPPETS)
+}
+
+fn find_images(root: &Path, query: &str, snippets: usize) -> Result<search::Found, String> {
+    let query = search::Query::parse(query);
+    if query.is_empty() {
+        return Ok(search::Found::default());
+    }
+    let found = search::find(root, &query, snippets)?;
+    if query.ratings.is_empty() {
+        return Ok(found.unwrap_or_default());
+    }
+    let ratings = records::shared(root);
+    let wanted = |hash: &str| {
+        ratings.get(hash).is_some_and(|rated| query.ratings.iter().any(|name| rated.rating.key().starts_with(name.as_str())))
+    };
+    Ok(match found {
+        Some(mut found) => {
+            found.hits.retain(|hit| wanted(&hit.hash));
+            found
+        }
+        None => search::Found {
+            hits: ratings.keys().filter(|hash| wanted(hash)).map(|hash| search::Hit { hash: hash.clone(), snippet: None }).collect(),
+            loose: false,
+        },
+    })
+}
+
+/// Puts refused and unusable answers back in Describe's queue — after picking another model, say.
+#[tauri::command(async)]
+fn ask_again_unanswered(root: String) -> Result<usize, String> {
+    records::forget_unanswered(&root_path(&root)?)
+}
+
 /// Re-applies the rules and saves — exactly what every scan ends with, minus the walk of the disk.
 /// The frontend rescans afterwards to repaint the grid.
 #[tauri::command(async)]
@@ -3688,6 +3963,7 @@ struct KpopOverview {
     by_tab_strip: usize,
     by_lead: usize,
     by_same_video: usize,
+    by_seen: usize,
     by_neighbour: usize,
     /// Frames with a K-pop reading that stay High Text on purpose: lyrics, comment sections.
     high_text_with_kpop_reading: usize,
@@ -3762,6 +4038,7 @@ fn build_kpop_overview(root: &Path, config: &mut LibraryConfig) -> Result<KpopOv
             Some(KpopReason::TabStrip) => overview.by_tab_strip += 1,
             Some(KpopReason::Lead) => overview.by_lead += 1,
             Some(KpopReason::SameVideo) => overview.by_same_video += 1,
+            Some(KpopReason::Seen) => overview.by_seen += 1,
             Some(KpopReason::Neighbour) => overview.by_neighbour += 1,
             None => {}
         }
@@ -3907,7 +4184,7 @@ fn pipeline_step(
     (pending, in_scope): (usize, usize),
     notes: Vec<String>,
 ) -> PipelineStep {
-    let rate = pass_timings::rate(app, key);
+    let rate = pass_timings::rate(app, if key == "vision" { VISION_TIMING } else { key });
     PipelineStep {
         key,
         label,
@@ -3975,18 +4252,7 @@ fn get_pipeline_overview(app: AppHandle, root: String, scope: Option<RunScope>) 
     excluded_folders.sort();
 
     let mut vision_notes = Vec::new();
-    if skips.unscored > 0 {
-        vision_notes.push(format!("{} wait for Explicit to score them first.", plural(skips.unscored, "image", "images")));
-    }
-    if skips.video > 0 {
-        vision_notes.push(format!(
-            "{} not sampled — Video titles keeps about 10 frames per video for description.",
-            plural(skips.video, "video frame", "video frames")
-        ));
-    }
-    if skips.explicit > 0 {
-        vision_notes.push(format!("{} never described.", plural(skips.explicit, "explicit image", "explicit images")));
-    }
+    vision_notes.push("New captures first, then likely explicit images and grids, then the rest from newest to oldest.".to_string());
     if skips.quarantined > 0 {
         vision_notes.push(format!(
             "{} set aside for crashing the model server; only Redo all tries them.",
@@ -4006,7 +4272,7 @@ fn get_pipeline_overview(app: AppHandle, root: String, scope: Option<RunScope>) 
             "classifier",
             "CPU",
             "an explicit and a suggestive score per image",
-            "the Explicit and Suggestive categories, at the thresholds in Settings",
+            "the Explicit and Suggestive categories of images without a content rating, and which images are rated first",
             nsfw,
             Vec::new(),
         ),
@@ -4053,11 +4319,11 @@ fn get_pipeline_overview(app: AppHandle, root: String, scope: Option<RunScope>) 
             &app,
             "vision",
             "Describe",
-            format!("Local vision model “{model}” through LM Studio writes a description"),
+            format!("Local vision model “{model}” through LM Studio describes each image and reports what is visible"),
             "llm",
             "GPU",
-            "a description per image",
-            "K-pop by the description's title and opening, Mosaic, Geo, scene kinds",
+            "a description, a content rating, tags, title, app and place per image",
+            "the content rating below; K-pop by the description's title and opening, Mosaic, Geo, scene kinds",
             vision,
             vision_notes,
         ),
@@ -4547,12 +4813,62 @@ impl NsfwRule {
     }
 }
 
-/// The categories that win over K-pop and the text rules, in precedence order — Explicit, Mosaic,
+/// What decides Explicit, Nudity and Suggestive: the content rating where ratings are in use and the
+/// image has a certain one, NudeNet everywhere else. So a library part-way through being rated keeps
+/// every image it already had filed, and an Unsure or refused image stays where it was.
+struct ContentRule {
+    nsfw: NsfwRule,
+    /// Empty while ratings are not in use.
+    ratings: Arc<records::RatingMap>,
+    in_use: bool,
+}
+
+impl ContentRule {
+    fn of(config: &LibraryConfig) -> Self {
+        Self {
+            nsfw: NsfwRule::of(config),
+            ratings: if config.ratings_in_use { content_ratings(config) } else { Arc::default() },
+            in_use: config.ratings_in_use,
+        }
+    }
+
+    fn verdict(&self, hash: &str, record: &ImageRecord) -> Option<(&'static str, &'static str)> {
+        match self.ratings.get(hash).map(|rated| rated.rating) {
+            Some(Rating::Explicit) => Some((EXPLICIT_CATEGORY, CLASSIFIED_BY_RATING)),
+            Some(Rating::Nudity) => Some((NUDITY_CATEGORY, CLASSIFIED_BY_RATING)),
+            Some(Rating::Suggestive) => Some((SUGGESTIVE_CATEGORY, CLASSIFIED_BY_RATING)),
+            Some(Rating::Safe) => None,
+            Some(Rating::Unsure | Rating::Refused) | None if self.nsfw.is_explicit(record) => {
+                Some((EXPLICIT_CATEGORY, CLASSIFIED_BY_NSFW))
+            }
+            Some(Rating::Unsure | Rating::Refused) | None if self.nsfw.is_suggestive(record) => {
+                Some((SUGGESTIVE_CATEGORY, CLASSIFIED_BY_SUGGESTIVE))
+            }
+            _ => None,
+        }
+    }
+
+    /// Explicit or Nudity — settled whatever the text on it says, so counting its words buys nothing.
+    fn outranks_text(&self, hash: &str, record: &ImageRecord) -> bool {
+        matches!(self.verdict(hash, record), Some((EXPLICIT_CATEGORY | NUDITY_CATEGORY, _)))
+    }
+
+    /// The model itself said K-pop.
+    fn seen_as_kpop(&self, hash: &str) -> bool {
+        self.ratings.get(hash).is_some_and(|rated| rated.kpop)
+    }
+}
+
+/// The categories that win over the text rules, in precedence order — Explicit, Nudity, Mosaic,
 /// Suggestive — and the one place that order is written down. Explicit stays first: a grid with an
 /// explicit tile is still explicit. Mosaic outranks Suggestive because a grid of the library's own
-/// screenshots is a grid first, whatever NudeNet finds in one of its tiles.
+/// screenshots is a grid first, whatever is in one of its tiles.
+///
+/// K-pop's place depends on what decides Suggestive. Under NudeNet it comes after; once ratings are in
+/// use it comes before (the user, 2026-12-22: "K-pop should get handled by its own categorization"), so
+/// there Suggestive is left out of `verdict` and applied last, by `reclassify_text_categories`.
 struct LeadingRules {
-    nsfw: NsfwRule,
+    content: ContentRule,
     /// Images whose description says they are made of smaller images. Worked out once per call
     /// rather than per record question: ~51,000 leads, and the K-pop rule asks again for each.
     mosaics: HashSet<String>,
@@ -4577,32 +4893,40 @@ impl LeadingRules {
             .filter(|(_, cue)| ui_screen::describes_ui(&cue.lead))
             .map(|(hash, _)| hash.clone())
             .collect();
-        Self { nsfw: NsfwRule::of(config), mosaics, ui_screens }
+        Self { content: ContentRule::of(config), mosaics, ui_screens }
     }
 
     /// The category and `classified_by` these rules put this record in, if any.
     fn verdict(&self, hash: &str, record: &ImageRecord) -> Option<(&'static str, &'static str)> {
-        if self.nsfw.is_explicit(record) {
-            Some((EXPLICIT_CATEGORY, CLASSIFIED_BY_NSFW))
-        } else if self.mosaics.contains(hash) {
-            Some((mosaic::MOSAIC_CATEGORY, mosaic::CLASSIFIED_BY_MOSAIC))
-        } else if self.nsfw.is_suggestive(record) {
-            Some((SUGGESTIVE_CATEGORY, CLASSIFIED_BY_SUGGESTIVE))
-        } else {
-            None
+        match self.content.verdict(hash, record) {
+            Some(found) if found.0 != SUGGESTIVE_CATEGORY => Some(found),
+            _ if self.mosaics.contains(hash) => Some((mosaic::MOSAIC_CATEGORY, mosaic::CLASSIFIED_BY_MOSAIC)),
+            Some(suggestive) if !self.content.in_use => Some(suggestive),
+            _ => None,
         }
+    }
+
+    /// Suggestive, when it is K-pop's to take first (see the type's doc).
+    fn suggestive_after_kpop(&self, hash: &str, record: &ImageRecord) -> Option<(&'static str, &'static str)> {
+        if !self.content.in_use || self.verdict(hash, record).is_some() {
+            return None;
+        }
+        self.content.verdict(hash, record)
     }
 }
 
 fn reclassify_nsfw_categories(config: &mut LibraryConfig) {
     let any_scored = config.images.values().any(|r| r.nsfw_score.is_some());
     let rules = LeadingRules::of(config);
-    if !any_scored && rules.mosaics.is_empty() {
+    if !any_scored && rules.mosaics.is_empty() && !rules.content.in_use {
         return;
     }
     if any_scored {
         ensure_category(config, EXPLICIT_CATEGORY);
         ensure_category(config, SUGGESTIVE_CATEGORY);
+    }
+    if rules.content.in_use {
+        ensure_category(config, NUDITY_CATEGORY);
     }
     if !rules.mosaics.is_empty() {
         ensure_category(config, mosaic::MOSAIC_CATEGORY);
@@ -4625,8 +4949,10 @@ fn reclassify_nsfw_categories(config: &mut LibraryConfig) {
             }
         } else if matches!(
             record.classified_by.as_deref(),
-            Some(CLASSIFIED_BY_NSFW | CLASSIFIED_BY_SUGGESTIVE | mosaic::CLASSIFIED_BY_MOSAIC)
-        ) {
+            Some(CLASSIFIED_BY_NSFW | CLASSIFIED_BY_SUGGESTIVE | CLASSIFIED_BY_RATING | mosaic::CLASSIFIED_BY_MOSAIC)
+        ) && !(record.category.as_deref() == Some(SUGGESTIVE_CATEGORY)
+            && rules.suggestive_after_kpop(hash, record).is_some())
+        {
             // A threshold was raised, or a re-describe no longer reads as a mosaic — release back to
             // the auto pipeline.
             record.category = None;
@@ -5166,6 +5492,7 @@ fn set_auto_refresh_settings(
 fn library_view_from_records(root: &Path, config: &LibraryConfig) -> LibraryView {
     let mut folder_counts: HashMap<String, usize> = HashMap::new();
     let mut images = Vec::with_capacity(config.images.len());
+    let ratings = content_ratings(config);
     for (hash, record) in &config.images {
         if record.last_known_path.is_empty() {
             continue;
@@ -5197,6 +5524,7 @@ fn library_view_from_records(root: &Path, config: &LibraryConfig) -> LibraryView
             suggestive_score: suggestive_score(record),
             video_title: record.video_title.clone().filter(|title| !title.is_empty()),
             vision_desc_chars: record.vision_desc_chars,
+            rating: ratings.get(hash).map(|rated| rated.rating),
         });
     }
 
@@ -5307,10 +5635,6 @@ struct AutoRunQueueFolder {
     pending: PendingAnalysis,
     /// The union over the passes the job is set to run: this folder's share of tonight's work.
     scheduled_pending: usize,
-    /// Descriptions the Explicit pass would unlock *within the same run*. Vision refuses to look at
-    /// an unscored image, so this work is invisible to `pending` until scoring has happened — and
-    /// counting it is what stops a run being called empty when it is about to have plenty to do.
-    vision_unlockable: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -5358,15 +5682,7 @@ fn get_auto_refresh_queue(app: AppHandle) -> AutoRunQueue {
         };
 
         let scheduled_pending = pending_for_passes(&pending, bits);
-        // Only when the same run will actually do the scoring: with Explicit switched off these
-        // images stay out of reach tonight, so counting them as queued would be a promise the run
-        // has no way to keep.
-        let vision_unlockable = if bits & PASS_BIT_VISION != 0 && bits & PASS_BIT_NSFW != 0 {
-            pending.vision_skipped_unscored
-        } else {
-            0
-        };
-        total += scheduled_pending + vision_unlockable;
+        total += scheduled_pending;
         folders.push(AutoRunQueueFolder {
             root: root.clone(),
             exists,
@@ -5375,7 +5691,6 @@ fn get_auto_refresh_queue(app: AppHandle) -> AutoRunQueue {
             counted_at_ms,
             pending,
             scheduled_pending,
-            vision_unlockable,
         });
     }
 
@@ -5576,11 +5891,6 @@ struct PassQueue {
     titles: usize,
     ocr: usize,
     vision: usize,
-    /// Descriptions this run's own Explicit pass would unlock. Vision refuses to look at an
-    /// unscored image, so these are invisible to `vision` at the moment it is counted — and
-    /// treating a run as empty without them is how a night with thousands of images to describe
-    /// would report "nothing to process" and skip the GPU gate.
-    vision_unlockable: usize,
 }
 
 impl PassQueue {
@@ -5591,7 +5901,6 @@ impl PassQueue {
         self.titles += pending_for_passes(pending, PASS_BIT_CHUNK);
         self.ocr += pending_for_passes(pending, PASS_BIT_OCR);
         self.vision += pending_for_passes(pending, PASS_BIT_VISION);
-        self.vision_unlockable += pending.vision_skipped_unscored;
     }
 
     /// Whether this run has anything at all to do. A plain sum rather than a union of the mask
@@ -5602,16 +5911,7 @@ impl PassQueue {
             || (passes.text && self.text > 0)
             || (passes.titles && self.titles > 0)
             || (passes.ocr && self.ocr > 0)
-            || (passes.vision && self.has_vision_work(passes.nsfw))
-    }
-
-    /// Whether the description pass would find anything, counted before the Explicit pass ran.
-    ///
-    /// Exact in both directions rather than merely safe: with scoring off, an unscored image stays
-    /// out of reach for the whole run, and with it on, the most scoring can add is exactly
-    /// `vision_unlockable`. So zero here means zero afterwards, whichever way the toggle is set.
-    fn has_vision_work(&self, run_nsfw: bool) -> bool {
-        self.vision > 0 || (run_nsfw && self.vision_unlockable > 0)
+            || (passes.vision && self.vision > 0)
     }
 }
 
@@ -5795,7 +6095,7 @@ fn run_headless_refresh(app: &AppHandle) {
     // over as "not yet Explicit-analyzed".
     let vision_note = if !run_vision_pass || cancelled {
         None
-    } else if !queued.has_vision_work(run_nsfw) {
+    } else if queued.vision == 0 {
         // Nothing to describe, and nothing tonight's Explicit pass could unlock. Skipping the gate
         // here is the payoff for keeping each scan's counts: the gate is a wait of up to four hours
         // for a card this run would then not have used, and until now it was taken unconditionally
@@ -6453,25 +6753,28 @@ fn write_vision_description(
     relative_path: &str,
     name: &str,
     video_title: Option<&str>,
-    description: &str,
+    record: &records::Record,
     model: &str,
 ) -> Result<u32, String> {
-    let record = serde_json::json!({
+    let description = record.as_description_text();
+    let file = serde_json::json!({
         "schemaVersion": VISION_DESC_SCHEMA_VERSION,
         "hash": hash,
         "relativePath": relative_path,
         "name": name,
         "videoTitle": video_title,
         "description": description,
+        "rating": records::rate(&record.facts),
+        "record": record,
         "model": model,
-        "promptVersion": VISION_PROMPT_VERSION,
+        "promptVersion": records::PROMPT_VERSION,
         "analyzedAt": now_iso(),
     });
-    let json = serde_json::to_string_pretty(&record)
+    let json = serde_json::to_string_pretty(&file)
         .map_err(|error| format!("Failed to serialize description: {error}"))?;
     fs::write(desc_dir.join(format!("{hash}.json")), json)
         .map_err(|error| format!("Failed to save description: {error}"))?;
-    fs::write(desc_dir.join(format!("{hash}.txt")), description)
+    fs::write(desc_dir.join(format!("{hash}.txt")), &description)
         .map_err(|error| format!("Failed to save description text: {error}"))?;
     Ok(description.chars().count() as u32)
 }
@@ -6573,7 +6876,8 @@ enum EngineCheck {
 
 /// What became of one image once the retry rules had their say.
 enum DescribeOutcome {
-    Described { description: String, retried_smaller: bool },
+    /// The server answered. What it said may still be a refusal, or nothing usable.
+    Answered { reply: records::Reply, retried_smaller: bool },
     /// Failed with the server still up — the image's own problem (unreadable file, empty reply) — or
     /// had the model taken away from it more than `INTERRUPTED_RETRIES` times. Left for the next run,
     /// as it always was.
@@ -6597,6 +6901,10 @@ struct VisionTally {
     failed: usize,
     /// Set aside for taking the model server down at both sizes. Disjoint from `failed`.
     set_aside: usize,
+    /// The model looks to have declined (`records::Reply::Refused`). Rated "refused", never Safe.
+    refused: usize,
+    /// Answered with nothing usable. Rated Unsure, never Safe.
+    blank: usize,
     /// Described, but only at `vision::RETRY_MAX_EDGE`.
     smaller: usize,
     /// Times the model went away under an image and the pass waited for it to come back.
@@ -6610,6 +6918,8 @@ impl VisionTally {
         self.described += other.described;
         self.failed += other.failed;
         self.set_aside += other.set_aside;
+        self.refused += other.refused;
+        self.blank += other.blank;
         self.smaller += other.smaller;
         self.outages += other.outages;
         if other.ended_early.is_some() {
@@ -6625,6 +6935,12 @@ impl VisionTally {
     /// down 4 times." — zeros left out, except the one number every summary owes.
     fn sentence(&self) -> String {
         let mut parts = vec![format!("{} described", self.described)];
+        if self.refused > 0 {
+            parts.push(format!("{} possibly refused by the model", self.refused));
+        }
+        if self.blank > 0 {
+            parts.push(format!("{} without a usable answer", self.blank));
+        }
         if self.failed > 0 {
             parts.push(format!("{} failed", self.failed));
         }
@@ -6700,7 +7016,7 @@ fn failure_is_not_the_images(error: &str) -> bool {
 /// was taken away from it (`failure_is_not_the_images`) buys the image a retry at the SAME size and
 /// books nothing against it.
 fn describe_with_recovery(
-    mut describe: impl FnMut(u32) -> Interrupted<Result<String, String>>,
+    mut describe: impl FnMut(u32) -> Interrupted<Result<records::Reply, String>>,
     mut check_engine: impl FnMut() -> EngineCheck,
     mut brake_now: impl FnMut() -> Option<llm_brake::Held>,
 ) -> DescribeOutcome {
@@ -6709,9 +7025,7 @@ fn describe_with_recovery(
     loop {
         let edge = if retried_smaller { vision::RETRY_MAX_EDGE } else { vision::MAX_EDGE };
         let error = match describe(edge) {
-            Interrupted::Done(Ok(description)) => {
-                return DescribeOutcome::Described { description, retried_smaller };
-            }
+            Interrupted::Done(Ok(reply)) => return DescribeOutcome::Answered { reply, retried_smaller },
             Interrupted::Done(Err(error)) => error,
             Interrupted::Cancelled => return DescribeOutcome::Cancelled,
             Interrupted::Lost => return DescribeOutcome::Lost,
@@ -6828,13 +7142,7 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
         fs::create_dir_all(&desc_dir).map_err(|error| format!("Failed to create descriptions folder: {error}"))?;
 
         let (eligible, skips) = pending_vision(&view, &config, plan.as_ref(), force);
-        let VisionSkips {
-            video: skipped_video,
-            explicit: skipped_explicit,
-            unscored: skipped_unscored,
-            category: skipped_category,
-            quarantined: skipped_quarantined,
-        } = skips;
+        let VisionSkips { category: skipped_category, quarantined: skipped_quarantined } = skips;
 
         let pending: Vec<(String, String, String, String, Option<String>)> = eligible
             .into_iter()
@@ -6854,21 +7162,19 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
                 )
             })
             .collect();
+        // Records whose description the sidecar does not know about yet: a run that was killed between
+        // saving one and its next commit. Committed with this run's first results.
+        let mut results: Vec<(String, u32)> = records::described(root_buf)
+            .into_iter()
+            .filter(|(hash, chars)| config.images.get(hash).is_some_and(|record| record.vision_desc_chars != Some(*chars)))
+            .collect();
         drop(config);
 
         let total = pending.len();
         if total == 0 {
+            commit_vision_results(root_buf, &mut results)?;
             let _ = write_vision_index(root_buf, &desc_dir);
             let mut notes = vec![];
-            if skipped_unscored > 0 {
-                notes.push(format!("{skipped_unscored} not yet Explicit-analyzed (run Explicit first)"));
-            }
-            if skipped_explicit > 0 {
-                notes.push(format!("{skipped_explicit} explicit"));
-            }
-            if skipped_video > 0 {
-                notes.push(format!("{skipped_video} deduped video frames"));
-            }
             if skipped_category > 0 {
                 notes.push(format!("{skipped_category} in omitted categories"));
             }
@@ -6930,7 +7236,8 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
         let mut cancelled = false;
         let mut endpoint_failures = 0usize;
         let mut last_endpoint_error: Option<String> = None;
-        let mut results: Vec<(String, u32)> = Vec::new();
+        let db = records::open(root_buf)?;
+        let mut committed = std::time::Instant::now();
 
         let mut abandoned: Option<String> = None;
         // Set when the pass stood down because somebody is holding the brake, so the summary can
@@ -6948,152 +7255,231 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
         let started = std::time::Instant::now();
         let mut done = 0usize;
 
-        for (index, (hash, path, name, relative_path, title)) in pending.iter().enumerate() {
+        // One request, produced on a worker so Stop does not have to wait out a generation. Nothing is
+        // written until the worker comes back, so an abandoned image has no record and `pending_vision`
+        // offers it again on the next run, from the top.
+        let attempt = |path: &str, edge: u32| {
+            let (agent, endpoint, model, api_key, image) =
+                (agent.clone(), endpoint.clone(), model.clone(), api_key.clone(), PathBuf::from(path));
+            // Wall clock, not the socket: see `cancellable::until_cancelled_or_deadline`.
+            let attempt = cancellable::until_cancelled_or_deadline(&is_cancelled, vision::REQUEST_DEADLINE, move || {
+                vision::catalogue_image(&agent, &endpoint, &model, api_key.as_deref(), &image, edge)
+            });
+            // Every failed attempt, in the server's own words: the recovery rules decide on that text,
+            // so the log is where a wrong decision can be traced.
+            if let Interrupted::Done(Err(error)) = &attempt {
+                eprintln!("Describe attempt for {path} at {edge} px failed: {error}");
+            }
+            attempt
+        };
+
+        'pass: for group in pending.chunks(VISION_PARALLEL) {
             if is_cancelled() {
                 cancelled = true;
                 break;
             }
-            // Cached for a second, so this costs nothing against a generation that takes tens.
-            // Checked EVERY item, not once at the top: a brake pressed mid-pass is the case
+            // Cached for a second, so this costs nothing against a generation that takes several.
+            // Checked every time round, not once at the top: a brake pressed mid-pass is the case
             // that used to grind through the whole remaining queue starting a load per image.
             if let Some(brake) = llm_brake::held() {
                 braked = Some(brake);
                 cancelled = true;
                 break;
             }
-            // The description is produced on a worker so Stop does not have to wait out a
-            // generation. Nothing here is written until the worker comes back, so an abandoned
-            // image has no description file and no `vision_desc_chars` — `pending_vision` offers it
-            // again on the next run, from the top.
-            let outcome = describe_with_recovery(
-                |edge| {
-                    let (agent, endpoint, model, api_key, path) =
-                        (agent.clone(), endpoint.clone(), model.clone(), api_key.clone(), path.clone());
-                    // Wall clock, not the socket: see `cancellable::until_cancelled_or_deadline`.
-                    let attempt = cancellable::until_cancelled_or_deadline(&is_cancelled, vision::REQUEST_DEADLINE, {
-                        let path = path.clone();
-                        move || {
-                            vision::describe_image(
-                                &agent,
-                                &endpoint,
-                                &model,
-                                api_key.as_deref(),
-                                DESCRIBE_PROMPT,
-                                Path::new(&path),
-                                edge,
-                            )
+
+            // The group's first attempts go out side by side. Only a good answer is taken from this
+            // round: when one image aborts the engine its three neighbours fail with it, and nothing in
+            // their errors says which one did it. So every failure is asked again below, alone, under
+            // the rules that can tell a bad image from a server that went down.
+            let mut firsts: Vec<_> = std::thread::scope(|threads| {
+                let running: Vec<_> = group
+                    .iter()
+                    .map(|(_, path, ..)| threads.spawn(|| attempt(path, vision::MAX_EDGE)))
+                    .collect();
+                running.into_iter().map(|thread| Some(thread.join().unwrap_or(Interrupted::Lost))).collect()
+            });
+            // Finished answers first, so a Stop that landed on one image keeps the others.
+            let mut order: Vec<usize> = (0..group.len()).collect();
+            order.sort_by_key(|&at| !matches!(firsts[at], Some(Interrupted::Done(Ok(_)))));
+            let failed_together = |first: &Option<Interrupted<Result<records::Reply, String>>>| {
+                matches!(first, Some(Interrupted::Done(Err(_))))
+            };
+            let mut server_settled = !firsts.iter().any(failed_together);
+
+            for at in order {
+                let (hash, path, name, relative_path, title) = &group[at];
+                if failed_together(&firsts[at]) {
+                    firsts[at] = None;
+                    if !server_settled {
+                        // Wait for the server before asking anything alone: an attempt fired into an
+                        // engine that is still going down would be booked against an innocent image.
+                        server_settled = true;
+                        if let Some(brake) = llm_brake::held_now() {
+                            braked = Some(brake);
+                            cancelled = true;
+                            break 'pass;
                         }
-                    });
-                    // Every failed attempt, in the server's own words: the recovery rules decide on
-                    // that text, so the log is where a wrong decision can be traced.
-                    if let Interrupted::Done(Err(error)) = &attempt {
-                        eprintln!("Describe attempt for {path} at {edge} px failed: {error}");
-                    }
-                    attempt
-                },
-                || {
-                    let check = check_model_server(
-                        app,
-                        &agent,
-                        &endpoint,
-                        &model,
-                        api_key.as_deref(),
-                        rest_models_url.as_deref(),
-                        &is_cancelled,
-                    );
-                    if matches!(check, EngineCheck::Recovered) {
-                        tally.outages += 1;
-                        eprintln!("The model server went down while describing {path}; it is answering again.");
-                    }
-                    check
-                },
-                llm_brake::held_now,
-            );
-            match outcome {
-                DescribeOutcome::Described { description, retried_smaller: smaller } => {
-                    if smaller {
-                        tally.smaller += 1;
-                        eprintln!("Described {path} at {} px after the full-size attempt took the server down.", vision::RETRY_MAX_EDGE);
-                    }
-                    match write_vision_description(&desc_dir, hash, relative_path, name, title.as_deref(), &description, &model) {
-                        Ok(chars) => {
-                            tally.described += 1;
-                            results.push((hash.clone(), chars));
-                        }
-                        Err(error) => {
-                            tally.failed += 1;
-                            eprintln!("Failed to save description for {path}: {error}");
+                        match check_model_server(app, &agent, &endpoint, &model, api_key.as_deref(), rest_models_url.as_deref(), &is_cancelled) {
+                            EngineCheck::Healthy => {}
+                            EngineCheck::Recovered => {
+                                tally.outages += 1;
+                                eprintln!("The model server went down under a group of {}; it is answering again.", group.len());
+                            }
+                            EngineCheck::Down(last) => {
+                                server_down = Some(last);
+                                break 'pass;
+                            }
+                            EngineCheck::Braked(brake) => {
+                                braked = Some(brake);
+                                cancelled = true;
+                                break 'pass;
+                            }
+                            EngineCheck::Cancelled => {
+                                cancelled = true;
+                                abandoned = Some(name.clone());
+                                break 'pass;
+                            }
                         }
                     }
                 }
-                DescribeOutcome::Failed(error) => {
-                    tally.failed += 1;
-                    endpoint_failures += 1;
-                    eprintln!("Vision description failed for {path}: {error}");
-                    last_endpoint_error = Some(error);
+                let mut first = firsts[at].take();
+                let outcome = describe_with_recovery(
+                    |edge| first.take().unwrap_or_else(|| attempt(path, edge)),
+                    || {
+                        let check = check_model_server(
+                            app,
+                            &agent,
+                            &endpoint,
+                            &model,
+                            api_key.as_deref(),
+                            rest_models_url.as_deref(),
+                            &is_cancelled,
+                        );
+                        if matches!(check, EngineCheck::Recovered) {
+                            tally.outages += 1;
+                            eprintln!("The model server went down while describing {path}; it is answering again.");
+                        }
+                        check
+                    },
+                    llm_brake::held_now,
+                );
+                match outcome {
+                    DescribeOutcome::Answered { reply, retried_smaller: smaller } => {
+                        if smaller {
+                            tally.smaller += 1;
+                            eprintln!("Described {path} at {} px after the full-size attempt took the server down.", vision::RETRY_MAX_EDGE);
+                        }
+                        let saved = match &reply {
+                            records::Reply::Record(record) => {
+                                // What this answer replaces on disk, kept in the database: 54,815 of these
+                                // were written by an earlier model and cannot be produced again.
+                                let replaced = fs::read_to_string(desc_dir.join(format!("{hash}.txt"))).ok();
+                                records::save(&db, hash, &reply, replaced.as_deref(), &model, &now_iso()).and_then(|()| {
+                                    write_vision_description(&desc_dir, hash, relative_path, name, title.as_deref(), record, &model)
+                                })
+                                .map(Some)
+                            }
+                            records::Reply::Refused(_) | records::Reply::Blank(_) => {
+                                records::save(&db, hash, &reply, None, &model, &now_iso()).map(|()| None)
+                            }
+                        };
+                        match (saved, &reply) {
+                            (Err(error), _) => {
+                                tally.failed += 1;
+                                eprintln!("Failed to save the record for {path}: {error}");
+                            }
+                            (Ok(chars), records::Reply::Record(_)) => {
+                                tally.described += 1;
+                                results.extend(chars.map(|chars| (hash.clone(), chars)));
+                            }
+                            (Ok(_), records::Reply::Refused(note)) => {
+                                tally.refused += 1;
+                                eprintln!("Possible refusal by {model} for {path}: {note}");
+                            }
+                            (Ok(_), records::Reply::Blank(note)) => {
+                                tally.blank += 1;
+                                eprintln!("No usable answer from {model} for {path}: {note}");
+                            }
+                        }
+                    }
+                    DescribeOutcome::Failed(error) => {
+                        tally.failed += 1;
+                        endpoint_failures += 1;
+                        eprintln!("Vision description failed for {path}: {error}");
+                        last_endpoint_error = Some(error);
+                    }
+                    DescribeOutcome::Quarantined(error) => {
+                        tally.set_aside += 1;
+                        quarantined.push(hash.clone());
+                        eprintln!(
+                            "Set aside {path}: it took the model server down at {} px and again at {} px. Last error: {error}",
+                            vision::MAX_EDGE,
+                            vision::RETRY_MAX_EDGE
+                        );
+                    }
+                    DescribeOutcome::ServerDown(last) => {
+                        eprintln!("The model server went down while describing {path} and did not come back: {last}");
+                        server_down = Some(last);
+                        break 'pass;
+                    }
+                    DescribeOutcome::Braked(brake) => {
+                        braked = Some(brake);
+                        cancelled = true;
+                        break 'pass;
+                    }
+                    DescribeOutcome::Cancelled => {
+                        cancelled = true;
+                        abandoned = Some(name.clone());
+                        break 'pass;
+                    }
+                    DescribeOutcome::Lost => {
+                        tally.failed += 1;
+                        eprintln!("Vision worker for {path} ended without a result.");
+                    }
                 }
-                DescribeOutcome::Quarantined(error) => {
-                    tally.set_aside += 1;
-                    quarantined.push(hash.clone());
-                    eprintln!(
-                        "Set aside {path}: it took the model server down at {} px and again at {} px. Last error: {error}",
-                        vision::MAX_EDGE,
-                        vision::RETRY_MAX_EDGE
-                    );
+                done += 1;
+                // Each request re-armed the endpoint's idle countdown, so the keep-alive has nothing to
+                // do while a pass is grinding.
+                app.state::<ModelLease>().note_request();
+
+                if committed.elapsed() >= VISION_COMMIT_EVERY {
+                    // Not worth ending a run of many hours over: a virus scanner or a backup holding the
+                    // file outlasts the retries now and then. `results` is only cleared by a save that
+                    // worked, so the next one takes these along; the last one, after the loop, reports.
+                    if let Err(error) = commit_vision_results(root_buf, &mut results) {
+                        eprintln!("{error}; trying again with the next save.");
+                    }
+                    committed = std::time::Instant::now();
                 }
-                DescribeOutcome::ServerDown(last) => {
-                    eprintln!("The model server went down while describing {path} and did not come back: {last}");
-                    server_down = Some(last);
-                    break;
+                if let Err(error) = commit_vision_quarantine(root_buf, &mut quarantined) {
+                    eprintln!("{error}; trying again with the next image.");
                 }
-                DescribeOutcome::Braked(brake) => {
-                    braked = Some(brake);
-                    cancelled = true;
-                    break;
+
+                // Fail fast: if the first few requests all bounce off the endpoint with nothing
+                // described, the model is unloaded, the server is down, or the API token is wrong —
+                // grinding through (and re-encoding) every remaining image would just fail identically.
+                // Abort loudly with the server's own error so the user can fix it, instead of the old
+                // behaviour of silent slow progress the run never recovers from.
+                if tally.described + tally.refused + tally.blank == 0 && endpoint_failures >= VISION_FAIL_FAST_ATTEMPTS {
+                    let reason = last_endpoint_error.unwrap_or_else(|| "unknown error".to_string());
+                    return Err(format!(
+                        "Describe aborted: the vision endpoint failed on the first {endpoint_failures} \
+                         image(s) with nothing described. Check that a model is loaded in LM Studio and \
+                         that the endpoint and API token in Settings are correct. Last error: {reason}"
+                    ));
                 }
-                DescribeOutcome::Cancelled => {
-                    cancelled = true;
-                    abandoned = Some(name.clone());
-                    break;
-                }
-                DescribeOutcome::Lost => {
-                    tally.failed += 1;
-                    eprintln!("Vision worker for {path} ended without a result.");
-                }
+
+                let _ = app.emit(
+                    "vision-analysis-progress",
+                    TextAnalysisProgress { processed: done, total, current_name: name.clone() },
+                );
             }
-            done += 1;
-            // Each request re-armed the endpoint's idle countdown, so the keep-alive has nothing to
-            // do while a pass is grinding.
-            app.state::<ModelLease>().note_request();
-
-            // Commit each result promptly so a stop resumes with at most the in-flight image redone.
-            commit_vision_results(root_buf, &mut results)?;
-            commit_vision_quarantine(root_buf, &mut quarantined)?;
-
-            // Fail fast: if the first few requests all bounce off the endpoint with nothing
-            // described, the model is unloaded, the server is down, or the API token is wrong —
-            // grinding through (and re-encoding) every remaining image would just fail identically.
-            // Abort loudly with the server's own error so the user can fix it, instead of the old
-            // behaviour of silent slow progress the run never recovers from.
-            if tally.described == 0 && endpoint_failures >= VISION_FAIL_FAST_ATTEMPTS {
-                let reason = last_endpoint_error.unwrap_or_else(|| "unknown error".to_string());
-                return Err(format!(
-                    "Describe aborted: the vision endpoint failed on the first {endpoint_failures} \
-                     image(s) with nothing described. Check that a model is loaded in LM Studio and \
-                     that the endpoint and API token in Settings are correct. Last error: {reason}"
-                ));
-            }
-
-            let _ = app.emit(
-                "vision-analysis-progress",
-                TextAnalysisProgress { processed: index + 1, total, current_name: name.clone() },
-            );
         }
 
         commit_vision_results(root_buf, &mut results)?;
         commit_vision_quarantine(root_buf, &mut quarantined)?;
         write_vision_index(root_buf, &desc_dir)?;
-        pass_timings::record(app, "vision", done, started.elapsed());
+        pass_timings::record(app, VISION_TIMING, done, started.elapsed());
 
         let described_ok = tally.described;
         if let Some(reason) = server_down {
@@ -7132,6 +7518,15 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
         };
         if let Some(name) = abandoned {
             message.push_str(&format!(" “{name}” was mid-description and was discarded — it will be redone next run."));
+        }
+        if tally.refused > 0 {
+            message.push_str(&format!(
+                " ⚠ {} possibly refused by {model} — see Content rating in the Analysis panel.",
+                tally.refused
+            ));
+        }
+        if tally.blank > 0 {
+            message.push_str(&format!(" {} came back without a usable answer and rated Unsure.", tally.blank));
         }
         if tally.failed > 0 {
             message.push_str(&format!(" {} failed (see logs; endpoint {endpoint}).", tally.failed));
@@ -7990,6 +8385,7 @@ mod pending_selection_tests {
             suggestive_score: None,
             video_title: None,
             vision_desc_chars: None,
+            rating: None,
         }
     }
 
@@ -8128,43 +8524,38 @@ mod pending_selection_tests {
         assert_eq!(forced.len(), 2, "a forced re-describe is a person asking, so it tries the crasher too");
     }
 
+    /// Everything without a record is Describe's work, in the order that matters: new captures, then
+    /// what NudeNet hinted at, then the described backlog, then a video's surplus frames.
     #[test]
-    fn describe_reports_where_its_missing_images_went() {
-        // The four reasons Describe's queue is shorter than the library, each of which has to be
-        // countable — "3 to describe" out of thousands reads as a bug until the skips explain it.
+    fn describe_takes_every_unrated_image_most_useful_first() {
         let mut config = LibraryConfig::default();
-        config.excluded_analysis_categories = vec!["High Text".to_string()];
-        config.images.insert("explicit".to_string(), ImageRecord {
-            nsfw_score: Some(0.99),
-            ..Default::default()
-        });
-        config.images.insert("unsampled".to_string(), ImageRecord {
-            nsfw_score: Some(0.0),
-            ..Default::default()
-        });
-        config.images.insert("sampled".to_string(), ImageRecord {
-            nsfw_score: Some(0.0),
-            ..Default::default()
-        });
-        config.images.insert("hightext".to_string(), ImageRecord {
-            nsfw_score: Some(0.0),
-            category: Some("High Text".to_string()),
-            ..Default::default()
-        });
-        config.images.insert("described".to_string(), ImageRecord {
-            nsfw_score: Some(0.0),
+        config.excluded_analysis_categories = vec!["Low quality".to_string(), EXPLICIT_CATEGORY.to_string()];
+        let described = |score: f32| ImageRecord {
+            nsfw_score: Some(score),
             vision_desc_chars: Some(400),
             ..Default::default()
-        });
+        };
+        for (hash, record) in [
+            ("surplus", ImageRecord { nsfw_score: Some(0.0), ..Default::default() }),
+            ("backlog", described(0.0)),
+            ("hinted", described(0.06)),
+            // Explicit is switched off for analysis, as in the live library — and still gets rated.
+            ("explicit", ImageRecord { category: Some(EXPLICIT_CATEGORY.to_string()), ..described(0.99) }),
+            ("lowquality", ImageRecord { category: Some("Low quality".to_string()), ..described(0.0) }),
+            ("rated", described(0.0)),
+            ("refused", described(0.0)),
+        ] {
+            config.images.insert(hash.to_string(), record);
+        }
+        config.ratings = Some(Arc::new(
+            [("rated", Rating::Safe), ("refused", Rating::Refused)]
+                .into_iter()
+                .map(|(hash, rating)| (hash.to_string(), records::Rated { rating, kpop: false }))
+                .collect(),
+        ));
+        let names = ["surplus", "backlog", "hinted", "explicit", "lowquality", "rated", "refused", "new"];
         let view = library_view(
-            vec![
-                image("explicit", "2026-01/a.png", "2026-01"),
-                image("unsampled", "2026-01/b.png", "2026-01"),
-                image("sampled", "2026-01/c.png", "2026-01"),
-                image("hightext", "2026-01/d.png", "2026-01"),
-                image("described", "2026-01/e.png", "2026-01"),
-                image("unscored", "2026-01/f.png", "2026-01"),
-            ],
+            names.iter().map(|name| image(name, &format!("2026-01/{name}.png"), "2026-01")).collect(),
             &["2026-01"],
         );
         let plan = ChunkPlan {
@@ -8173,18 +8564,21 @@ mod pending_selection_tests {
             samples_per_group: 1,
             groups: vec![chunker::ChunkGroup {
                 title: "Some Video".to_string(),
-                member_hashes: vec!["sampled".to_string(), "unsampled".to_string()],
-                selected_hashes: vec!["sampled".to_string()],
+                member_hashes: vec!["backlog".to_string(), "surplus".to_string()],
+                selected_hashes: vec!["backlog".to_string()],
             }],
         };
 
         let (pending, skips) = pending_vision(&view, &config, Some(&plan), false);
-        assert_eq!(hashes(&pending), vec!["sampled"]);
-        assert_eq!(skips.explicit, 1);
-        assert_eq!(skips.video, 1);
-        assert_eq!(skips.category, 1);
-        // An image nobody has scored yet is work the Explicit pass unlocks, not work that is done.
-        assert_eq!(skips.unscored, 1);
+        let order: Vec<&str> = pending.iter().map(|image| image.hash.as_str()).collect();
+        assert_eq!(order.len(), 5, "{order:?}");
+        assert_eq!(order[0], "new", "an image NudeNet has never seen is not held back any more");
+        assert_eq!(HashSet::from([order[1], order[2]]), HashSet::from(["hinted", "explicit"]));
+        assert_eq!(order[3..], ["backlog", "surplus"]);
+        assert_eq!(skips.category, 1, "Low quality stays switched off");
+
+        let (forced, _) = pending_vision(&view, &config, Some(&plan), true);
+        assert_eq!(forced.len(), 7, "a forced run asks again, the refused one included");
     }
 
     #[test]
@@ -8309,8 +8703,7 @@ mod pending_selection_tests {
         println!("  Video Dedup  {}", pending_chunk(&view, &config, false).len());
         println!("  Text         {}", pending_text(&view, &config, false).len());
         println!("  Extract Text {}", pending_text_extraction(&view, &config, false).len());
-        println!("  Describe     {}  (skipped: {} unscored, {} explicit, {} deduped frames, {} omitted categories)",
-            vision.len(), skips.unscored, skips.explicit, skips.video, skips.category);
+        println!("  Describe     {}  (skipped: {} omitted categories)", vision.len(), skips.category);
     }
 
     #[test]
@@ -8829,7 +9222,7 @@ mod scheduled_queue_tests {
     }
 
     /// The counts the panel shows have to be the passes' own answer, not a second implementation of
-    /// it. A described, scored image is work for nobody; an untouched one is work for everybody.
+    /// it. An untouched image is work for every pass, one a pass has finished is not.
     #[test]
     fn queue_counts_come_out_of_the_same_selectors_the_passes_use() {
         let config = config_with(&[
@@ -8850,9 +9243,8 @@ mod scheduled_queue_tests {
 
         assert_eq!(pending_for_passes(&pending, PASS_BIT_NSFW), 1);
         assert_eq!(pending_for_passes(&pending, PASS_BIT_OCR), 1);
-        // Describe never looks at an unscored image, so `fresh` is not its work *yet*.
-        assert_eq!(pending_for_passes(&pending, PASS_BIT_VISION), 0);
-        assert_eq!(pending.vision_skipped_unscored, 1);
+        // Both: `done` was described before records existed, so it has no content rating yet.
+        assert_eq!(pending_for_passes(&pending, PASS_BIT_VISION), 2);
     }
 
     /// A union, never a sum — the same rule the toolbar's readout follows. An image that is new to
@@ -8901,17 +9293,6 @@ mod scheduled_queue_tests {
             "Explicit, Text and video titles default on; OCR extraction and Describe default off"
         );
         assert_eq!(title_limit_minutes(&AppSettings::default()), DEFAULT_TITLE_LIMIT_MINUTES, "unset is a limit, not unlimited");
-    }
-
-    /// The gate skip. Descriptions that Explicit would unlock are invisible to the vision count at
-    /// the moment it is taken, so calling the run empty on that count alone would skip a pass with
-    /// thousands of images waiting — the expensive direction of this decision.
-    #[test]
-    fn unscored_images_still_count_as_description_work_when_explicit_runs() {
-        let queue = PassQueue { vision: 0, vision_unlockable: 4_000, ..PassQueue::default() };
-
-        assert!(queue.has_vision_work(true), "Explicit unlocks them in this same run");
-        assert!(!queue.has_vision_work(false), "with scoring off they stay out of reach all night");
     }
 
     #[test]
@@ -9186,7 +9567,7 @@ Content-Length: 0
         let started = Instant::now();
         let outcome = cancellable::until_cancelled(&|| stop.load(Ordering::SeqCst), move || {
             let agent = build_agent();
-            vision::describe_image(&agent, &endpoint, "stub-model", None, DESCRIBE_PROMPT, &path, vision::MAX_EDGE)
+            vision::catalogue_image(&agent, &endpoint, "stub-model", None, &path, vision::MAX_EDGE)
         });
         let elapsed = started.elapsed();
 
@@ -9224,7 +9605,7 @@ Content-Length: 0
         let path = image_path.clone();
         let started = Instant::now();
         let outcome = cancellable::until_cancelled_or_deadline(&|| false, Duration::from_millis(300), move || {
-            vision::describe_image(&build_agent(), &endpoint, "stub-model", None, DESCRIBE_PROMPT, &path, vision::MAX_EDGE)
+            vision::catalogue_image(&build_agent(), &endpoint, "stub-model", None, &path, vision::MAX_EDGE)
         });
         let elapsed = started.elapsed();
 
@@ -9255,7 +9636,10 @@ mod describe_recovery_tests {
             |edge| {
                 edges.borrow_mut().push(edge);
                 match replies.borrow_mut().next().expect("an attempt nobody scripted") {
-                    Ok(text) => Interrupted::Done(Ok(text.to_string())),
+                    Ok(text) => Interrupted::Done(Ok(records::Reply::Record(Box::new(records::Record {
+                        description: text.to_string(),
+                        ..Default::default()
+                    })))),
                     Err(error) => Interrupted::Done(Err(error.to_string())),
                 }
             },
@@ -9271,7 +9655,7 @@ mod describe_recovery_tests {
     #[test]
     fn a_description_that_works_is_sent_once_at_full_size() {
         let (outcome, edges, checked) = run(vec![Ok("a desk")], vec![]);
-        assert!(matches!(outcome, DescribeOutcome::Described { retried_smaller: false, .. }));
+        assert!(matches!(outcome, DescribeOutcome::Answered { retried_smaller: false, .. }));
         assert_eq!(edges, vec![vision::MAX_EDGE]);
         assert_eq!(checked, 0, "a success never asks after the server");
     }
@@ -9288,7 +9672,7 @@ mod describe_recovery_tests {
     #[test]
     fn a_server_that_went_down_is_waited_for_and_the_same_image_retried_smaller() {
         let (outcome, edges, _) = run(vec![Err("Channel Error"), Ok("a desk")], vec![EngineCheck::Recovered]);
-        assert!(matches!(outcome, DescribeOutcome::Described { retried_smaller: true, .. }));
+        assert!(matches!(outcome, DescribeOutcome::Answered { retried_smaller: true, .. }));
         assert_eq!(edges, vec![vision::MAX_EDGE, vision::RETRY_MAX_EDGE]);
     }
 
@@ -9370,14 +9754,14 @@ mod describe_recovery_tests {
             vec![Err("Channel Error"), Err(UNLOADED), Ok("a desk")],
             vec![EngineCheck::Recovered, EngineCheck::Recovered],
         );
-        assert!(matches!(outcome, DescribeOutcome::Described { retried_smaller: true, .. }));
+        assert!(matches!(outcome, DescribeOutcome::Answered { retried_smaller: true, .. }));
         assert_eq!(edges, vec![vision::MAX_EDGE, vision::RETRY_MAX_EDGE, vision::RETRY_MAX_EDGE]);
     }
 
     #[test]
     fn an_unload_at_full_size_is_retried_at_full_size() {
         let (outcome, edges, _) = run(vec![Err(UNLOADED), Ok("a desk")], vec![EngineCheck::Recovered]);
-        assert!(matches!(outcome, DescribeOutcome::Described { retried_smaller: false, .. }));
+        assert!(matches!(outcome, DescribeOutcome::Answered { retried_smaller: false, .. }));
         assert_eq!(edges, vec![vision::MAX_EDGE, vision::MAX_EDGE]);
     }
 
@@ -9397,13 +9781,13 @@ mod describe_recovery_tests {
     fn a_request_nobody_answered_is_tried_once_more_even_with_the_server_up() {
         let unanswered = format!("{} 300 s", cancellable::NO_ANSWER);
         let (outcome, edges, _) = run(vec![Err(&unanswered), Ok("a desk")], vec![EngineCheck::Healthy]);
-        assert!(matches!(outcome, DescribeOutcome::Described { retried_smaller: false, .. }));
+        assert!(matches!(outcome, DescribeOutcome::Answered { retried_smaller: false, .. }));
         assert_eq!(edges, vec![vision::MAX_EDGE, vision::MAX_EDGE]);
     }
 
     #[test]
     fn the_nightly_counts_say_what_failed_and_what_was_set_aside() {
-        let tally = VisionTally { described: 212, failed: 3, set_aside: 1, smaller: 2, outages: 4, ended_early: None };
+        let tally = VisionTally { described: 212, failed: 3, set_aside: 1, smaller: 2, outages: 4, ended_early: None, ..VisionTally::default() };
         assert_eq!(
             tally.sentence(),
             "212 described, 3 failed, 1 set aside for crashing the model server, 2 only at the smaller \
@@ -9439,7 +9823,7 @@ mod describe_recovery_tests {
         total.add(VisionTally { described: 5, set_aside: 1, ended_early: Some("x".to_string()), ..Default::default() });
         assert_eq!(
             total,
-            VisionTally { described: 15, failed: 1, set_aside: 1, smaller: 0, outages: 2, ended_early: Some("x".to_string()) }
+            VisionTally { described: 15, failed: 1, set_aside: 1, smaller: 0, outages: 2, ended_early: Some("x".to_string()), ..VisionTally::default() }
         );
     }
 }
@@ -9608,6 +9992,11 @@ pub fn run() {
             get_pipeline_overview,
             open_kpop_terms_file,
             preview_rules,
+            get_rating_overview,
+            set_ratings_in_use,
+            ask_again_unanswered,
+            refresh_search_index,
+            search_images,
             remove_kpop_title,
             analyze_nsfw,
             apply_geo_review,
@@ -9736,8 +10125,7 @@ mod e2e_tests {
         let view = scan_and_reconcile(root).expect("scan");
         eprintln!("\n[1] scanned {} images", view.images.len());
 
-        // 2. Mark every record NSFW-safe. In real use you run Explicit first; Describe skips explicit
-        //    AND not-yet-scored images, so this stands in for that prerequisite.
+        // 2. Mark every record NudeNet-safe, so nothing is moved ahead in the queue.
         {
             let mut config = load_library_config(root);
             for record in config.images.values_mut() {
@@ -9799,22 +10187,16 @@ mod e2e_tests {
                 continue;
             }
             let my_desc = my_description_for(&image.name);
-            fs::write(&resp_file, my_desc).unwrap();
+            let answer = records::Record { description: my_desc.to_string(), ..Default::default() };
+            fs::write(&resp_file, serde_json::to_string(&answer).unwrap()).unwrap();
 
-            let returned = vision::describe_image(
-                &agent,
-                &endpoint,
-                model,
-                None,
-                DESCRIBE_PROMPT,
-                Path::new(&image.path),
-                vision::MAX_EDGE,
-            )
-                .expect("describe_image should reach the stub");
-            assert_eq!(returned.trim(), my_desc.trim(), "round-trip must return exactly what the model produced");
+            let reply = vision::catalogue_image(&agent, &endpoint, model, None, Path::new(&image.path), vision::MAX_EDGE)
+                .expect("catalogue_image should reach the stub");
+            let records::Reply::Record(record) = reply else { panic!("the stub must answer with a record: {reply:?}") };
+            assert_eq!(record.description.trim(), my_desc.trim(), "round-trip must return exactly what the model produced");
 
             let title = config.images.get(&image.hash).and_then(|r| r.video_title.clone()).filter(|t| !t.is_empty());
-            let chars = write_vision_description(&desc_dir, &image.hash, &image.relative_path, &image.name, title.as_deref(), &returned, model).unwrap();
+            let chars = write_vision_description(&desc_dir, &image.hash, &image.relative_path, &image.name, title.as_deref(), &record, model).unwrap();
             commit_vision_results(root, &mut vec![(image.hash.clone(), chars)]).unwrap();
             described += 1;
             eprintln!("    DESCRIBED {} ({} chars)", image.name, chars);
@@ -9825,5 +10207,268 @@ mod e2e_tests {
         assert!(chunk_plan_path(root).exists(), "chunk plan file must exist");
         assert!(desc_dir.join(VISION_INDEX_FILE_NAME).exists(), "description index must exist");
         assert!(described >= 3, "should describe the sampled frames plus the standalone images");
+    }
+}
+
+#[cfg(test)]
+mod content_rating_tests {
+    use super::*;
+
+    /// A library of one image per rating, all filed by the rules as they stood before ratings.
+    fn library(in_use: bool, images: &[(&str, ImageRecord, Option<(Rating, bool)>)]) -> LibraryConfig {
+        LibraryConfig {
+            ratings_in_use: in_use,
+            nsfw_score_threshold: Some(0.4),
+            images: images.iter().map(|(hash, record, _)| (hash.to_string(), record.clone())).collect(),
+            ratings: Some(Arc::new(
+                images
+                    .iter()
+                    .filter_map(|(hash, _, rated)| {
+                        rated.map(|(rating, kpop)| (hash.to_string(), records::Rated { rating, kpop }))
+                    })
+                    .collect(),
+            )),
+            ..LibraryConfig::default()
+        }
+    }
+
+    fn scored(explicit: f32, words: u32) -> ImageRecord {
+        ImageRecord {
+            last_known_path: "2026-01/a.png".to_string(),
+            nsfw_score: Some(explicit),
+            suggestive_score: Some(0.0),
+            ocr_word_count: Some(words),
+            ocr_text_area_ratio: Some(0.0),
+            ..ImageRecord::default()
+        }
+    }
+
+    fn category<'a>(config: &'a LibraryConfig, hash: &str) -> &'a str {
+        config.images[hash].category.as_deref().unwrap_or("-")
+    }
+
+    /// The promise the preview rests on: until the user switches ratings on, nothing moves for them.
+    #[test]
+    fn ratings_move_nothing_until_they_are_switched_on() {
+        let images = [
+            ("a", scored(0.0, 3), Some((Rating::Explicit, false))),
+            ("b", scored(0.9, 3), Some((Rating::Safe, false))),
+        ];
+        let mut config = library(false, &images);
+        apply_rules(&mut config);
+        assert_eq!((category(&config, "a"), category(&config, "b")), (LOW_TEXT_CATEGORY, EXPLICIT_CATEGORY));
+        assert!(!config.categories.iter().any(|name| name == NUDITY_CATEGORY));
+
+        config.ratings_in_use = true;
+        let (diff, _) = apply_rules(&mut config);
+        assert_eq!((category(&config, "a"), category(&config, "b")), (EXPLICIT_CATEGORY, LOW_TEXT_CATEGORY));
+        assert_eq!(diff.changed, 2);
+
+        // And back: NudeNet's scores were never touched, so its verdicts return.
+        config.ratings_in_use = false;
+        apply_rules(&mut config);
+        assert_eq!((category(&config, "a"), category(&config, "b")), (LOW_TEXT_CATEGORY, EXPLICIT_CATEGORY));
+    }
+
+    #[test]
+    fn each_rating_files_its_image_and_an_uncertain_one_stays_put() {
+        let mut config = library(true, &[
+            ("explicit", scored(0.0, 3), Some((Rating::Explicit, false))),
+            ("nudity", scored(0.9, 3), Some((Rating::Nudity, false))),
+            ("suggestive", scored(0.0, 900), Some((Rating::Suggestive, false))),
+            ("safe", scored(0.9, 900), Some((Rating::Safe, false))),
+            ("unsure", scored(0.9, 3), Some((Rating::Unsure, false))),
+            ("refused", scored(0.9, 3), Some((Rating::Refused, false))),
+            ("unrated", scored(0.9, 3), None),
+        ]);
+        apply_rules(&mut config);
+        assert_eq!(category(&config, "explicit"), EXPLICIT_CATEGORY);
+        assert_eq!(category(&config, "nudity"), NUDITY_CATEGORY);
+        assert_eq!(category(&config, "suggestive"), SUGGESTIVE_CATEGORY, "text on it does not matter");
+        assert_eq!(category(&config, "safe"), HIGH_TEXT_CATEGORY);
+        for hash in ["unsure", "refused", "unrated"] {
+            assert_eq!(category(&config, hash), EXPLICIT_CATEGORY, "{hash}: NudeNet still decides");
+        }
+        // A second save changes nothing — `classified_at` drives the dashboard's activity strip.
+        assert_eq!(apply_rules(&mut config).0.changed, 0);
+    }
+
+    #[test]
+    fn kpop_takes_a_suggestive_frame_but_not_a_nude_one() {
+        let titled = |rating| {
+            let mut record = scored(0.0, 3);
+            record.video_title = Some("aespa 'LEMONADE' MV".to_string());
+            (record, Some((rating, true)))
+        };
+        let (revealing, rated) = titled(Rating::Suggestive);
+        let (nude, nude_rated) = titled(Rating::Nudity);
+        let mut config = library(true, &[
+            ("revealing", revealing.clone(), rated),
+            ("nude", nude, nude_rated),
+            ("untitled", scored(0.0, 3), Some((Rating::Suggestive, true))),
+            ("lyrics", ImageRecord { ocr_word_count: Some(900), ..revealing }, rated),
+        ]);
+        apply_rules(&mut config);
+        assert_eq!(category(&config, "revealing"), kpop::KPOP_CATEGORY);
+        assert_eq!(category(&config, "nude"), NUDITY_CATEGORY);
+        assert_eq!(category(&config, "untitled"), kpop::KPOP_CATEGORY, "the model saw K-pop where no title said so");
+        assert_eq!(category(&config, "lyrics"), HIGH_TEXT_CATEGORY, "High text should be high text");
+        assert_eq!(apply_rules(&mut config).0.changed, 0);
+    }
+
+    #[test]
+    fn a_hand_sorted_image_never_moves() {
+        let mut manual = scored(0.0, 3);
+        manual.category = Some("Guest safe".to_string());
+        manual.classified_by = Some("manual".to_string());
+        let mut config = library(true, &[("a", manual, Some((Rating::Explicit, false)))]);
+        apply_rules(&mut config);
+        assert_eq!(category(&config, "a"), "Guest safe");
+    }
+
+    #[test]
+    fn a_refusal_reaches_the_summary_of_the_night() {
+        let tally = VisionTally { described: 40, refused: 3, blank: 1, ..VisionTally::default() };
+        assert_eq!(tally.sentence(), "40 described, 3 possibly refused by the model, 1 without a usable answer.");
+    }
+}
+
+#[cfg(test)]
+mod sidecar_safety_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("icat-sidecar-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn one_image() -> LibraryConfig {
+        LibraryConfig {
+            images: HashMap::from([("a".to_string(), ImageRecord { category: Some("Guest safe".into()), ..Default::default() })]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_library_that_cannot_be_read_is_never_overwritten() {
+        let root = scratch("broken");
+        for broken in ["", "{ \"images\": { \"a\": { \"lastKno"] {
+            fs::write(sidecar_path(&root), broken).unwrap();
+            let config = load_library_config(&root);
+            assert!(config.images.is_empty() && config.unreadable.is_some());
+            assert!(save_library_config(&root, &config).unwrap_err().starts_with("Nothing was saved"));
+            // The shape every pass uses.
+            let mut results = vec![("a".to_string(), 5)];
+            assert!(commit_vision_results(&root, &mut results).is_err());
+            assert_eq!(results.len(), 1, "kept for the next save");
+            assert_eq!(fs::read_to_string(sidecar_path(&root)).unwrap(), broken, "left exactly as it was");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_new_library_still_starts_empty_and_saves() {
+        let root = scratch("new");
+        let config = load_library_config(&root);
+        assert!(config.unreadable.is_none());
+        save_library_config(&root, &config).unwrap();
+        save_library_config(&root, &one_image()).unwrap();
+        assert_eq!(load_library_config(&root).images["a"].category.as_deref(), Some("Guest safe"));
+        let left: Vec<_> = fs::read_dir(&root).unwrap().filter_map(|entry| entry.ok()).map(|entry| entry.file_name()).collect();
+        assert_eq!(left, [SIDECAR_FILE_NAME], "no temporary file stays behind");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Another program half-way through writing: wait for it instead of believing it.
+    #[test]
+    fn a_read_that_lands_in_the_middle_of_a_write_waits_for_the_rest() {
+        let root = scratch("torn");
+        save_library_config(&root, &one_image()).unwrap();
+        let whole = fs::read_to_string(sidecar_path(&root)).unwrap();
+        fs::write(sidecar_path(&root), &whole[..whole.len() / 2]).unwrap();
+        let path = sidecar_path(&root);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            fs::write(path, whole).unwrap();
+        });
+        let config = load_library_config(&root);
+        writer.join().unwrap();
+        assert!(config.unreadable.is_none());
+        assert_eq!(config.images.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Opens the library the way Python's `open()` or a scanner does: nobody may replace it meanwhile.
+    fn hold_open(root: &Path) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const READ_AND_WRITE_BUT_NOT_DELETE: u32 = 0x1 | 0x2;
+        fs::OpenOptions::new().read(true).share_mode(READ_AND_WRITE_BUT_NOT_DELETE).open(sidecar_path(root)).unwrap()
+    }
+
+    #[test]
+    fn a_save_waits_for_a_program_that_holds_the_file() {
+        let root = scratch("held");
+        save_library_config(&root, &LibraryConfig::default()).unwrap();
+        let held = hold_open(&root);
+        assert!(fs::rename(sidecar_path(&root), root.join("elsewhere")).is_err(), "the hold has to be a real one");
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1800));
+            drop(held);
+        });
+        save_library_config(&root, &one_image()).unwrap();
+        reader.join().unwrap();
+        assert_eq!(load_library_config(&root).images.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Held for longer than any save waits: refused, nothing lost, and the next save takes it along.
+    #[test]
+    fn results_survive_a_save_that_was_refused() {
+        let root = scratch("refused");
+        save_library_config(&root, &one_image()).unwrap();
+        let held = hold_open(&root);
+        let mut results = vec![("a".to_string(), 5)];
+        assert!(commit_vision_results(&root, &mut results).is_err());
+        assert_eq!(results.len(), 1);
+        assert_eq!(load_library_config(&root).images["a"].vision_desc_chars, None, "the old file, whole");
+        drop(held);
+        commit_vision_results(&root, &mut results).unwrap();
+        assert!(results.is_empty());
+        assert_eq!(load_library_config(&root).images["a"].vision_desc_chars, Some(5));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn readers_never_see_a_half_written_library() {
+        let root = scratch("atomic");
+        let mut big = one_image();
+        for n in 0..4000 {
+            big.images.insert(format!("image-{n}"), ImageRecord { last_known_path: format!("2026-01/{n}.png"), ..Default::default() });
+        }
+        save_library_config(&root, &big).unwrap();
+        let (path, stop) = (sidecar_path(&root), Arc::new(AtomicBool::new(false)));
+        let reader = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                let (mut reads, mut torn) = (0, 0);
+                while !stop.load(Ordering::SeqCst) {
+                    if let Ok(data) = fs::read_to_string(&path) {
+                        reads += 1;
+                        torn += usize::from(serde_json::from_str::<LibraryConfig>(&data).is_err());
+                    }
+                }
+                (reads, torn)
+            }
+        });
+        for _ in 0..25 {
+            save_library_config(&root, &big).unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        let (reads, torn) = reader.join().unwrap();
+        assert!(reads > 0);
+        assert_eq!(torn, 0, "of {reads} reads");
+        let _ = fs::remove_dir_all(&root);
     }
 }

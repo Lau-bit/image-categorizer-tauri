@@ -1,4 +1,5 @@
-//! `icat` — the agent-facing door to the extracted-text layer.
+//! `icat` — the agent-facing door to the image library: what every picture shows (`find`, `image`)
+//! and the extracted-text layer (everything else).
 //!
 //! This exists because the GUI cannot be the interface. Synthetic input to a WebView2 window can
 //! only be delivered to the foreground, so any agent driving the UI steals the focus of whoever is
@@ -26,17 +27,22 @@ use crate::{
     apply_idle_ttl, build_text_index_for, commit_extraction_results, indexed_categories,
     load_library_config, now_iso, pending_text_extraction, save_library_config, scan_and_reconcile,
     text_dir_path, text_index_staleness, vision_api_key, vision_endpoint, vision_model, topics,
-    vision, AppSettings, SidecarLock,
+    find_images, records, search, search_sources, vision, AppSettings, SidecarLock,
 };
 
-const USAGE: &str = r#"icat — search the text Image Categorizer extracted from your screenshots
+const USAGE: &str = r#"icat — find images in the Image Categorizer library, and read what is on them
 
 USAGE
   icat <command> [options]
 
 COMMANDS
+  find <query>                WHICH IMAGE: ranked over title, description, tags, app,
+                              place, filename and on-screen text. Start here.
+  image <hash|path>           everything known about one image: rating, description,
+                              tags, title, place, on-screen text
   status                      index vintage, coverage, folder scope
-  search <query>              rank documents; quoted "phrases" supported
+  search <query>              WHAT WAS ON SCREEN: rank extracted text only; quoted
+                              "phrases" supported
   timeline                    images and keywords per time bucket
   show <hash|path>            one document's full text
   categorize --to <category>  assign a category to hits or hashes
@@ -50,6 +56,20 @@ COMMON OPTIONS
   --json              machine-readable output
   --raw               skip credential redaction (local reading only)
   --no-build          fail instead of building a missing or stale index
+
+FIND QUERY
+  beach sunset                every word, in any form; beginnings of words count
+  "os error 5"                that exact phrase
+  -night                      without that word
+  title: tag: place: app: text: name: description:   only there, e.g. tag:beach
+  rating:nudity               safe | suggestive | nudity | explicit | unsure | refused
+                              (only images the local model has rated so far)
+  If no image has every word, images with some of them are listed, and it says so.
+
+FIND OPTIONS
+  --rating / --category / --folder <name>   repeatable
+  --from / --to, -k <n> (default 20), --budget <chars> (default 6000)
+  --full              the whole description instead of the matching excerpt
 
 SEARCH / TIMELINE OPTIONS
   --from <when>       2026-08-03 | 2026-08-03T14:00 | 7d | today | yesterday
@@ -82,6 +102,9 @@ CATEGORIZE OPTIONS
                       because `--to` already names the category.
 
 EXAMPLES
+  icat find "woman beach sunset" --from 30d
+  icat find "tag:landscape norway" -k 5 --full --json
+  icat image a3f9c2b1d4e5f607
   icat search "webview2 cdp" --from 7d
   icat search "\"os error 5\"" --budget 3000 --json
   icat timeline --from 2026-08-01 --bucket 24
@@ -108,6 +131,8 @@ pub fn run() -> i32 {
 
     let result = match args.command.as_str() {
         "status" => cmd_status(&args),
+        "find" => cmd_find(&args),
+        "image" => cmd_image(&args),
         "search" => cmd_search(&args),
         "timeline" => cmd_timeline(&args),
         "show" => cmd_show(&args),
@@ -570,6 +595,203 @@ fn cmd_index(args: &Args) -> Result<(), String> {
                 index.report.skipped_empty
             );
         }
+    }
+    Ok(())
+}
+
+/// Brings the image search index up to date, saying so when it takes a while. Unlike OCR or the model
+/// this only reads files already on disk, so it never needs asking for.
+fn ensure_search_index(root: &Path, config: &crate::LibraryConfig, args: &Args) -> Result<(), String> {
+    if search::is_current(root) {
+        return Ok(());
+    }
+    if args.is_set("no-build") {
+        return Err("the search index is missing or out of date, and --no-build was given".to_string());
+    }
+    let mut said = false;
+    search::sync(root, &search_sources(config), |done, total| {
+        if total > 2000 && (!said || done == total) {
+            said = true;
+            eprintln!("indexing images: {done} of {total}");
+        }
+    })?;
+    Ok(())
+}
+
+fn image_json(hash: &str, image: &crate::ImageRecord, record: Option<&records::Record>, rating: Option<records::Rating>, raw: bool) -> serde_json::Value {
+    let at = image_time(image);
+    serde_json::json!({
+        "hash": hash,
+        "path": image.last_known_path,
+        "at": at.map(text_index::format_datetime),
+        "category": image.category,
+        "rating": rating.map(records::Rating::key),
+        "title": record.map(|r| maybe_redact(&r.title, raw)),
+        "tags": record.map(|r| r.tags.clone()),
+        "app": record.map(|r| r.app_or_site.clone()),
+        "location": record.map(|r| r.location.clone()),
+    })
+}
+
+/// When the picture was taken: from its filename (already local time), else the file's own time.
+fn image_time(image: &crate::ImageRecord) -> Option<i64> {
+    let name = image.last_known_path.rsplit('/').next().unwrap_or(&image.last_known_path);
+    text_index::timestamp_from_name(name).or_else(|| image.modified_ms.map(|ms| (ms / 1000) as i64))
+}
+
+fn cmd_find(args: &Args) -> Result<(), String> {
+    let mut query = args.positional.join(" ");
+    for rating in args.all("rating") {
+        query.push_str(&format!(" rating:{rating}"));
+    }
+    if search::Query::parse(&query).is_empty() {
+        return Err("find needs something to look for. `icat find \"beach sunset\"`".to_string());
+    }
+    let root = resolve_root(args)?;
+    let config = load_library_config(&root);
+    ensure_search_index(&root, &config, args)?;
+
+    let limit = match args.number("limit", 20)? {
+        0 => usize::MAX,
+        limit => limit,
+    };
+    let from = args.flag("from").map(|value| parse_when(value, false)).transpose()?;
+    let to = args.flag("to").map(|value| parse_when(value, true)).transpose()?;
+    let (categories, folders) = (args.all("category"), args.all("folder"));
+    let any_of = |wanted: &[String], value: &str| wanted.is_empty() || wanted.iter().any(|name| name.eq_ignore_ascii_case(value));
+
+    // Excerpts for every hit: the filters below decide which of them are shown, and they run after.
+    let found = find_images(&root, &query, usize::MAX)?;
+    let hits: Vec<(&search::Hit, &crate::ImageRecord)> = found
+        .hits
+        .iter()
+        .filter_map(|hit| Some((hit, config.images.get(&hit.hash)?)))
+        .filter(|(_, image)| any_of(&categories, image.category.as_deref().unwrap_or("")))
+        .filter(|(_, image)| any_of(&folders, crate::record_source_folder(&image.last_known_path)))
+        .filter(|(_, image)| {
+            (from.is_none() && to.is_none())
+                || image_time(image).is_some_and(|at| from.map_or(true, |from| at >= from) && to.map_or(true, |to| at <= to))
+        })
+        .collect();
+
+    let page = &hits[..hits.len().min(limit)];
+    let known = records::by_hash(&root, page.iter().map(|(hit, _)| hit.hash.as_str()));
+    let ratings = records::shared(&root);
+    let descriptions = root.join(crate::VISION_DESC_DIR_NAME);
+    let (budget, raw, full) = (args.number("budget", 6000)?, args.raw(), args.is_set("full"));
+    let mut used = 0;
+    let mut shown = Vec::new();
+    for (hit, image) in page {
+        let body = if full {
+            known.get(&hit.hash).map(|record| record.description.clone()).unwrap_or_else(|| {
+                fs::read_to_string(descriptions.join(format!("{}.txt", hit.hash))).unwrap_or_default()
+            })
+        } else {
+            hit.snippet.clone().unwrap_or_default()
+        };
+        let body = maybe_redact(&body, raw);
+        let chars = body.chars().count();
+        if budget > 0 && used + chars > budget && !shown.is_empty() {
+            break;
+        }
+        used += chars;
+        shown.push((hit, image, body));
+    }
+    let rating_of = |hash: &str| ratings.get(hash).map(|rated| rated.rating);
+
+    if args.json() {
+        let listed: Vec<_> = shown
+            .iter()
+            .map(|(hit, image, body)| {
+                let mut entry = image_json(&hit.hash, image, known.get(&hit.hash), rating_of(&hit.hash), raw);
+                entry[if full { "description" } else { "excerpt" }] = serde_json::json!(body);
+                entry
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "query": query, "matched": hits.len(), "shown": shown.len(), "someWordsOnly": found.loose,
+            "redacted": !raw, "images": listed,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        return Ok(());
+    }
+    println!("{} matched · {} shown{}", hits.len(), shown.len(), if raw { " · RAW" } else { "" });
+    if found.loose {
+        println!("no image has every word — these have some of them");
+    }
+    println!();
+    for (position, (hit, image, body)) in shown.iter().enumerate() {
+        println!(
+            "[{}] {} · {} · {}{}",
+            position + 1,
+            image_time(image).map(text_index::format_datetime).unwrap_or_default(),
+            hit.hash,
+            image.category.as_deref().unwrap_or("Unclassified"),
+            rating_of(&hit.hash).map(|rating| format!(" · rated {}", rating.key())).unwrap_or_default()
+        );
+        println!("     {}", image.last_known_path);
+        if let Some(record) = known.get(&hit.hash) {
+            if !record.title.is_empty() {
+                println!("     title: {}", maybe_redact(&record.title, raw));
+            }
+            if !record.tags.is_empty() {
+                println!("     tags: {}", record.tags.join(", "));
+            }
+        }
+        println!("     {body}\n");
+    }
+    Ok(())
+}
+
+fn cmd_image(args: &Args) -> Result<(), String> {
+    let target = args.positional.first().ok_or_else(|| "image needs a hash or a path".to_string())?;
+    let root = resolve_root(args)?;
+    let config = load_library_config(&root);
+    let needle = target.replace('\\', "/").to_lowercase();
+    let (hash, image) = config
+        .images
+        .get_key_value(target.as_str())
+        .or_else(|| {
+            config.images.iter().find(|(_, image)| {
+                let path = image.last_known_path.to_lowercase();
+                !path.is_empty() && (path == needle || path.ends_with(&format!("/{needle}")) || needle.ends_with(&format!("/{path}")))
+            })
+        })
+        .ok_or_else(|| format!("no image matches `{target}`"))?;
+    let raw = args.raw();
+    let record = records::by_hash(&root, [hash.as_str()]).remove(hash);
+    let rating = records::shared(&root).get(hash).map(|rated| rated.rating);
+    let description = record.as_ref().map(|record| record.description.clone()).or_else(|| {
+        fs::read_to_string(root.join(crate::VISION_DESC_DIR_NAME).join(format!("{hash}.txt"))).ok()
+    });
+    let description = maybe_redact(&description.unwrap_or_default(), raw);
+    let text = fs::read_to_string(text_index::text_file_path(&text_dir_path(&root), hash)).unwrap_or_default();
+    let text = maybe_redact(&text, raw);
+
+    if args.json() {
+        let mut entry = image_json(hash, image, record.as_ref(), rating, raw);
+        entry["absolutePath"] = serde_json::json!(root.join(&image.last_known_path).to_string_lossy());
+        entry["description"] = serde_json::json!(description);
+        entry["text"] = serde_json::json!(text);
+        entry["visible"] = serde_json::json!(record.as_ref().map(|record| &record.facts));
+        println!("{}", serde_json::to_string_pretty(&entry).unwrap_or_default());
+        return Ok(());
+    }
+    println!("{hash}  {}", image_time(image).map(text_index::format_datetime).unwrap_or_default());
+    println!("{}", root.join(&image.last_known_path).display());
+    println!("category: {}", image.category.as_deref().unwrap_or("Unclassified"));
+    println!("rating: {}", rating.map_or("not rated yet", records::Rating::key));
+    if let Some(record) = &record {
+        for (label, value) in [("title", &record.title), ("app", &record.app_or_site), ("location", &record.location)] {
+            if !value.is_empty() {
+                println!("{label}: {}", maybe_redact(value, raw));
+            }
+        }
+        println!("tags: {}", record.tags.join(", "));
+    }
+    println!("\n{}", if description.is_empty() { "(not described yet)" } else { &description });
+    if !text.trim().is_empty() {
+        println!("\n--- on screen ---\n{text}");
     }
     Ok(())
 }
