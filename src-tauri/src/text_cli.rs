@@ -59,6 +59,9 @@ COMMON OPTIONS
 
 FIND QUERY
   beach sunset                every word, in any form; beginnings of words count
+  car|automobile snow|winter  any one of the words joined by |, once per idea. Words are
+                              matched, not meanings: name the synonyms yourself.
+  "cat"|"cats"                whole words only (cat alone also finds Caterpillar)
   "os error 5"                that exact phrase
   -night                      without that word
   title: tag: place: app: text: name: description:   only there, e.g. tag:beach
@@ -103,6 +106,7 @@ CATEGORIZE OPTIONS
 
 EXAMPLES
   icat find "woman beach sunset" --from 30d
+  icat find "car|automobile|truck snow|snowy|winter road|highway"
   icat find "tag:landscape norway" -k 5 --full --json
   icat image a3f9c2b1d4e5f607
   icat search "webview2 cdp" --from 7d
@@ -660,12 +664,13 @@ fn cmd_find(args: &Args) -> Result<(), String> {
     let (categories, folders) = (args.all("category"), args.all("folder"));
     let any_of = |wanted: &[String], value: &str| wanted.is_empty() || wanted.iter().any(|name| name.eq_ignore_ascii_case(value));
 
-    // Excerpts for every hit: the filters below decide which of them are shown, and they run after.
-    let found = find_images(&root, &query, usize::MAX)?;
-    let hits: Vec<(&search::Hit, &crate::ImageRecord)> = found
+    // No excerpts yet: thousands may match, and the filters below decide which few are shown.
+    let found = find_images(&root, &query, 0)?;
+    let loose = found.loose;
+    let hits: Vec<(search::Hit, &crate::ImageRecord)> = found
         .hits
-        .iter()
-        .filter_map(|hit| Some((hit, config.images.get(&hit.hash)?)))
+        .into_iter()
+        .filter_map(|hit| config.images.get(&hit.hash).map(|image| (hit, image)))
         .filter(|(_, image)| any_of(&categories, image.category.as_deref().unwrap_or("")))
         .filter(|(_, image)| any_of(&folders, crate::record_source_folder(&image.last_known_path)))
         .filter(|(_, image)| {
@@ -674,14 +679,19 @@ fn cmd_find(args: &Args) -> Result<(), String> {
         })
         .collect();
 
-    let page = &hits[..hits.len().min(limit)];
+    let matched = hits.len();
+    let mut page = hits;
+    page.truncate(limit);
+    if !args.is_set("full") {
+        search::excerpts(&root, &search::Query::parse(&query), loose, page.iter_mut().map(|(hit, _)| hit))?;
+    }
     let known = records::by_hash(&root, page.iter().map(|(hit, _)| hit.hash.as_str()));
     let ratings = records::shared(&root);
     let descriptions = root.join(crate::VISION_DESC_DIR_NAME);
     let (budget, raw, full) = (args.number("budget", 6000)?, args.raw(), args.is_set("full"));
     let mut used = 0;
     let mut shown = Vec::new();
-    for (hit, image) in page {
+    for (hit, image) in &page {
         let body = if full {
             known.get(&hit.hash).map(|record| record.description.clone()).unwrap_or_else(|| {
                 fs::read_to_string(descriptions.join(format!("{}.txt", hit.hash))).unwrap_or_default()
@@ -704,19 +714,20 @@ fn cmd_find(args: &Args) -> Result<(), String> {
             .iter()
             .map(|(hit, image, body)| {
                 let mut entry = image_json(&hit.hash, image, known.get(&hit.hash), rating_of(&hit.hash), raw);
+                entry["absolutePath"] = serde_json::json!(root.join(&image.last_known_path).to_string_lossy());
                 entry[if full { "description" } else { "excerpt" }] = serde_json::json!(body);
                 entry
             })
             .collect();
         let payload = serde_json::json!({
-            "query": query, "matched": hits.len(), "shown": shown.len(), "someWordsOnly": found.loose,
+            "query": query, "matched": matched, "shown": shown.len(), "someWordsOnly": loose,
             "redacted": !raw, "images": listed,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
         return Ok(());
     }
-    println!("{} matched · {} shown{}", hits.len(), shown.len(), if raw { " · RAW" } else { "" });
-    if found.loose {
+    println!("{} matched · {} shown{}", matched, shown.len(), if raw { " · RAW" } else { "" });
+    if loose {
         println!("no image has every word — these have some of them");
     }
     println!();

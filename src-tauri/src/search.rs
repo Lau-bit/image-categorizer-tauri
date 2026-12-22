@@ -281,6 +281,34 @@ fn forms(word: &str) -> Vec<String> {
     all
 }
 
+/// The words of `text` as the tokenizer will see them, or `None` when it has none.
+fn phrase_of(text: &str) -> Option<String> {
+    let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// The FTS expression for one phrase. Quoting it keeps FTS5's own syntax out of reach.
+fn matching(phrase: &str, quoted: bool) -> String {
+    // Written both ways everywhere, and one is two words to the tokenizer.
+    if phrase == "kpop" || phrase == "k pop" {
+        return "(\"kpop\" OR \"k pop\")".to_string();
+    }
+    if quoted {
+        return format!("\"{phrase}\"");
+    }
+    if let Some([one, many]) = SAME.iter().find(|pair| pair.contains(&phrase)) {
+        return format!("(\"{one}\" OR \"{many}\")");
+    }
+    let mut expression = format!("\"{phrase}\"*");
+    if !phrase.contains(' ') {
+        for form in forms(phrase) {
+            expression.push_str(&format!(" OR \"{form}\""));
+        }
+        expression = format!("({expression})");
+    }
+    expression
+}
+
 /// A typed query, taken apart.
 #[derive(Debug, Default, PartialEq)]
 pub struct Query {
@@ -292,8 +320,8 @@ pub struct Query {
 }
 
 impl Query {
-    /// `beach sunset` both words, in any form and as beginnings of words · `"os error 5"` that phrase ·
-    /// `-night` without it · `title:` `tag:` `place:` `app:` `text:` `name:` only there · `rating:safe`.
+    /// `beach sunset` both words, in any form and as beginnings of words · `car|automobile snow` either
+    /// of the first two · `"os error 5"` that phrase · `-night` without it · `title:` `tag:` `place:` `app:` `text:` `name:` only there · `rating:safe`.
     pub fn parse(input: &str) -> Query {
         let mut query = Query::default();
         let mut glue = Vec::new();
@@ -318,33 +346,20 @@ impl Query {
                 },
                 _ => (None, raw.as_str()),
             };
-            // What the tokenizer will see. Quoting each run keeps FTS5's own syntax out of reach.
-            let words: Vec<String> =
-                body.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect();
-            if words.is_empty() {
-                continue;
-            }
-            let phrase = words.join(" ");
-            let mut expression = format!("\"{phrase}\"{}", if quoted { "" } else { "*" });
-            if !quoted && words.len() == 1 {
-                for form in forms(&phrase) {
-                    expression.push_str(&format!(" OR \"{form}\""));
-                }
-                expression = format!("({expression})");
-            }
-            // Written both ways everywhere, and one is two words to the tokenizer.
-            if phrase == "kpop" || phrase == "k pop" {
-                expression = "(\"kpop\" OR \"k pop\")".to_string();
-            }
-            if let Some([one, many]) = SAME.iter().find(|pair| !quoted && pair.contains(&phrase.as_str())) {
-                expression = format!("(\"{one}\" OR \"{many}\")");
-            }
+            // `car|automobile`: any of them will do. Nothing here knows two words mean the same, so whoever
+            // asks says so — which is how an agent searches by meaning.
+            let phrases: Vec<String> = body.split('|').filter_map(phrase_of).collect();
+            let mut expression = match phrases.as_slice() {
+                [] => continue,
+                [phrase] => matching(phrase, quoted),
+                several => format!("({})", several.iter().map(|phrase| matching(phrase, quoted)).collect::<Vec<_>>().join(" OR ")),
+            };
             if let Some(column) = column {
                 expression = format!("{{{column}}} : {expression}");
             }
             if negative {
                 query.unwanted.push(expression);
-            } else if !quoted && column.is_none() && GLUE.contains(&phrase.as_str()) {
+            } else if !quoted && column.is_none() && phrases.iter().all(|phrase| GLUE.contains(&phrase.as_str())) {
                 glue.push(expression);
             } else {
                 query.wanted.push(expression);
@@ -432,22 +447,38 @@ pub fn find(root: &Path, query: &Query, snippets: usize) -> Result<Option<Found>
         hits = matches(&db, &query.expression(true).unwrap_or_default())?;
         loose = !hits.is_empty();
     }
-    let expression = if loose { query.expression(true).unwrap_or_default() } else { every };
-    let mut excerpt = db
-        .prepare("SELECT snippet(fts, -1, '', '', '…', 28) FROM fts WHERE fts MATCH ?1 AND rowid = ?2")
-        .map_err(sql_error)?;
-    let hits = hits
-        .into_iter()
-        .enumerate()
-        .map(|(at, (id, hash))| {
-            let snippet = (at < snippets)
-                .then(|| excerpt.query_row(params![expression, id], |row| row.get::<_, String>(0)).ok())
-                .flatten()
-                .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
-            Hit { hash, snippet }
-        })
-        .collect();
+    let mut hits: Vec<Hit> = hits.into_iter().map(|(_, hash)| Hit { hash, snippet: None }).collect();
+    let shown = hits.len().min(snippets);
+    add_excerpts(&db, query, loose, hits[..shown].iter_mut())?;
     Ok(Some(Found { hits, loose }))
+}
+
+/// Fills in where each of `hits` matched. Apart from [`find`] because it costs far more per image than
+/// ranking does: `icat` filters thousands of hits by date and category first, then asks for its page.
+pub fn excerpts<'a>(root: &Path, query: &Query, loose: bool, hits: impl IntoIterator<Item = &'a mut Hit>) -> Result<(), String> {
+    if !db_path(root).exists() {
+        return Ok(());
+    }
+    add_excerpts(&open(root)?, query, loose, hits)
+}
+
+fn add_excerpts<'a>(db: &Connection, query: &Query, loose: bool, hits: impl IntoIterator<Item = &'a mut Hit>) -> Result<(), String> {
+    let Some(expression) = query.expression(loose) else {
+        return Ok(());
+    };
+    let mut excerpt = db
+        .prepare(
+            "SELECT snippet(fts, -1, '', '', '…', 28) FROM fts
+             WHERE fts MATCH ?1 AND rowid = (SELECT id FROM docs WHERE hash = ?2)",
+        )
+        .map_err(sql_error)?;
+    for hit in hits {
+        hit.snippet = excerpt
+            .query_row(params![expression, hit.hash], |row| row.get::<_, String>(0))
+            .ok()
+            .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    Ok(())
 }
 
 fn matches(db: &Connection, expression: &str) -> Result<Vec<(i64, String)>, String> {
@@ -525,6 +556,19 @@ mod tests {
         assert_eq!(hashes(&root, "text:sunset"), ["code"]);
         assert_eq!(hashes(&root, "tag:beach"), ["beach"]);
 
+        // Any of several words for one thing, which is how "automobile" finds a car.
+        assert!(hashes(&root, "shore").is_empty());
+        assert_eq!(hashes(&root, "shore|beach|coast women|girls"), ["beach"]);
+        assert_eq!(hashes(&root, "tag:zeppelin|travel"), ["beach"]);
+        assert_eq!(hashes(&root, "\"walk\"|\"dance\"").len(), 2, "quoted: whole words, still either");
+        assert!(hashes(&root, "\"danc\"|\"wal\"").is_empty(), "quoted: not the beginnings of words");
+        assert_eq!(hashes(&root, "beach -concert|stage"), ["beach"]);
+
+        let mut late = find(&root, &Query::parse("sunset"), 0).unwrap().unwrap();
+        assert!(late.hits.iter().all(|hit| hit.snippet.is_none()));
+        excerpts(&root, &Query::parse("sunset"), late.loose, late.hits.iter_mut().skip(1)).unwrap();
+        assert!(late.hits[0].snippet.is_none() && late.hits[1].snippet.as_deref().unwrap().contains("sunset"));
+
         let loose = find(&root, &Query::parse("beach zeppelin"), 10).unwrap().unwrap();
         assert!(loose.loose, "nothing has both, and that is said");
         assert_eq!(loose.hits.len(), 2);
@@ -558,7 +602,7 @@ mod tests {
     fn half_typed_and_hostile_queries_never_fail() {
         let (root, sources) = library("syntax");
         sync(&root, &sources, |_, _| {}).unwrap();
-        for query in ["\"", "\"os err", "(", "a AND", "NEAR(", "*", "-", "title:", "^x", "fts MATCH", "';--", "::", "tag:\"", "the"] {
+        for query in ["\"", "\"os err", "(", "a AND", "NEAR(", "*", "-", "title:", "^x", "fts MATCH", "';--", "::", "tag:\"", "the", "|", "a|", "|b", "\"|\"", "tag:|", "-|", "||x||"] {
             let parsed = Query::parse(query);
             assert!(find(&root, &parsed, 5).is_ok(), "{query}");
         }
