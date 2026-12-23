@@ -38,7 +38,7 @@
 //! it, so this app can say *"Local LLM Control is holding a halt"* on its own screen rather
 //! than passing on LM Studio's account of a symptom.
 //!
-//! **Three rules, and the first is the one that matters:**
+//! **Four rules, and the first is the one that matters:**
 //!
 //! 1. **Silence means GO.** An unreachable port means the widget is not running, and a widget
 //!    that is not running is not braking anything. A refused connection, a timeout, a 404 from
@@ -47,7 +47,10 @@
 //!    would be a new and much worse failure than the one being fixed.
 //! 2. **It never blocks a pass for long.** 300 ms of connect and read against loopback, and a
 //!    result cached for a second, so a per-item check costs nothing next to a generation.
-//! 3. **Reading only.** Nothing here takes or releases a position — that is two buttons on a
+//! 3. **A stop that lifts by itself is waited out.** `resumes: true` means a game or Read Aloud has
+//!    the card for now, not that a person ended the work: the pass pauses in [`wait_out`] and
+//!    carries on with the item it was on. A halt or a guard still ends the run.
+//! 4. **Reading only.** Nothing here takes or releases a position — that is two buttons on a
 //!    window somebody is looking at. This app learns what is true and decides about its own
 //!    work, which is the whole of what it is owed.
 
@@ -78,6 +81,63 @@ pub struct Held {
     /// position. Still reported: the user should be told the difference between "your work was
     /// stopped" and "somebody meant to stop it and nothing did".
     pub enforced: bool,
+    /// It lifts by itself (a game, Read Aloud), so a run should pause rather than end. Absent from
+    /// an older widget, where every stop reads as a person's.
+    pub resumes: bool,
+    /// What has the card meanwhile: "Red Dead Redemption 2".
+    pub holder: String,
+}
+
+/// How a pause ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Waited {
+    /// The card is free: carry on.
+    Released,
+    Cancelled,
+    /// A person is holding it, or took over during the pause: end the run.
+    Held(Held),
+}
+
+/// How often a paused pass asks again.
+const RECHECK: Duration = Duration::from_secs(3);
+
+/// Waits until the card is given back. `on_wait` gets the name of what has it, once and again
+/// whenever that changes. A stop that does not lift by itself is handed straight back.
+pub fn wait_out(held: Held, cancelled: &dyn Fn() -> bool, on_wait: &dyn Fn(&str)) -> Waited {
+    wait_with(held, cancelled, on_wait, held_now, RECHECK)
+}
+
+fn wait_with(
+    mut held: Held,
+    cancelled: &dyn Fn() -> bool,
+    on_wait: &dyn Fn(&str),
+    mut ask_again: impl FnMut() -> Option<Held>,
+    recheck: Duration,
+) -> Waited {
+    let mut shown = None;
+    let mut silent = false;
+    loop {
+        if !held.resumes {
+            return Waited::Held(held);
+        }
+        if shown.as_ref() != Some(&held.holder) {
+            on_wait(&held.holder);
+            shown = Some(held.holder.clone());
+        }
+        let until = Instant::now() + recheck;
+        while Instant::now() < until {
+            if cancelled() {
+                return Waited::Cancelled;
+            }
+            std::thread::sleep(recheck.min(Duration::from_millis(100)));
+        }
+        // Twice in a row: one unanswered question may be the widget restarting mid-game.
+        match ask_again() {
+            Some(now) => (held, silent) = (now, false),
+            None if silent => return Waited::Released,
+            None => silent = true,
+        }
+    }
 }
 
 impl Held {
@@ -162,6 +222,12 @@ fn parse(body: &str) -> Option<Held> {
         mode,
         message,
         enforced: value.get("enforced").and_then(|v| v.as_bool()).unwrap_or(true),
+        resumes: value.get("resumes").and_then(|v| v.as_bool()).unwrap_or(false),
+        holder: value["games"]["name"]
+            .as_str()
+            .or(value["priority"]["holder"].as_str())
+            .unwrap_or("another app")
+            .to_string(),
     })
 }
 
@@ -189,6 +255,55 @@ mod tests {
         assert_eq!(held.mode, "guard");
     }
 
+    fn game(name: &str) -> Held {
+        parse(&format!(r#"{{"mode":"gaming","stop":true,"resumes":true,"message":"…","games":{{"name":"{name}"}}}}"#))
+            .expect("held")
+    }
+
+    fn halt() -> Held {
+        parse(r#"{"mode":"halt","stop":true,"resumes":false,"message":"…"}"#).expect("held")
+    }
+
+    fn wait(first: Held, mut answers: Vec<Option<Held>>) -> (Waited, Vec<String>) {
+        answers.reverse();
+        let shown = std::cell::RefCell::new(Vec::new());
+        let waited = wait_with(
+            first,
+            &|| false,
+            &|name| shown.borrow_mut().push(name.to_string()),
+            || answers.pop().expect("asked more often than expected"),
+            Duration::from_millis(1),
+        );
+        (waited, shown.into_inner())
+    }
+
+    #[test]
+    fn a_game_is_waited_out_and_a_switch_to_another_is_the_same_wait() {
+        assert_eq!(game("RDR2").holder, "RDR2");
+        let (waited, shown) = wait(game("RDR2"), vec![Some(game("RDR2")), Some(game("Hunt")), None, None]);
+        assert_eq!(waited, Waited::Released);
+        assert_eq!(shown, ["RDR2", "Hunt"]);
+    }
+
+    #[test]
+    fn the_widget_restarting_mid_game_does_not_end_the_wait() {
+        let (waited, _) = wait(game("RDR2"), vec![None, Some(game("RDR2")), None, None]);
+        assert_eq!(waited, Waited::Released);
+    }
+
+    /// Pausing for a person's halt would leave a run hanging until they remembered it.
+    #[test]
+    fn a_halt_ends_the_run_at_once_or_in_the_middle_of_a_pause() {
+        assert_eq!(wait(halt(), vec![]).0, Waited::Held(halt()));
+        assert_eq!(wait(game("RDR2"), vec![Some(halt())]).0, Waited::Held(halt()));
+    }
+
+    #[test]
+    fn a_pause_can_be_cancelled() {
+        let waited = wait_with(game("RDR2"), &|| true, &|_| {}, || None, Duration::from_secs(60));
+        assert_eq!(waited, Waited::Cancelled);
+    }
+
     #[test]
     fn nothing_held_is_none() {
         assert_eq!(parse(r#"{"mode":"off","stop":false,"message":"…"}"#), None);
@@ -211,6 +326,7 @@ mod tests {
         let held = parse(r#"{"stop":true}"#).expect("held");
         assert!(!held.message.trim().is_empty());
         assert!(held.enforced, "unstated enforcement is assumed real");
+        assert!(!held.resumes, "an older widget never promises to give the card back");
     }
 
     #[test]

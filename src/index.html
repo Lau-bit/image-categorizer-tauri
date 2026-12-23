@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="styles.css">
     <script src="api.js" defer></script>
     <script src="renderer.js" defer></script>
+    <script src="viewer.js" defer></script>
   </head>
   <body>
     <!-- The window is undecorated (tauri.conf.json), so this strip IS the title bar: it supplies the
@@ -73,34 +74,41 @@
         <!-- First, and with no count pill: it is the view you look at BEFORE the lists, and it
              counts nothing of its own — every figure in it is about the others. -->
         <button class="nav-item" id="dashboard-tab" type="button">
-          <span>Dashboard</span>
+          <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2" width="5" height="6" rx="1.2"/><rect x="9" y="2" width="5" height="3.5" rx="1.2"/><rect x="2" y="10.5" width="5" height="3.5" rx="1.2"/><rect x="9" y="8" width="5" height="6" rx="1.2"/></svg>
+          <span class="nav-label">Dashboard</span>
         </button>
         <button class="nav-item active" id="all-tab" type="button">
-          <span>All Images</span>
+          <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2"/><path d="M2 11l3.4-3.3 2.7 2.6 2.4-2.6 3.5 3.5"/><circle cx="10.6" cy="5.8" r=".9"/></svg>
+          <span class="nav-label">All Images</span>
           <span class="count-pill" id="all-count">0</span>
         </button>
         <button class="nav-item" id="unclassified-tab" type="button">
-          <span>Unclassified</span>
+          <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.2 9.2l1.6-5.4a1.2 1.2 0 0 1 1.1-.8h6.2a1.2 1.2 0 0 1 1.1.8l1.6 5.4v2.6a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2z"/><path d="M2.4 9.2h3.2l.9 1.6h3l.9-1.6h3.2"/></svg>
+          <span class="nav-label">Unclassified</span>
           <span class="count-pill" id="unclassified-count">0</span>
         </button>
         <button class="nav-item" id="geo-tab" type="button">
-          <span>Geo Coverage</span>
+          <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c2 1.8 2.8 3.8 2.8 6S10 12.200 8 14c-2-1.800-2.800-3.800-2.800-6S6 3.800 8 2z"/></svg>
+          <span class="nav-label">Geo Coverage</span>
           <span class="count-pill" id="geo-count">0</span>
         </button>
         <button class="nav-item" id="text-tab" type="button">
-          <span>Extracted Text</span>
+          <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.500 4h11M2.500 8h11M2.500 12h6.500"/></svg>
+          <span class="nav-label">Extracted Text</span>
           <span class="count-pill" id="text-count">0</span>
         </button>
         <!-- What the analysis is made of, step by step: which steps are rules and which are models,
              how much each has left, and how long that would take. No pill — like the Dashboard it
              counts nothing of its own. -->
         <button class="nav-item" id="analysis-tab" type="button">
-          <span>Analysis</span>
+          <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.500 4.500h5M11.500 4.500h2M2.500 11.500h2M8.500 11.500h5"/><circle cx="9.500" cy="4.500" r="1.800"/><circle cx="6.500" cy="11.500" r="1.800"/></svg>
+          <span class="nav-label">Analysis</span>
         </button>
         <!-- The pill counts what the NEXT scheduled run would have to process, so the sidebar
              answers "is anything queued for tonight" without opening anything. -->
         <button class="nav-item" id="automation-tab" type="button">
-          <span>Automation</span>
+          <svg class="nav-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.600V8l2.300 1.500"/></svg>
+          <span class="nav-label">Automation</span>
           <span class="count-pill" id="automation-count">0</span>
         </button>
 
@@ -173,6 +181,7 @@
               <span id="status-message" class="status-message"></span>
               <button id="status-dismiss" class="status-dismiss" type="button" title="Dismiss this message" aria-label="Dismiss status message" hidden>&#10005;</button>
             </span>
+            <button id="blur-nsfw-button" class="button compact secondary toggle-button" type="button" aria-pressed="false" title="Blur thumbnails in an NSFW folder, or that came out Suggestive, Nudity or Explicit. Hold B to see them all. Other images not analyzed yet are not blurred.">Blur NSFW</button>
           </div>
           <div class="top-actions">
             <input id="search-input" class="search-input" type="search" placeholder="Search images — what they show, titles, text"
@@ -230,7 +239,7 @@
             </div>
             <button
               id="refresh-button"
-              class="button"
+              class="button secondary"
               type="button"
               title="Rescan: looks for new, moved, or deleted images and refreshes thumbnails. Does not run analysis."
             >Rescan</button>
@@ -535,7 +544,7 @@
           <div class="pipe-totals" id="pipe-totals"></div>
 
           <div class="pipe-cards">
-            <div class="pipe-card pipe-card-wide">
+            <div class="pipe-card pipe-card-wide" id="pipe-rating-card">
               <h2>Content rating</h2>
               <div id="pipe-rating"></div>
             </div>
@@ -840,7 +849,21 @@
         </div>
 
         <div class="settings-stack">
-          <span class="settings-label">Explicit Analysis Threshold</span>
+          <span class="settings-label">Explicit, Nudity &amp; Suggestive</span>
+          <label class="check-row">
+            <input id="content-ratings-input" type="checkbox">
+            <span>Sort by content rating</span>
+          </label>
+          <p class="dialog-hint">
+            The vision model looks at each image while describing it, and its rating decides these three
+            categories. Images it has not rated yet go by the two NudeNet thresholds below. Images you
+            sorted by hand never move, and you can switch back.
+          </p>
+          <div class="model-row">
+            <p class="dialog-hint" id="content-ratings-status"></p>
+            <button class="button compact secondary" id="open-content-rating-button" type="button" title="Close Settings and show the ratings, and what switching them would move">Show ratings</button>
+          </div>
+          <span class="settings-label">Explicit Threshold (NudeNet)</span>
           <p class="dialog-hint">
             Images whose max explicit-content confidence score meets or exceeds this value are
             classified "Explicit"; the rest go on to the Suggestive threshold below. Lower = more sensitive.
@@ -850,7 +873,7 @@
             <input id="nsfw-threshold-input" type="range" min="15" max="90" step="5">
             <span id="nsfw-threshold-value"></span>
           </div>
-          <span class="settings-label">Suggestive Threshold</span>
+          <span class="settings-label">Suggestive Threshold (NudeNet)</span>
           <p class="dialog-hint">
             Explicit but milder. An image short of Explicit is classified "Suggestive" when NudeNet's
             score for a covered breast, buttocks or groin (lingerie, swimwear, a tight outfit) — or its
@@ -940,6 +963,11 @@
         </label>
 
         <label class="check-row">
+          <input id="blur-hover-input" type="checkbox">
+          <span>Reveal a blurred thumbnail while hovering it</span>
+        </label>
+
+        <label class="check-row">
           <input id="dark-mode-input" type="checkbox">
           <span>Dark mode</span>
         </label>
@@ -975,6 +1003,20 @@
         </div>
       </form>
     </dialog>
+
+    <!-- One opened image, over the app but under the title bar. Dragging it past the edge of the window
+         turns it into a floating one (viewer.js). -->
+    <div class="image-viewer hidden" id="image-viewer" role="dialog" aria-label="Image">
+      <img class="viewer-image" id="viewer-image" alt="" draggable="false" title="Drag out of the app to keep it floating on top">
+      <div class="viewer-bar">
+        <span class="viewer-name" id="viewer-name"></span>
+        <span class="viewer-count" id="viewer-count"></span>
+        <button class="button compact secondary" id="viewer-float" type="button" title="Keep this image in its own window on top. Dragging it out of the app does the same.">Float</button>
+        <button class="button compact secondary" id="viewer-close" type="button" title="Close (Esc)">Close</button>
+      </div>
+      <button class="viewer-step previous" id="viewer-previous" type="button" title="Previous (&#8592;)" aria-label="Previous image">&#8249;</button>
+      <button class="viewer-step next" id="viewer-next" type="button" title="Next (&#8594;)" aria-label="Next image">&#8250;</button>
+    </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite">
       <span class="toast-text" id="toast-text"></span>

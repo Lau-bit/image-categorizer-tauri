@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <title>Image</title>
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #0c0c0c; user-select: none; cursor: grab; }
+      img { display: block; width: 100%; height: 100%; object-fit: contain; -webkit-user-drag: none; }
+      body::after { content: ""; position: fixed; inset: 0; border: 1px solid rgba(255, 255, 255, 0.16); pointer-events: none; }
+      #close, #grip { position: fixed; opacity: 0; transition: opacity 0.12s; }
+      body:hover #close, body:hover #grip { opacity: 1; }
+      #close {
+        top: 6px; right: 6px; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 6px;
+        background: rgba(0, 0, 0, 0.62); color: #fff; font: 14px/26px "Segoe UI", sans-serif; cursor: pointer;
+      }
+      #close:hover { background: #e5484d; }
+      #grip {
+        right: 0; bottom: 0; width: 22px; height: 22px; cursor: nwse-resize; touch-action: none;
+        background: linear-gradient(135deg, transparent 50%, rgba(0, 0, 0, 0.5) 50%, rgba(255, 255, 255, 0.75) 60%, transparent 62%, rgba(255, 255, 255, 0.75) 78%, transparent 80%);
+      }
+    </style>
+    <script src="float.js" defer></script>
+  </head>
+  <body>
+    <img id="image" alt="" draggable="false">
+    <button id="close" type="button" title="Close (Esc)" aria-label="Close">&#10005;</button>
+    <div id="grip" title="Drag to resize, or use the wheel"></div>
+  </body>
+</html>

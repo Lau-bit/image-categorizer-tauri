@@ -153,6 +153,10 @@ const els = {
   pipeSteps: document.getElementById('pipe-steps'),
   pipeTotals: document.getElementById('pipe-totals'),
   pipeRating: document.getElementById('pipe-rating'),
+  pipeRatingCard: document.getElementById('pipe-rating-card'),
+  contentRatingsInput: document.getElementById('content-ratings-input'),
+  contentRatingsStatus: document.getElementById('content-ratings-status'),
+  openContentRatingButton: document.getElementById('open-content-rating-button'),
   pipeRules: document.getElementById('pipe-rules'),
   pipeKpopReasons: document.getElementById('pipe-kpop-reasons'),
   pipeKpopLearned: document.getElementById('pipe-kpop-learned'),
@@ -289,6 +293,8 @@ const els = {
   tileSizeInput: document.getElementById('tile-size-input'),
   tileSizeValue: document.getElementById('tile-size-value'),
   darkModeInput: document.getElementById('dark-mode-input'),
+  blurNsfwButton: document.getElementById('blur-nsfw-button'),
+  blurHoverInput: document.getElementById('blur-hover-input'),
   windowDefaultsStatus: document.getElementById('window-defaults-status'),
   saveWindowDefaultsButton: document.getElementById('save-window-defaults-button'),
   clearWindowDefaultsButton: document.getElementById('clear-window-defaults-button'),
@@ -447,7 +453,11 @@ function applyUiSettings() {
   const settings = state.settings;
   if (!settings) return;
   document.body.classList.toggle('light-mode', !settings.darkMode);
-  document.documentElement.style.setProperty('--tile-size', `${tileSize()}px`);
+  // One class on the body, so switching the blur never rebuilds the grid.
+  document.body.classList.toggle('blur-nsfw', !!settings.blurNsfw);
+  els.blurNsfwButton.setAttribute('aria-pressed', String(!!settings.blurNsfw));
+  document.body.classList.toggle('blur-hover-reveal', !!settings.blurHoverReveal);
+  els.blurHoverInput.checked = !!settings.blurHoverReveal;
 }
 
 function syncSettingsDialog() {
@@ -473,7 +483,19 @@ function syncSettingsDialog() {
   const suggestivePct = Math.round((library?.suggestiveScoreThreshold ?? 0.5) * 100);
   els.suggestiveThresholdInput.value = String(suggestivePct);
   els.suggestiveThresholdValue.textContent = `${suggestivePct}%`;
+  syncContentRatingSetting();
   renderManualFolderList();
+}
+
+function syncContentRatingSetting() {
+  const library = state.library;
+  const images = library?.images || [];
+  const rated = images.filter(image => image.rating).length;
+  els.contentRatingsInput.checked = !!library?.ratingsInUse;
+  els.contentRatingsInput.disabled = !library || state.analyzing || !!state.rulesBusy;
+  els.contentRatingsStatus.textContent = state.rulesBusy
+    ? 'Applying…'
+    : `${formatCount(rated)} of ${formatCount(images.length)} images rated so far.`;
 }
 
 async function syncNsfwModelHint() {
@@ -1254,9 +1276,68 @@ function analysisSummary(image) {
   return lines;
 }
 
+const NSFW_RATINGS = new Set(['suggestive', 'nudity', 'explicit']);
+const NSFW_CATEGORIES = new Set(['suggestive', 'nudity', 'explicit', 'nsfw']);
+
+/** Whether it sits in a folder named NSFW, at any depth. Being filed there is the user's own call. */
+function inNsfwFolder(relativePath) {
+  return (relativePath || '').split(/[\\/]/).slice(0, -1).some(folder => folder.toLowerCase() === 'nsfw');
+}
+
+// Whether the blur covers this image: one in an NSFW folder, or one that has been looked at and came out
+// Suggestive or stronger. A category set by hand counts first, then the content rating; the category NudeNet gave
+// it stands in where there is no rating, or no usable one. Not analyzed yet is never blurred.
+// "Guest safe" is a category made by hand to mean exactly that, so it outranks a model's rating.
+function isNsfw(image) {
+  if (inNsfwFolder(image.relativePath)) return true;
+  const inCategory = NSFW_CATEGORIES.has((image.category || '').toLowerCase());
+  if (inCategory && image.classifiedBy === 'manual') return true;
+  if (image.category === 'Guest safe') return false;
+  if (image.rating && image.rating !== 'unsure' && image.rating !== 'refused') {
+    return NSFW_RATINGS.has(image.rating);
+  }
+  return inCategory;
+}
+
+async function toggleBlurNsfw() {
+  if (!state.settings) return;
+  try {
+    state.settings = await window.categorizerAPI.setBlurNsfw(!state.settings.blurNsfw);
+    applyUiSettings();
+  } catch (error) {
+    showToast(errorText(error));
+  }
+}
+
+// Hold B: every blurred thumbnail shows until the key comes up. Losing the window ends it too, because
+// the keyup then goes to another program and the reveal would stay on.
+function installHoldToReveal() {
+  const reveal = on => document.body.classList.toggle('reveal-held', on);
+  const typing = target => target instanceof Element
+    && !!target.closest('input:not([type="checkbox"], [type="range"]), textarea, select, [contenteditable="true"]');
+  document.addEventListener('keydown', event => {
+    if (event.code !== 'KeyB' || event.ctrlKey || event.altKey || event.metaKey || typing(event.target)) return;
+    reveal(true);
+  });
+  document.addEventListener('keyup', event => {
+    if (event.code === 'KeyB') reveal(false);
+  });
+  window.addEventListener('blur', () => reveal(false));
+}
+
+async function saveBlurHoverReveal() {
+  try {
+    state.settings = await window.categorizerAPI.setBlurHoverReveal(els.blurHoverInput.checked);
+  } catch (error) {
+    showToast(errorText(error));
+  }
+  applyUiSettings();
+}
+
 function buildImageCard(image) {
   const card = document.createElement('article');
   card.className = 'image-card';
+  card.classList.toggle('is-nsfw', isNsfw(image));
   card.dataset.hash = image.hash;
   card.dataset.path = image.path;
   card.dataset.name = image.name;
@@ -1280,6 +1361,7 @@ function buildImageCard(image) {
 
   card.querySelector('.thumb-image').src = window.categorizerAPI.getFileUrl(image.thumbnailPath || image.path);
   card.querySelector('.file-title').textContent = image.name;
+  card.querySelector('.file-title').title = image.name;
   const folderText = image.sourceFolder ? ` · ${image.sourceFolder}` : '';
   const classifiedBy = image.classifiedBy;
   const badge = classifiedBy === 'manual' ? ' · manual'
@@ -1290,8 +1372,10 @@ function buildImageCard(image) {
   const nsfwBadge = image.rating ? ` · ${image.rating === 'refused' ? '⚠ possible refusal' : RATING_LABELS[image.rating]}`
     : image.nsfwScore != null ? ` · ${Math.round(image.nsfwScore * 100)}% explicit`
     : '';
-  card.querySelector('.file-meta').textContent =
+  const meta = card.querySelector('.file-meta');
+  meta.textContent =
     `${formatDate(image.modifiedMs)} · ${formatBytes(image.size)}${folderText}${nsfwBadge}${badge}`;
+  meta.title = meta.textContent;
   const summaryLines = analysisSummary(image);
   const summary = card.querySelector('.analysis-summary');
   summary.textContent = summaryLines.join('\n');
@@ -1305,11 +1389,20 @@ function buildImageCard(image) {
   card.querySelector('.open-button').addEventListener('click', () => openImage(image.path));
   card.querySelector('.reveal-button').addEventListener('click', () => revealImage(image.path));
   card.addEventListener('pointerdown', event => startPointerDrag(event, card));
+  // On the card, because the picture itself takes no pointer events (it is the drag handle).
+  card.addEventListener('click', event => {
+    if (state.cardWasDragged) return;
+    const picture = card.querySelector('.thumbnail').getBoundingClientRect();
+    if (event.clientY <= picture.bottom) imageViewer.open(state.virtualImages, image);
+  });
 
   return card;
 }
 
-const GRID_ROW_GAP = 14;
+// Same number as `gap` on `.image-grid`.
+const GRID_ROW_GAP = 12;
+// How far under the chosen tile size a card may shrink to get one more column into the row.
+const TILE_SHRINK_LIMIT = 0.85;
 const VIRTUAL_BUFFER_ROWS = 3;
 
 function estimatedCardHeight() {
@@ -1319,11 +1412,18 @@ function estimatedCardHeight() {
 function computeGridColumns() {
   const gridWidth = els.imageGrid.clientWidth || els.mainDropTarget.clientWidth;
   const tile = tileSize();
-  return Math.max(1, Math.floor((gridWidth + GRID_ROW_GAP) / (tile + GRID_ROW_GAP)));
+  // The tile size is a target, not a width: cards share the row evenly, so nothing is left over at
+  // its end. One more column is taken when that costs each card only a little of its size.
+  const fitting = Math.max(1, Math.floor((gridWidth + GRID_ROW_GAP) / (tile + GRID_ROW_GAP)));
+  const oneMore = fitting + 1;
+  const squeezed = (gridWidth - fitting * GRID_ROW_GAP) / oneMore;
+  return squeezed >= tile * TILE_SHRINK_LIMIT ? oneMore : fitting;
 }
 
 function computeVirtualWindow(totalImages) {
   const columns = computeGridColumns();
+  // The stylesheet lays out exactly the count the row maths below assumes.
+  els.imageGrid.style.setProperty('--grid-columns', columns);
   const rowHeight = estimatedCardHeight() + GRID_ROW_GAP;
   const totalRows = Math.ceil(totalImages / columns);
   const scrollTop = els.mainDropTarget.scrollTop;
@@ -2783,8 +2883,9 @@ function buildWorklistImages(entry) {
     const shot = document.createElement('button');
     shot.type = 'button';
     shot.className = 'geo-worklist-shot';
+    shot.classList.toggle('is-nsfw', isNsfw(image));
     shot.title = `${image.name}\n\n${description.trim()}`;
-    shot.addEventListener('click', () => openImage(image.path));
+    shot.addEventListener('click', () => imageViewer.open(found.items.map(item => item.image), image));
     const img = document.createElement('img');
     img.loading = 'lazy';
     img.alt = '';
@@ -4109,6 +4210,9 @@ function onPointerDragEnd(event) {
   const drag = finishPointerDrag();
   if (!drag?.active) return;
   event.preventDefault();
+  // The click that follows a drag belongs to the drag, not to the card under it.
+  state.cardWasDragged = true;
+  setTimeout(() => { state.cardWasDragged = false; }, 0);
   if (drag.dropTarget) {
     assignCategory(drag.hash, drag.dropTarget.category);
   }
@@ -4256,6 +4360,15 @@ function installEvents() {
   els.sourcePatternRegex.addEventListener('change', saveSourcePattern);
   els.tileSizeInput.addEventListener('input', applyPendingUiSettings);
   els.darkModeInput.addEventListener('change', applyPendingUiSettings);
+  els.blurNsfwButton.addEventListener('click', toggleBlurNsfw);
+  els.contentRatingsInput.addEventListener('change', () => void setRatingsInUse(els.contentRatingsInput.checked));
+  els.openContentRatingButton.addEventListener('click', async () => {
+    closeSettingsDialog();
+    await selectAnalysisPanel();
+    els.pipeRatingCard.scrollIntoView({ block: 'start' });
+  });
+  els.blurHoverInput.addEventListener('change', saveBlurHoverReveal);
+  installHoldToReveal();
   els.ocrWordThresholdInput.addEventListener('input', syncTextThresholdLabels);
   els.ocrWordThresholdInput.addEventListener('change', saveTextThresholds);
   els.ocrAreaThresholdInput.addEventListener('input', syncTextThresholdLabels);
@@ -5288,7 +5401,7 @@ function selectAnalysisPanel() {
   state.currentView = 'analysis';
   state.currentCategory = null;
   render();
-  void loadPipeline();
+  return loadPipeline();
 }
 
 function currentPipeScope() {
@@ -5648,9 +5761,9 @@ function renderPipeRules(rules) {
     'Mosaic — its description says it is made of smaller images: a grid, a collage, an image search, a feed of thumbnails.',
     ...(state.rating?.inUse ? [
       'K-pop — would otherwise be Low Text or Suggestive, and its title, its description, its record or a learned title says K-pop (see the K-pop cards).',
-      `Suggestive — the content rating says so; without a rating, NudeNet's covered score reaches ${suggestive}%.`,
+      `Suggestive — the content rating says so; without a rating, NudeNet's covered score reaches ${suggestive}%. Yoga always counts, unless the image shows more.`,
     ] : [
-      `Suggestive — a covered breast, buttocks or groin, or the explicit score, reaches ${suggestive}%.`,
+      `Suggestive — a covered breast, buttocks or groin, or the explicit score, reaches ${suggestive}%. Yoga always counts, and is not Explicit unless the image shows more.`,
       'K-pop — would be Low Text, and its title, its description or a learned title says K-pop (see the K-pop cards).',
     ]),
     `Low Text — at most ${words} words and ${area}% of the image covered by text, and its description does not call it an app or web page; otherwise High Text.`,
@@ -5840,8 +5953,12 @@ async function refreshAfterCategoryChange(message) {
 
 async function setRatingsInUse(inUse) {
   const root = state.library?.root;
-  if (!root || state.analyzing || state.rulesBusy) return;
+  if (!root || state.analyzing || state.rulesBusy) {
+    syncContentRatingSetting();
+    return;
+  }
   state.rulesBusy = true;
+  syncContentRatingSetting();
   renderPipeline();
   try {
     const diff = await window.categorizerAPI.setRatingsInUse(root, inUse);
@@ -5858,6 +5975,8 @@ async function setRatingsInUse(inUse) {
     state.rulesBusy = false;
     showToast(errorText(error), { sticky: true });
     renderPipeline();
+  } finally {
+    syncContentRatingSetting();
   }
 }
 
@@ -7154,17 +7273,13 @@ function renderTextDetail() {
   reveal.type = 'button';
   reveal.className = 'button secondary';
   reveal.textContent = 'Show image';
-  reveal.addEventListener('click', async () => {
+  reveal.addEventListener('click', () => {
     const image = (state.library?.images || []).find(item => item.hash === detail.hash);
     if (!image) {
       showToast('That image is not in the current scan.');
       return;
     }
-    try {
-      await window.categorizerAPI.openImage(image.path);
-    } catch (error) {
-      showToast(errorText(error));
-    }
+    imageViewer.open([image], image);
   });
   actions.append(reveal);
   head.append(actions);

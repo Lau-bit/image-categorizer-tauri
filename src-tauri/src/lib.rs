@@ -64,12 +64,16 @@ mod pass_timings;
 
 // The structured record the vision model writes per image, and the content rating worked out of it.
 mod records;
+// Which unrated images Describe asks about first.
+mod rating_queue;
 use records::Rating;
 
 // Search over titles, descriptions, tags, places, filenames and on-screen text.
 mod search;
 
 mod vision;
+mod yoga;
+mod float_window;
 use vision::{build_agent, list_models, warm_model};
 
 mod model_lease;
@@ -77,6 +81,8 @@ mod model_lease;
 /// Reads `local-llm-control`'s brake, so a pass stops when somebody stops the local model
 /// instead of restarting the load it just had aborted, once per remaining image.
 mod llm_brake;
+/// The time limit of a headless run, when somebody put the PC to work on that widget.
+mod work_window;
 use model_lease::{IdleLeaseStatus, ModelLease};
 
 // Holds the nightly vision pass back while somebody else is using the GPU. Only the headless job
@@ -221,6 +227,12 @@ struct AppSettings {
     last_root: Option<String>,
     tile_size: Option<u32>,
     dark_mode: Option<bool>,
+    /// Blur thumbnails rated Suggestive or stronger. Off until it is switched on.
+    #[serde(default)]
+    blur_nsfw: bool,
+    /// Hovering a blurred thumbnail reveals it. Off until it is switched on; holding B always works.
+    #[serde(default)]
+    blur_hover_reveal: bool,
     #[serde(default)]
     known_roots: Vec<String>,
     #[serde(default)]
@@ -430,6 +442,8 @@ struct AppSettingsView {
     last_root_exists: bool,
     tile_size: u32,
     dark_mode: bool,
+    blur_nsfw: bool,
+    blur_hover_reveal: bool,
     known_roots: Vec<KnownRootView>,
 }
 
@@ -582,6 +596,8 @@ struct LibraryView {
     ocr_area_threshold: f32,
     nsfw_score_threshold: f32,
     suggestive_score_threshold: f32,
+    /// Whether content ratings decide Explicit, Nudity and Suggestive.
+    ratings_in_use: bool,
     source_folders: Vec<SourceFolderView>,
     categories: Vec<CategoryView>,
     unclassified_count: usize,
@@ -689,6 +705,9 @@ struct VisionControl {
     /// this is what tells the two apart afterwards. Never set by the GUI's Describe button, which
     /// is deliberately unlimited.
     hit_time_limit: AtomicBool,
+    /// Standing by while a game or Read Aloud has the card. The supervisor moves the time limit
+    /// along meanwhile: it counts time on the GPU, and this is not that.
+    paused: AtomicBool,
 }
 
 #[derive(Default)]
@@ -764,6 +783,8 @@ fn app_settings_view(app: &AppHandle) -> AppSettingsView {
         last_root_exists,
         tile_size: clamp_tile_size(settings.tile_size.unwrap_or(DEFAULT_TILE_SIZE)),
         dark_mode: settings.dark_mode.unwrap_or(true),
+        blur_nsfw: settings.blur_nsfw,
+        blur_hover_reveal: settings.blur_hover_reveal,
         known_roots,
     }
 }
@@ -1995,6 +2016,7 @@ fn scan_and_reconcile_cancellable(
         ocr_area_threshold,
         nsfw_score_threshold,
         suggestive_score_threshold: suggestive_threshold(&config),
+        ratings_in_use: config.ratings_in_use,
         source_folders: source_folder_views,
         categories,
         unclassified_count,
@@ -2076,6 +2098,22 @@ fn set_tile_size(app: AppHandle, tile_size: u32) -> Result<AppSettingsView, Stri
 fn set_dark_mode(app: AppHandle, dark_mode: bool) -> Result<AppSettingsView, String> {
     let mut settings = load_app_settings(&app);
     settings.dark_mode = Some(dark_mode);
+    save_app_settings(&app, &settings)?;
+    Ok(app_settings_view(&app))
+}
+
+#[tauri::command]
+fn set_blur_hover_reveal(app: AppHandle, reveal: bool) -> Result<AppSettingsView, String> {
+    let mut settings = load_app_settings(&app);
+    settings.blur_hover_reveal = reveal;
+    save_app_settings(&app, &settings)?;
+    Ok(app_settings_view(&app))
+}
+
+#[tauri::command]
+fn set_blur_nsfw(app: AppHandle, blur_nsfw: bool) -> Result<AppSettingsView, String> {
+    let mut settings = load_app_settings(&app);
+    settings.blur_nsfw = blur_nsfw;
     save_app_settings(&app, &settings)?;
     Ok(app_settings_view(&app))
 }
@@ -2303,6 +2341,45 @@ struct VisionSkips {
     quarantined: usize,
 }
 
+/// How images clump together, and which clumps have a strong rating in them.
+fn rating_clumps(view: &LibraryView, config: &LibraryConfig, plan: Option<&ChunkPlan>) -> rating_queue::Clumps {
+    let ratings = content_ratings(config);
+    let surplus = surplus_frames(plan);
+    let captures: Vec<rating_queue::Capture> = view
+        .images
+        .iter()
+        .map(|image| {
+            let rating = ratings.get(&image.hash).map(|rated| rated.rating);
+            let category = image.category.as_deref();
+            let by_hand = image.classified_by.as_deref() == Some("manual");
+            rating_queue::Capture {
+                hash: &image.hash,
+                taken_ms: image.modified_ms,
+                rated: rating.is_some(),
+                strong: rating.is_some_and(is_strong)
+                    || (by_hand && matches!(category, Some(EXPLICIT_CATEGORY | NUDITY_CATEGORY | SUGGESTIVE_CATEGORY))),
+                wanted: rating.is_none() && !by_hand && matches!(category, None | Some(LOW_TEXT_CATEGORY)),
+                surplus: surplus.contains(image.hash.as_str()),
+            }
+        })
+        .collect();
+    rating_queue::Clumps::of(&captures, plan.map_or(&[], |plan| &plan.groups))
+}
+
+fn is_strong(rating: Rating) -> bool {
+    matches!(rating, Rating::Suggestive | Rating::Nudity | Rating::Explicit)
+}
+
+/// The frames of each video beyond the ones the chunk plan sampled.
+fn surplus_frames(plan: Option<&ChunkPlan>) -> HashSet<&str> {
+    let mut surplus: HashSet<&str> = HashSet::new();
+    for group in plan.iter().flat_map(|plan| &plan.groups) {
+        let selected: HashSet<&str> = group.selected_hashes.iter().map(String::as_str).collect();
+        surplus.extend(group.member_hashes.iter().map(String::as_str).filter(|hash| !selected.contains(hash)));
+    }
+    surplus
+}
+
 /// Images the vision model still has to look at, most useful first, plus the tally of what was
 /// skipped and why.
 ///
@@ -2315,8 +2392,11 @@ struct VisionSkips {
 /// a rating. What used to be skips became an order, so the hours go where they matter first:
 /// 1. never described, and not a surplus video frame — in practice, what was captured since last time;
 /// 2. NudeNet saw something, or it is a grid of small pictures;
-/// 3. everything already described, newest first;
-/// 4. the frames of a video beyond the ones the chunk plan sampled.
+/// 3. Low Text and unsorted images, in the order `rating_queue` works out: beside a strong rating, then two
+///    per video or burst, then the untitled, then the titled;
+/// 4. everything else already described;
+/// 5. the frames of a video beyond the ones the chunk plan sampled.
+/// Newest first within each.
 fn pending_vision<'a>(
     view: &'a LibraryView,
     config: &LibraryConfig,
@@ -2326,11 +2406,8 @@ fn pending_vision<'a>(
     let scope = AnalysisScope::new(config);
     let ratings = content_ratings(config);
 
-    let mut surplus_frames: HashSet<&str> = HashSet::new();
-    for group in plan.iter().flat_map(|plan| &plan.groups) {
-        let selected: HashSet<&str> = group.selected_hashes.iter().map(String::as_str).collect();
-        surplus_frames.extend(group.member_hashes.iter().map(String::as_str).filter(|hash| !selected.contains(hash)));
-    }
+    let surplus_frames = surplus_frames(plan);
+    let clumps = rating_clumps(view, config, plan);
 
     let mut skips = VisionSkips::default();
     let mut pending: Vec<(u8, &'a ImageView)> = Vec::new();
@@ -2366,8 +2443,14 @@ fn pending_vision<'a>(
         let turn = match (hinted, surplus) {
             (_, false) if record.map_or(true, |record| record.vision_desc_chars.is_none()) && !hinted => 0,
             (true, _) => 1,
-            (false, false) => 2,
-            (false, true) => 3,
+            _ => match (clumps.lead(&image.hash), surplus) {
+                (Some(rating_queue::Lead::Near), _) => 2,
+                (_, true) => 7,
+                (Some(rating_queue::Lead::Scout), _) => 3,
+                (Some(rating_queue::Lead::Untitled), _) => 4,
+                (Some(rating_queue::Lead::Titled), _) => 5,
+                (None, _) => 6,
+            },
         };
         pending.push((turn, image));
     }
@@ -3242,7 +3325,8 @@ fn run_topic_generation(app: &AppHandle, root: &Path, width_hours: u32, force: b
         let mut processed = 0usize;
         let mut failures = 0usize;
 
-        for bucket in &pending {
+        // One bucket per step of `processed`; an interrupted one is asked again.
+        while let Some(bucket) = pending.get(processed) {
             if is_cancelled() {
                 topics::save(root, &file)?;
                 return Ok(("cancelled", Some(format!("Stopped after {processed} of {total}."))));
@@ -3251,7 +3335,13 @@ fn run_topic_generation(app: &AppHandle, root: &Path, width_hours: u32, force: b
             // remaining bucket. Same check, same reason, as Describe's loop.
             if let Some(brake) = llm_brake::held() {
                 topics::save(root, &file)?;
-                return Ok(("cancelled", Some(brake.pass_message(processed, "bucket"))));
+                match llm_brake::wait_out(brake, &is_cancelled, &|_| {}) {
+                    llm_brake::Waited::Released => {}
+                    llm_brake::Waited::Cancelled => continue,
+                    llm_brake::Waited::Held(brake) => {
+                        return Ok(("cancelled", Some(brake.pass_message(processed, "bucket"))));
+                    }
+                }
             }
 
             let (prompt, sampled) = topics::prepare(
@@ -3322,9 +3412,9 @@ fn run_topic_generation(app: &AppHandle, root: &Path, width_hours: u32, force: b
                     // Uncached, for the reason Describe's failure path gives: the likeliest
                     // cause of a model call failing right now is a position taken while it was
                     // in flight, and carrying on would start the next load into the same wall.
-                    if let Some(brake) = llm_brake::held_now() {
-                        topics::save(root, &file)?;
-                        return Ok(("cancelled", Some(brake.pass_message(processed, "bucket"))));
+                    // The check at the top of the loop decides whether to wait or to end.
+                    if llm_brake::held_now().is_some() {
+                        continue;
                     }
                     failures += 1;
                     eprintln!("Topic generation failed for {}: {error}", bucket.id);
@@ -4230,6 +4320,7 @@ fn get_pipeline_overview(app: AppHandle, root: String, scope: Option<RunScope>) 
         ocr_area_threshold: view.ocr_area_threshold,
         nsfw_score_threshold: view.nsfw_score_threshold,
         suggestive_score_threshold: view.suggestive_score_threshold,
+        ratings_in_use: view.ratings_in_use,
         source_folders: Vec::new(),
         categories: Vec::new(),
         unclassified_count: 0,
@@ -4567,6 +4658,13 @@ fn open_image(file_path: String) -> Result<(), String> {
     launch_path(&path)
 }
 
+/// Explorer's own syntax, `/select,"<path>"`, passed with `raw_arg`. Anything it cannot read it answers by
+/// opening Documents, without an error, and two things did that: `arg` escapes the quotes, and
+/// `canonicalize` puts `\\?\` in front. A Windows file name cannot hold a quote, so the path cannot end early.
+fn explorer_select_arg(path: &Path) -> String {
+    format!("/select,\"{}\"", path.to_string_lossy().replace('/', "\\"))
+}
+
 #[tauri::command]
 fn reveal_image(file_path: String) -> Result<(), String> {
     let path = PathBuf::from(file_path);
@@ -4576,11 +4674,10 @@ fn reveal_image(file_path: String) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        let path = path.canonicalize().map_err(|error| format!("Failed to resolve file location: {error}"))?;
         // Absolute for the same reason as `launch_path`. Explorer is not a shell, so `&` in the
         // path is inert here and only the binary's identity was ever in question.
         Command::new(windows_dir().join("explorer.exe"))
-            .arg(format!("/select,\"{}\"", path.to_string_lossy()))
+            .raw_arg(explorer_select_arg(&path))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -4821,14 +4918,35 @@ struct ContentRule {
     /// Empty while ratings are not in use.
     ratings: Arc<records::RatingMap>,
     in_use: bool,
+    /// Images showing yoga, which is Suggestive whichever of the two decides (`yoga`).
+    yoga: HashSet<String>,
+    /// The ones of those the vision model looked at and found nothing stronger in. NudeNet calls many of
+    /// them Explicit, so for these it is not asked.
+    mild_yoga: HashSet<String>,
 }
 
 impl ContentRule {
     fn of(config: &LibraryConfig) -> Self {
+        let rated = content_ratings(config);
+        let cues = kpop_cues(config);
+        let mut yoga: HashSet<String> =
+            rated.iter().filter(|(_, rated)| rated.yoga).map(|(hash, _)| hash.clone()).collect();
+        let mild_yoga =
+            yoga.iter().filter(|hash| rated[*hash].rating == Rating::Suggestive).cloned().collect();
+        // An image with no record yet still has its older description to go by.
+        yoga.extend(
+            cues.iter()
+                .filter(|(hash, cue)| {
+                    !rated.contains_key(*hash) && yoga::shows_yoga(&format!("{}\n{}", cue.title, cue.lead), &[])
+                })
+                .map(|(hash, _)| hash.clone()),
+        );
         Self {
             nsfw: NsfwRule::of(config),
-            ratings: if config.ratings_in_use { content_ratings(config) } else { Arc::default() },
+            ratings: if config.ratings_in_use { rated } else { Arc::default() },
             in_use: config.ratings_in_use,
+            yoga,
+            mild_yoga,
         }
     }
 
@@ -4838,10 +4956,13 @@ impl ContentRule {
             Some(Rating::Nudity) => Some((NUDITY_CATEGORY, CLASSIFIED_BY_RATING)),
             Some(Rating::Suggestive) => Some((SUGGESTIVE_CATEGORY, CLASSIFIED_BY_RATING)),
             Some(Rating::Safe) => None,
+            None if self.mild_yoga.contains(hash) => Some((SUGGESTIVE_CATEGORY, CLASSIFIED_BY_SUGGESTIVE)),
             Some(Rating::Unsure | Rating::Refused) | None if self.nsfw.is_explicit(record) => {
                 Some((EXPLICIT_CATEGORY, CLASSIFIED_BY_NSFW))
             }
-            Some(Rating::Unsure | Rating::Refused) | None if self.nsfw.is_suggestive(record) => {
+            Some(Rating::Unsure | Rating::Refused) | None
+                if self.nsfw.is_suggestive(record) || self.yoga.contains(hash) =>
+            {
                 Some((SUGGESTIVE_CATEGORY, CLASSIFIED_BY_SUGGESTIVE))
             }
             _ => None,
@@ -4918,8 +5039,12 @@ impl LeadingRules {
 fn reclassify_nsfw_categories(config: &mut LibraryConfig) {
     let any_scored = config.images.values().any(|r| r.nsfw_score.is_some());
     let rules = LeadingRules::of(config);
-    if !any_scored && rules.mosaics.is_empty() && !rules.content.in_use {
+    let any_yoga = !rules.content.yoga.is_empty();
+    if !any_scored && rules.mosaics.is_empty() && !rules.content.in_use && !any_yoga {
         return;
+    }
+    if any_yoga {
+        ensure_category(config, SUGGESTIVE_CATEGORY);
     }
     if any_scored {
         ensure_category(config, EXPLICIT_CATEGORY);
@@ -5549,6 +5674,7 @@ fn library_view_from_records(root: &Path, config: &LibraryConfig) -> LibraryView
         ocr_area_threshold,
         nsfw_score_threshold: nsfw_threshold(config),
         suggestive_score_threshold: suggestive_threshold(config),
+        ratings_in_use: config.ratings_in_use,
         source_folders,
         categories: Vec::new(),
         unclassified_count: 0,
@@ -5745,7 +5871,13 @@ fn cancel_all_passes(app: &AppHandle) {
 fn spawn_run_supervisor(app: &AppHandle, shared: &Arc<Mutex<auto_run::RunState>>) {
     let app = app.clone();
     let shared = Arc::clone(shared);
+    let works = work_window::started_this_run();
+    // The run's own limit, as armed and as moved along by pauses. `vision_deadline_ms` is what is
+    // in force: this, or the working window's end.
+    let mut own_deadline: Option<u64> = None;
     std::thread::spawn(move || loop {
+        // Asked without the lock: it is a request, if a short one.
+        let window = work_window::ask();
         {
             // Held across the whole body, including the publish: `run_headless_refresh` sets
             // `finished` under this same lock, so once it has, no further publish can start and the
@@ -5754,7 +5886,21 @@ fn spawn_run_supervisor(app: &AppHandle, shared: &Arc<Mutex<auto_run::RunState>>
             if state.finished {
                 return;
             }
+            let since_last = auto_run::now_ms().saturating_sub(state.heartbeat_ms);
             state.heartbeat_ms = auto_run::now_ms();
+            if state.vision_deadline_ms > 0 {
+                let own = own_deadline.get_or_insert(state.vision_deadline_ms);
+                if app.state::<VisionControl>().paused.load(Ordering::SeqCst) {
+                    *own += since_last;
+                }
+                state.vision_deadline_ms =
+                    work_window::deadline(*own, state.vision_deadline_ms, works, window, auto_run::now_ms());
+            } else if works && window.is_some_and(|w| !w.active) && !state.cancel_requested {
+                // The window closed before the descriptions began.
+                state.cancel_requested = true;
+                state.label = "Stopping — the working window has closed".to_string();
+                cancel_all_passes(&app);
+            }
 
             if !state.cancel_requested && auto_run::cancel_requested(&app) {
                 state.cancel_requested = true;
@@ -5918,6 +6064,11 @@ impl PassQueue {
 fn run_headless_refresh(app: &AppHandle) {
     let settings = load_app_settings(app);
 
+    if auto_run::read_live(app).is_some() {
+        eprintln!("A run is already going; exiting.");
+        app.exit(0);
+        return;
+    }
     if !settings.auto_refresh_enabled {
         eprintln!("Auto-refresh is disabled in settings; exiting.");
         app.exit(0);
@@ -6115,6 +6266,9 @@ fn run_headless_refresh(app: &AppHandle) {
                 cancelled = true;
                 "Descriptions cancelled.".to_string()
             }
+            HeadlessVisionOutcome::HitTimeLimit if work_window::started_this_run() => {
+                "Descriptions stopped when the working window closed; the rest is left for the next run.".to_string()
+            }
             HeadlessVisionOutcome::HitTimeLimit => format!(
                 "Descriptions stopped at the {}-minute limit; the rest is left for the next run.",
                 vision_limit_minutes(&settings)
@@ -6253,11 +6407,28 @@ fn run_headless_vision(
     // card that is free — a held brake is not a busy GPU, and the wait would end in a load that
     // is aborted anyway. Checked again between roots below: a nightly slice runs for a while,
     // and the position is most likely taken during it rather than before it.
-    if let Some(brake) = llm_brake::held() {
-        return HeadlessVisionOutcome::SkippedBraked(brake);
+    //
+    // A stop that lifts by itself is waited out here, for the same reason: the gate's four hours are
+    // for a card nobody can explain, and a long evening with a game would use them up.
+    let stand_by = |brake: llm_brake::Held| -> Option<HeadlessVisionOutcome> {
+        let control = app.state::<VisionControl>();
+        control.paused.store(true, Ordering::SeqCst);
+        let waited = llm_brake::wait_out(brake, &cancelled, &|holder| {
+            set_run_phase(shared, "gpu-wait", &format!("Paused while {holder} has the GPU"))
+        });
+        control.paused.store(false, Ordering::SeqCst);
+        match waited {
+            llm_brake::Waited::Released => None,
+            llm_brake::Waited::Cancelled => Some(HeadlessVisionOutcome::Cancelled),
+            llm_brake::Waited::Held(brake) => Some(HeadlessVisionOutcome::SkippedBraked(brake)),
+        }
+    };
+    if let Some(ended) = llm_brake::held().and_then(stand_by) {
+        return ended;
     }
 
-    if settings.auto_refresh_gpu_wait.unwrap_or(true) {
+    // Somebody who presses "make the PC work" is not asking it to wait until nobody uses the card.
+    if settings.auto_refresh_gpu_wait.unwrap_or(true) && !work_window::started_this_run() {
         set_run_phase(shared, "gpu-wait", "Waiting for the GPU to be free");
         let needs_vram = vision_model_needs_loading(settings);
         let show_toast = settings.auto_refresh_toast.unwrap_or(true);
@@ -6285,10 +6456,13 @@ fn run_headless_vision(
     // longer) ceiling and does not touch the card — charging its wait against the GPU budget could
     // let a run that finally got a free card immediately stop again with nothing described.
     let limit_minutes = vision_limit_minutes(settings);
-    if limit_minutes > 0 {
+    let now = auto_run::now_ms();
+    let window_end = work_window::first_deadline(now);
+    if window_end.is_some() || limit_minutes > 0 {
         if let Ok(mut state) = shared.lock() {
-            state.vision_deadline_ms = auto_run::now_ms() + u64::from(limit_minutes) * 60_000;
-            state.vision_limit_minutes = limit_minutes;
+            state.vision_deadline_ms = window_end.unwrap_or(now + u64::from(limit_minutes) * 60_000);
+            state.vision_limit_minutes = window_end
+                .map_or(limit_minutes, |end| (end.saturating_sub(now) / 60_000) as u32);
         }
     }
     set_run_phase(shared, "vision", "Describing images");
@@ -6309,7 +6483,10 @@ fn run_headless_vision(
         // on the big libraries — so letting the per-root passes discover the brake one at a time
         // would pay that scan for every root to learn the same thing.
         if let Some(brake) = llm_brake::held() {
-            return HeadlessVisionOutcome::SkippedBraked(brake);
+            if let Some(ended) = stand_by(brake) {
+                return ended;
+            }
+            set_run_phase(shared, "vision", "Describing images");
         }
         let control = app.state::<VisionControl>();
         control.running.store(true, Ordering::SeqCst);
@@ -7121,6 +7298,22 @@ fn check_model_server(
     }
 }
 
+/// Whether the model is up and allowed to work.
+enum Ready {
+    Go,
+    Cancelled,
+    Braked(llm_brake::Held),
+    Failed(String),
+}
+
+/// Puts the images of a group that were not finished back in line, as the next ones up.
+fn put_back<T: Clone>(pending: &mut [T], next: &mut usize, group: &[T], unfinished: &[usize]) {
+    *next -= unfinished.len();
+    for (slot, &at) in pending[*next..].iter_mut().zip(unfinished) {
+        *slot = group[at].clone();
+    }
+}
+
 fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunScope) -> VisionTally {
     let control = app.state::<VisionControl>();
     let is_cancelled = || control.cancel.load(Ordering::SeqCst);
@@ -7144,7 +7337,8 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
         let (eligible, skips) = pending_vision(&view, &config, plan.as_ref(), force);
         let VisionSkips { category: skipped_category, quarantined: skipped_quarantined } = skips;
 
-        let pending: Vec<(String, String, String, String, Option<String>)> = eligible
+        let mut clumps = rating_clumps(&view, &config, plan.as_ref());
+        let mut pending: Vec<(String, String, String, String, Option<String>)> = eligible
             .into_iter()
             .filter(|image| scope.includes(image))
             .map(|image| {
@@ -7189,13 +7383,6 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
             return Ok(("completed", Some(message)));
         }
 
-        // Asked before the warm-up, because the warm-up IS a load and a held brake would abort
-        // it a couple of seconds in — leaving the user with LM Studio's "Engine protocol
-        // startup was aborted", which describes the symptom and names nobody.
-        if let Some(brake) = llm_brake::held() {
-            return Ok(("cancelled", Some(format!("{} Nothing was described.", brake.message))));
-        }
-
         let agent = build_agent();
 
         // Actively load the chosen model before the first image. LM Studio JIT-loads a cold model on
@@ -7206,32 +7393,73 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
         // tens of seconds during which the pass has not reached its loop, and a Stop pressed there
         // used to sit until the load finished. Bounded like every other model call here: a load LM
         // Studio accepts and then drops is otherwise waited on for ever.
-        let warmed = {
-            let (agent, endpoint, model, api_key, app) =
-                (agent.clone(), endpoint.clone(), model.clone(), api_key.clone(), app.clone());
-            cancellable::until_cancelled_or_deadline(&is_cancelled, vision::REQUEST_DEADLINE, move || {
-                model_lease::with_claim(&app, &model, || {
-                    warm_model(&agent, &endpoint, &model, api_key.as_deref())
-                })
-            })
+        //
+        // The brake is asked first, because the warm-up IS a load and a held brake would abort it a
+        // couple of seconds in — leaving the user with LM Studio's "Engine protocol startup was
+        // aborted", which describes the symptom and names nobody. One that lifts by itself (a game,
+        // Read Aloud) is waited out, and the same goes for one that arrives during the load.
+        let paused = std::cell::Cell::new(Duration::ZERO);
+        let make_ready = |done: usize| -> Ready {
+            loop {
+                if let Some(brake) = llm_brake::held_now() {
+                    let since = std::time::Instant::now();
+                    control.paused.store(true, Ordering::SeqCst);
+                    let waited = llm_brake::wait_out(brake, &is_cancelled, &|holder| {
+                        let current_name = format!("paused while {holder} has the GPU");
+                        let _ = app.emit(
+                            "vision-analysis-progress",
+                            TextAnalysisProgress { processed: done, total, current_name },
+                        );
+                    });
+                    control.paused.store(false, Ordering::SeqCst);
+                    paused.set(paused.get() + since.elapsed());
+                    match waited {
+                        llm_brake::Waited::Released => {}
+                        llm_brake::Waited::Cancelled => return Ready::Cancelled,
+                        llm_brake::Waited::Held(brake) => return Ready::Braked(brake),
+                    }
+                }
+                let warmed = {
+                    let (agent, endpoint, model, api_key, app) =
+                        (agent.clone(), endpoint.clone(), model.clone(), api_key.clone(), app.clone());
+                    cancellable::until_cancelled_or_deadline(&is_cancelled, vision::REQUEST_DEADLINE, move || {
+                        model_lease::with_claim(&app, &model, || {
+                            warm_model(&agent, &endpoint, &model, api_key.as_deref())
+                        })
+                    })
+                };
+                let error = match warmed {
+                    Interrupted::Done(Ok(())) => return Ready::Go,
+                    Interrupted::Done(Err(error)) => error,
+                    Interrupted::Cancelled => return Ready::Cancelled,
+                    Interrupted::Lost => "the warm-up worker ended without a result".to_string(),
+                };
+                if llm_brake::held_now().is_none() {
+                    return Ready::Failed(error);
+                }
+            }
         };
-        let warmed = match warmed {
-            Interrupted::Done(warmed) => warmed,
-            Interrupted::Cancelled => {
+        match make_ready(0) {
+            Ready::Go => {}
+            Ready::Cancelled => {
                 return Ok((
                     "cancelled",
-                    Some("It was still loading the model, so nothing was described.".to_string()),
+                    Some("It was still waiting for the model, so nothing was described.".to_string()),
                 ));
             }
-            Interrupted::Lost => Err("the warm-up worker ended without a result".to_string()),
-        };
-        if let Err(error) = warmed {
-            return Err(format!(
-                "Describe couldn't load the model \"{model}\". Pick a model that is downloaded in \
-                 LM Studio (Settings → Describe → Load model), and check the endpoint and API token. \
-                 Error: {error}"
-            ));
+            Ready::Braked(brake) => {
+                return Ok(("cancelled", Some(format!("{} Nothing was described.", brake.message))));
+            }
+            Ready::Failed(error) => {
+                return Err(format!(
+                    "Describe couldn't load the model \"{model}\". Pick a model that is downloaded in \
+                     LM Studio (Settings → Describe → Load model), and check the endpoint and API token. \
+                     Error: {error}"
+                ));
+            }
         }
+        // Only pauses from here on come out of the timed part of the run.
+        paused.set(Duration::ZERO);
 
         let mut cancelled = false;
         let mut endpoint_failures = 0usize;
@@ -7273,7 +7501,10 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
             attempt
         };
 
-        'pass: for group in pending.chunks(VISION_PARALLEL) {
+        let mut next = 0;
+        // The brake took the model away in the middle of a group.
+        let mut stood_down = false;
+        'pass: while next < pending.len() {
             if is_cancelled() {
                 cancelled = true;
                 break;
@@ -7281,11 +7512,31 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
             // Cached for a second, so this costs nothing against a generation that takes several.
             // Checked every time round, not once at the top: a brake pressed mid-pass is the case
             // that used to grind through the whole remaining queue starting a load per image.
-            if let Some(brake) = llm_brake::held() {
-                braked = Some(brake);
-                cancelled = true;
-                break;
+            if std::mem::take(&mut stood_down) || llm_brake::held().is_some() {
+                // A pause can last an evening, so what is done is saved before it.
+                if let Err(error) = commit_vision_results(root_buf, &mut results) {
+                    eprintln!("{error}; trying again with the next save.");
+                }
+                match make_ready(done) {
+                    Ready::Go => {}
+                    Ready::Cancelled => {
+                        cancelled = true;
+                        break;
+                    }
+                    Ready::Braked(brake) => {
+                        braked = Some(brake);
+                        cancelled = true;
+                        break;
+                    }
+                    Ready::Failed(error) => {
+                        server_down = Some(error);
+                        break;
+                    }
+                }
             }
+            let group = pending[next..pending.len().min(next + VISION_PARALLEL)].to_vec();
+            next += group.len();
+            let mut strong: Vec<&str> = Vec::new();
 
             // The group's first attempts go out side by side. Only a good answer is taken from this
             // round: when one image aborts the engine its three neighbours fail with it, and nothing in
@@ -7306,7 +7557,7 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
             };
             let mut server_settled = !firsts.iter().any(failed_together);
 
-            for at in order {
+            for (turn, &at) in order.iter().enumerate() {
                 let (hash, path, name, relative_path, title) = &group[at];
                 if failed_together(&firsts[at]) {
                     firsts[at] = None;
@@ -7314,10 +7565,10 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
                         // Wait for the server before asking anything alone: an attempt fired into an
                         // engine that is still going down would be booked against an innocent image.
                         server_settled = true;
-                        if let Some(brake) = llm_brake::held_now() {
-                            braked = Some(brake);
-                            cancelled = true;
-                            break 'pass;
+                        if llm_brake::held_now().is_some() {
+                            put_back(&mut pending, &mut next, &group, &order[turn..]);
+                            stood_down = true;
+                            break;
                         }
                         match check_model_server(app, &agent, &endpoint, &model, api_key.as_deref(), rest_models_url.as_deref(), &is_cancelled) {
                             EngineCheck::Healthy => {}
@@ -7329,10 +7580,10 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
                                 server_down = Some(last);
                                 break 'pass;
                             }
-                            EngineCheck::Braked(brake) => {
-                                braked = Some(brake);
-                                cancelled = true;
-                                break 'pass;
+                            EngineCheck::Braked(_) => {
+                                put_back(&mut pending, &mut next, &group, &order[turn..]);
+                                stood_down = true;
+                                break;
                             }
                             EngineCheck::Cancelled => {
                                 cancelled = true;
@@ -7388,8 +7639,11 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
                                 tally.failed += 1;
                                 eprintln!("Failed to save the record for {path}: {error}");
                             }
-                            (Ok(chars), records::Reply::Record(_)) => {
+                            (Ok(chars), records::Reply::Record(record)) => {
                                 tally.described += 1;
+                                if is_strong(records::rate(&record.facts)) {
+                                    strong.push(hash);
+                                }
                                 results.extend(chars.map(|chars| (hash.clone(), chars)));
                             }
                             (Ok(_), records::Reply::Refused(note)) => {
@@ -7423,9 +7677,10 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
                         break 'pass;
                     }
                     DescribeOutcome::Braked(brake) => {
-                        braked = Some(brake);
-                        cancelled = true;
-                        break 'pass;
+                        eprintln!("Interrupted at {path}: {}", brake.message);
+                        put_back(&mut pending, &mut next, &group, &order[turn..]);
+                        stood_down = true;
+                        break;
                     }
                     DescribeOutcome::Cancelled => {
                         cancelled = true;
@@ -7474,12 +7729,16 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
                     TextAnalysisProgress { processed: done, total, current_name: name.clone() },
                 );
             }
+            if !strong.is_empty() {
+                clumps.mark_strong(strong);
+                clumps.pull_forward(&mut pending[next..], |item| &item.0);
+            }
         }
 
         commit_vision_results(root_buf, &mut results)?;
         commit_vision_quarantine(root_buf, &mut quarantined)?;
         write_vision_index(root_buf, &desc_dir)?;
-        pass_timings::record(app, VISION_TIMING, done, started.elapsed());
+        pass_timings::record(app, VISION_TIMING, done, started.elapsed().saturating_sub(paused.get()));
 
         let described_ok = tally.described;
         if let Some(reason) = server_down {
@@ -7767,7 +8026,9 @@ fn run_kind_classification(app: &AppHandle, root: &Path, force: bool) {
         // reporting a Stop nobody pressed.
         let mut braked: Option<llm_brake::Held> = None;
 
-        for chunk in pending.chunks(kinds::DEFAULT_BATCH_SIZE) {
+        // `processed` moves on by whole batches; an interrupted one is asked again.
+        while processed < total {
+            let chunk = &pending[processed..total.min(processed + kinds::DEFAULT_BATCH_SIZE)];
             if is_cancelled() {
                 stopped = true;
                 break;
@@ -7775,9 +8036,15 @@ fn run_kind_classification(app: &AppHandle, root: &Path, force: bool) {
             // One batch is one model call, and Classify never warms — so with a brake held,
             // every remaining batch would start a load of its own to have it aborted.
             if let Some(brake) = llm_brake::held() {
-                braked = Some(brake);
-                stopped = true;
-                break;
+                match llm_brake::wait_out(brake, &is_cancelled, &|_| {}) {
+                    llm_brake::Waited::Released => {}
+                    llm_brake::Waited::Cancelled => continue,
+                    llm_brake::Waited::Held(brake) => {
+                        braked = Some(brake);
+                        stopped = true;
+                        break;
+                    }
+                }
             }
 
             let mut scenes = Vec::with_capacity(chunk.len());
@@ -7838,10 +8105,9 @@ fn run_kind_classification(app: &AppHandle, root: &Path, force: bool) {
                     // Uncached: a batch that just failed is most likely one whose load was
                     // aborted, and the fail-fast below cannot catch it once anything has been
                     // classified — the same hole Describe had.
-                    if let Some(brake) = llm_brake::held_now() {
-                        braked = Some(brake);
-                        stopped = true;
-                        break;
+                    // The check at the top of the loop decides whether to wait or to end.
+                    if llm_brake::held_now().is_some() {
+                        continue;
                     }
                     failures += 1;
                     // A dead endpoint would otherwise burn through every batch failing identically.
@@ -8398,6 +8664,7 @@ mod pending_selection_tests {
             ocr_area_threshold: 0.1,
             nsfw_score_threshold: DEFAULT_NSFW_THRESHOLD,
             suggestive_score_threshold: DEFAULT_SUGGESTIVE_THRESHOLD,
+            ratings_in_use: false,
             source_folders: folders
                 .iter()
                 .map(|name| SourceFolderView {
@@ -8550,7 +8817,7 @@ mod pending_selection_tests {
         config.ratings = Some(Arc::new(
             [("rated", Rating::Safe), ("refused", Rating::Refused)]
                 .into_iter()
-                .map(|(hash, rating)| (hash.to_string(), records::Rated { rating, kpop: false }))
+                .map(|(hash, rating)| (hash.to_string(), records::Rated { rating, kpop: false, yoga: false }))
                 .collect(),
         ));
         let names = ["surplus", "backlog", "hinted", "explicit", "lowquality", "rated", "refused", "new"];
@@ -9652,6 +9919,16 @@ mod describe_recovery_tests {
         (outcome, edges.into_inner(), checked)
     }
 
+    /// What a brake interrupted is asked again first, and nothing is lost or asked twice.
+    #[test]
+    fn interrupted_images_go_back_to_the_front_of_the_line() {
+        let mut pending = vec!["a", "b", "c", "d", "e", "f"];
+        let mut next = 4;
+        // `a` and `c` were answered; `b` and `d` were not.
+        put_back(&mut pending, &mut next, &["a", "b", "c", "d"], &[1, 3]);
+        assert_eq!(&pending[next..], ["b", "d", "e", "f"]);
+    }
+
     #[test]
     fn a_description_that_works_is_sent_once_at_full_size() {
         let (outcome, edges, checked) = run(vec![Ok("a desk")], vec![]);
@@ -9715,6 +9992,8 @@ mod describe_recovery_tests {
                     mode: "halt".to_string(),
                     message: "Local LLM Control is holding local model work.".to_string(),
                     enforced: true,
+                    resumes: false,
+                    holder: String::new(),
                 })
             },
         );
@@ -9936,6 +10215,11 @@ pub fn run() {
         .manage(ModelLease::default())
         .manage(TextIndexCache::default())
         .manage(TopicControl::default())
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                float_window::close_all(window.app_handle());
+            }
+        })
         .setup(move |app| {
             let startup_settings = load_app_settings(&app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
@@ -10067,6 +10351,10 @@ pub fn run() {
             search_text,
             select_root_folder,
             set_auto_refresh_settings,
+            float_window::float_image,
+            float_window::resize_float,
+            set_blur_hover_reveal,
+            set_blur_nsfw,
             set_dark_mode,
             set_folder_analysis_included,
             set_category_analysis_included,
@@ -10224,7 +10512,7 @@ mod content_rating_tests {
                 images
                     .iter()
                     .filter_map(|(hash, _, rated)| {
-                        rated.map(|(rating, kpop)| (hash.to_string(), records::Rated { rating, kpop }))
+                        rated.map(|(rating, kpop)| (hash.to_string(), records::Rated { rating, kpop, yoga: false }))
                     })
                     .collect(),
             )),
@@ -10245,6 +10533,12 @@ mod content_rating_tests {
 
     fn category<'a>(config: &'a LibraryConfig, hash: &str) -> &'a str {
         config.images[hash].category.as_deref().unwrap_or("-")
+    }
+
+    #[test]
+    fn explorer_is_given_the_path_in_its_own_syntax() {
+        let arg = explorer_select_arg(Path::new(r"D:\Shots 12-2026/a & b.png"));
+        assert_eq!(arg, r#"/select,"D:\Shots 12-2026\a & b.png""#);
     }
 
     /// The promise the preview rests on: until the user switches ratings on, nothing moves for them.
@@ -10268,6 +10562,35 @@ mod content_rating_tests {
         config.ratings_in_use = false;
         apply_rules(&mut config);
         assert_eq!((category(&config, "a"), category(&config, "b")), (LOW_TEXT_CATEGORY, EXPLICIT_CATEGORY));
+    }
+
+    #[test]
+    fn yoga_is_suggestive_whichever_decides_unless_the_model_saw_more() {
+        let images = [
+            ("mild", scored(0.9, 3), Some((Rating::Suggestive, false))),
+            ("quiet", scored(0.0, 900), Some((Rating::Suggestive, false))),
+            ("nude", scored(0.9, 3), Some((Rating::Nudity, false))),
+            ("hand", scored(0.0, 3), Some((Rating::Suggestive, false))),
+            ("other", scored(0.9, 3), Some((Rating::Suggestive, false))),
+        ];
+        for in_use in [false, true] {
+            let mut config = library(in_use, &images);
+            let mut rated = (*content_ratings(&config)).clone();
+            for (hash, rated) in rated.iter_mut() {
+                rated.yoga = hash != "other";
+            }
+            config.ratings = Some(Arc::new(rated));
+            let hand = config.images.get_mut("hand").unwrap();
+            hand.category = Some("Guest safe".to_string());
+            hand.classified_by = Some("manual".to_string());
+            apply_rules(&mut config);
+            assert_eq!(category(&config, "mild"), SUGGESTIVE_CATEGORY, "NudeNet's Explicit is not asked for");
+            assert_eq!(category(&config, "quiet"), SUGGESTIVE_CATEGORY);
+            assert_eq!(category(&config, "nude"), if in_use { NUDITY_CATEGORY } else { EXPLICIT_CATEGORY });
+            assert_eq!(category(&config, "hand"), "Guest safe");
+            assert_eq!(category(&config, "other"), if in_use { SUGGESTIVE_CATEGORY } else { EXPLICIT_CATEGORY });
+            assert_eq!(apply_rules(&mut config).0.changed, 0);
+        }
     }
 
     #[test]

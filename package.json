@@ -9,7 +9,7 @@
     "dev": "tauri dev",
     "build": "tauri build",
     "tauri": "tauri",
-    "check": "node --check src/api.js && node --check src/renderer.js"
+    "check": "node --check src/api.js && node --check src/renderer.js && node --check src/viewer.js && node --check src/float.js"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

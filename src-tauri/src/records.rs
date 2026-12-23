@@ -235,6 +235,15 @@ pub fn rate(facts: &Facts) -> Rating {
     Rating::Safe
 }
 
+/// [`rate`], with yoga raised from Safe to Suggestive. Anything stronger the facts say still stands, and
+/// so does the art exemption (a statue in a yoga pose).
+pub fn rate_shown(facts: &Facts, yoga: bool) -> Rating {
+    match rate(facts) {
+        Rating::Safe if yoga && !facts.public_art => Rating::Suggestive,
+        rating => rating,
+    }
+}
+
 // -------------------------------------------------------------------------------------------
 // The store
 // -------------------------------------------------------------------------------------------
@@ -244,6 +253,8 @@ pub fn rate(facts: &Facts) -> Rating {
 pub struct Rated {
     pub rating: Rating,
     pub kpop: bool,
+    /// Its description shows yoga (`yoga`).
+    pub yoga: bool,
 }
 
 pub type RatingMap = HashMap<String, Rated>;
@@ -361,20 +372,38 @@ fn read_ratings(root: &Path) -> Result<RatingMap, String> {
     let Some(connection) = open_to_read(root) else {
         return Ok(RatingMap::new());
     };
-    let mut statement = connection.prepare("SELECT hash, status, facts FROM records").map_err(sql_error)?;
+    let mut statement = connection
+        // The prose comes along only where it can matter: this runs whenever the database changed.
+        .prepare(
+            "SELECT hash, status, facts, tags,
+                    CASE WHEN title || description || tags LIKE '%yoga%' THEN title || char(10) || description END
+             FROM records",
+        )
+        .map_err(sql_error)?;
     let rows = statement
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })
         .map_err(sql_error)?;
     let mut map = RatingMap::new();
     for row in rows {
-        let (hash, status, facts) = row.map_err(sql_error)?;
+        let (hash, status, facts, tags, prose) = row.map_err(sql_error)?;
+        let yoga = prose.is_some_and(|prose| {
+            crate::yoga::shows_yoga(&prose, &serde_json::from_str::<Vec<String>>(&tags).unwrap_or_default())
+        });
         let rated = match status.as_str() {
             "ok" => match serde_json::from_str::<Facts>(&facts) {
-                Ok(facts) => Rated { rating: rate(&facts), kpop: facts.kpop },
-                Err(_) => Rated { rating: Rating::Unsure, kpop: false },
+                Ok(facts) => Rated { rating: rate_shown(&facts, yoga), kpop: facts.kpop, yoga },
+                Err(_) => Rated { rating: Rating::Unsure, kpop: false, yoga },
             },
-            "refused" => Rated { rating: Rating::Refused, kpop: false },
-            _ => Rated { rating: Rating::Unsure, kpop: false },
+            "refused" => Rated { rating: Rating::Refused, kpop: false, yoga: false },
+            _ => Rated { rating: Rating::Unsure, kpop: false, yoga: false },
         };
         map.insert(hash, rated);
     }
@@ -688,5 +717,18 @@ mod tests {
         assert_eq!(forget_unanswered(&root).unwrap(), 2);
         assert_eq!(shared(&root).len(), 1, "the change is noticed without a restart");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn yoga_is_never_safe_and_never_hides_something_stronger() {
+        let facts = |role: &str| Facts { woman_role: role.into(), genital_object: "no".into(), ..Default::default() };
+        assert_eq!(rate(&facts("informative")), Rating::Safe);
+        assert_eq!(rate_shown(&facts("informative"), true), Rating::Suggestive, "a yoga lesson");
+        assert_eq!(rate_shown(&facts("none"), true), Rating::Suggestive, "whoever does it");
+        assert_eq!(rate_shown(&facts("informative"), false), Rating::Safe);
+        assert_eq!(rate_shown(&Facts { public_art: true, ..facts("none") }, true), Rating::Safe, "a statue");
+        let nude = Facts { bare_parts: vec!["female_breasts".into()], ..facts("the_view") };
+        assert_eq!(rate_shown(&nude, true), Rating::Nudity);
+        assert_eq!(rate_shown(&Facts { sexual_activity: true, ..nude }, true), Rating::Explicit);
     }
 }

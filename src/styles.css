@@ -11,8 +11,8 @@
   --panel: #191919;
   --panel-soft: #1e1e1e;
   --panel-raised: #272727;
-  --border: #333333;
-  --border-strong: #454545;
+  --border: #2b2b2b;
+  --border-strong: #414141;
   --text: #f4f4f4;
   --muted: #a3a3a3;
   --muted-strong: #cccccc;
@@ -23,7 +23,9 @@
   --accent-soft: rgba(59, 130, 196, 0.2);
   --danger: #e66c6c;
   --shadow: rgba(0, 0, 0, 0.4);
-  --tile-size: 168px;
+  /* What a control shows when it has a surface of its own, on any of the planes above. */
+  --control: rgba(255, 255, 255, 0.055);
+  --control-hover: rgba(255, 255, 255, 0.1);
   /* Custom title bar (the window is undecorated). Its own tokens rather than the panel ones: it sits
      above everything else in the window, so it wants to read as the darkest surface, not as another
      panel — and light mode has to be able to flip it independently. */
@@ -34,10 +36,10 @@
   --titlebar-hover: rgba(255, 255, 255, 0.08);
   --titlebar-active: rgba(255, 255, 255, 0.14);
   --titlebar-close: #e5484d;
-  font-family: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   color: var(--text);
   background: var(--bg);
-  font-size: 14px;
+  font-size: 13.5px;
   line-height: 1.35;
 }
 
@@ -55,6 +57,9 @@ body.light-mode {
   --accent-strong: #185a8f;
   --accent-soft: #dceaf6;
   --shadow: rgba(0, 0, 0, 0.18);
+  --control: rgba(0, 0, 0, 0.045);
+  --control-hover: rgba(0, 0, 0, 0.085);
+  color-scheme: light;
   --titlebar-bg: linear-gradient(180deg, #ffffff 0%, #f3f3f3 100%);
   --titlebar-border: #dedede;
   --titlebar-text: #383838;
@@ -83,12 +88,33 @@ body {
   overflow: hidden;
   background: var(--bg);
   color: var(--text);
+  /* Inherited, so every panel's scrollbar follows the theme; the browser's own is white on dark. */
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+/* The browser's own widgets (checkboxes, select lists, sliders) follow the theme too. */
+body:not(.light-mode) {
+  color-scheme: dark;
 }
 
 button,
 input,
 select {
   font: inherit;
+}
+
+input[type="checkbox"],
+input[type="range"] {
+  accent-color: var(--accent);
+}
+
+/* Keyboard focus only: a mouse click never draws it. */
+button:focus-visible,
+select:focus-visible,
+input[type="checkbox"]:focus-visible,
+input[type="range"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 button {
@@ -267,13 +293,14 @@ body.window-maximized .resize-grips {
 .sidebar {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 2px;
   min-width: 0;
   min-height: 0;
-  padding: 16px;
+  padding: 14px;
   border-right: 1px solid var(--border);
   background: var(--panel-soft);
   overflow-y: auto;
+  scrollbar-width: thin;
 }
 
 /* Was the app name + logo; both are duplicates of the title bar directly above, so the row now
@@ -282,9 +309,7 @@ body.window-maximized .resize-grips {
   display: flex;
   align-items: center;
   gap: 9px;
-  margin-bottom: 8px;
-  font-size: 15px;
-  font-weight: 720;
+  margin-bottom: 10px;
 }
 
 .settings-icon {
@@ -297,14 +322,36 @@ body.window-maximized .resize-grips {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   width: 100%;
-  min-height: 38px;
-  padding: 8px 10px;
-  border-radius: 7px;
-  color: var(--text);
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  color: var(--muted-strong);
   background: transparent;
   text-align: left;
   cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.nav-icon {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.75;
+}
+
+.nav-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .nav-item:hover,
@@ -314,21 +361,65 @@ body.window-maximized .resize-grips {
 .category-rename-button:hover,
 .button.secondary:hover,
 .button.ghost:hover {
-  background: var(--panel-raised);
+  background: var(--control-hover);
+}
+
+.nav-item:hover,
+.category-item:hover {
+  color: var(--text);
 }
 
 .nav-item.active,
 .category-item.active {
   background: var(--accent-soft);
   color: var(--text);
+  font-weight: 600;
+}
+
+.nav-item.active .nav-icon {
+  stroke: var(--accent);
+  opacity: 1;
 }
 
 .category-row {
+  position: relative;
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  gap: 4px;
-  border-radius: 7px;
+  gap: 2px;
+  padding-left: 10px;
+  border-radius: 8px;
+}
+
+/* Rename and Delete take the count's place while the row is pointed at (or reached by keyboard), so
+   at rest the name has the whole row. */
+.category-row > .category-rename-button {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+}
+
+.category-row > .category-item + .category-rename-button {
+  right: 32px;
+}
+
+.category-row:hover > .category-rename-button,
+.category-row:has(:focus-visible) > .category-rename-button {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.category-row:hover .count-pill,
+.category-row:has(:focus-visible) .count-pill {
+  visibility: hidden;
+}
+
+/* A drag passing over is a drop target, not someone reaching for the buttons. */
+body.pointer-dragging .category-row > .category-rename-button {
+  opacity: 0;
 }
 
 /* A category switched off for analysis: dim it so it's obvious its images are being skipped. */
@@ -360,12 +451,15 @@ body.window-maximized .resize-grips {
 }
 
 .count-pill {
+  flex: 0 0 auto;
   min-width: 22px;
-  padding: 2px 7px;
+  padding: 1px 7px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.09);
-  color: var(--muted-strong);
-  font-size: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
   text-align: center;
 }
 
@@ -377,11 +471,12 @@ body.light-mode .count-pill {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-top: 6px;
+  margin-top: 14px;
+  padding: 0 4px 2px 10px;
   color: var(--muted);
-  font-size: 12px;
-  font-weight: 720;
-  letter-spacing: 0.04em;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 
@@ -390,23 +485,25 @@ body.light-mode .count-pill {
   place-items: center;
   width: 28px;
   height: 28px;
-  border-radius: 7px;
-  background: var(--panel);
-  color: var(--accent);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted-strong);
   cursor: pointer;
   font-size: 15px;
   line-height: 1;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .icon-button:hover {
-  background: var(--accent-soft);
+  background: var(--control-hover);
+  color: var(--text);
 }
 
 .category-list,
 .source-folder-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 1px;
   /* Must NOT shrink. As shrinkable flex children of the sidebar column they collapsed to height 0
      once the sidebar was shorter than its content, and their rows then drew straight over the
      following section heading instead of the sidebar scrolling. Refusing to shrink is what hands
@@ -417,10 +514,15 @@ body.light-mode .count-pill {
 .source-folder-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: 7px;
+  gap: 12px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 8px;
   color: var(--muted-strong);
+}
+
+.source-folder-row:hover {
+  background: var(--control-hover);
 }
 
 .source-folder-row .category-name {
@@ -718,8 +820,8 @@ body.light-mode .drop-overlay {
   min-width: 0;
 }
 
-/* Offered only in the stacked layout, where the sidebar spends the grid's vertical space rather
-   than its horizontal space. Deliberately absent at wide widths: the collapse rules are scoped to
+/* Offered only in narrow windows, where the sidebar costs the grid room it needs. Deliberately absent
+   at wide widths: the collapse rules are scoped to
    the same media query, so a window can never be left sidebar-less with no button to bring it back. */
 .sidebar-toggle {
   display: none;
@@ -772,7 +874,8 @@ h1 {
   margin: 0;
   color: var(--text);
   font-size: 19px;
-  font-weight: 760;
+  font-weight: 650;
+  letter-spacing: -0.01em;
   white-space: nowrap;
 }
 
@@ -816,10 +919,16 @@ h1 {
   background: var(--panel-soft);
 }
 
+.top-actions .analysis-controls .button {
+  min-height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
 .analysis-label {
   color: var(--muted);
   font-size: 12px;
-  font-weight: 720;
+  font-weight: 600;
   white-space: nowrap;
 }
 
@@ -856,10 +965,10 @@ h1 {
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 6px;
-  border-radius: 5px;
+  padding: 3px 5px;
+  border-radius: 6px;
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 12px;
   cursor: pointer;
   user-select: none;
   white-space: nowrap;
@@ -881,8 +990,8 @@ h1 {
 .sort-select,
 .dialog-input {
   height: 34px;
-  border: 1px solid var(--border-strong);
-  border-radius: 7px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
   background: var(--panel-soft);
   color: var(--text);
   outline: none;
@@ -908,11 +1017,14 @@ h1 {
 .button {
   min-height: 34px;
   padding: 0 12px;
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--accent);
   color: #ffffff;
   cursor: pointer;
-  font-weight: 680;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .button:hover {
@@ -921,11 +1033,13 @@ h1 {
 
 .button.secondary,
 .button.ghost {
-  background: var(--panel-raised);
+  background: var(--control);
+  box-shadow: inset 0 0 0 1px var(--border);
   color: var(--text);
 }
 
 .button.ghost {
+  box-shadow: none;
   background: transparent;
   color: var(--muted-strong);
 }
@@ -1024,30 +1138,35 @@ h1 {
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  /* The column count is worked out before the cards exist; a scrollbar arriving with them must not
+     change the width it was worked out from. */
+  scrollbar-gutter: stable;
 }
 
 .image-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, var(--tile-size));
-  gap: 14px;
+  /* The count comes from computeGridColumns() in renderer.js. */
+  grid-template-columns: repeat(var(--grid-columns, 4), minmax(0, 1fr));
+  gap: 12px;
   align-content: start;
 }
 
 .image-card {
   display: flex;
   flex-direction: column;
-  width: var(--tile-size);
+  min-width: 0;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
   background: var(--panel);
   cursor: grab;
   touch-action: none;
   overflow: hidden;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
 .image-card:hover {
   border-color: var(--border-strong);
-  background: var(--panel-raised);
+  box-shadow: 0 6px 18px var(--shadow);
 }
 
 .image-card.dragging {
@@ -1096,11 +1215,32 @@ body.pointer-dragging {
   pointer-events: none;
 }
 
+body.blur-nsfw:not(.reveal-held) .is-nsfw .thumb-image,
+body.blur-nsfw:not(.reveal-held) .geo-worklist-shot.is-nsfw img {
+  filter: blur(14px);
+}
+
+/* Its own setting, off by default: moving the mouse across the grid must not reveal things. */
+body.blur-nsfw.blur-hover-reveal:not(.reveal-held) .is-nsfw:hover .thumb-image,
+body.blur-nsfw.blur-hover-reveal:not(.reveal-held) .geo-worklist-shot.is-nsfw:hover img {
+  filter: none;
+}
+
+.toggle-button {
+  flex: none;
+  white-space: nowrap;
+}
+
+.toggle-button[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+  background: var(--accent-soft);
+}
+
 .card-main {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 10px 10px;
+  padding: 9px 10px 8px;
   cursor: default;
 }
 
@@ -1109,7 +1249,7 @@ body.pointer-dragging {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text);
-  font-weight: 680;
+  font-weight: 600;
   font-size: 12.5px;
 }
 
@@ -1122,29 +1262,33 @@ body.pointer-dragging {
 }
 
 .analysis-summary {
-  height: 78px;
-  padding: 6px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--panel-soft);
-  color: var(--muted-strong);
+  height: 66px;
+  padding: 6px 0 0;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
   overflow-y: auto;
   overscroll-behavior: contain;
   white-space: pre-line;
   overflow-wrap: anywhere;
-  font-size: 10.5px;
-  line-height: 1.25;
+  font-size: 11px;
+  line-height: 1.35;
   cursor: text;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-strong) transparent;
+  /* `auto` undoes the inherited colour, which would otherwise switch the styling below off and bring
+     back a full scrollbar with arrows. */
+  scrollbar-color: auto;
 }
 
 .analysis-summary::-webkit-scrollbar {
-  width: 7px;
+  width: 5px;
 }
 
+/* Every card has one, so it shows only on the card being pointed at. */
 .analysis-summary::-webkit-scrollbar-thumb {
   border-radius: 999px;
+  background: transparent;
+}
+
+.image-card:hover .analysis-summary::-webkit-scrollbar-thumb {
   background: var(--border-strong);
 }
 
@@ -1158,9 +1302,9 @@ body.pointer-dragging {
   flex: 1;
   min-width: 0;
   height: 28px;
-  padding: 0 6px;
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
   background: var(--panel-soft);
   color: var(--text);
   font-size: 11.5px;
@@ -1169,7 +1313,23 @@ body.pointer-dragging {
 .card-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+}
+
+.card-actions .button {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 26px;
+  padding: 0 6px;
+  color: var(--muted);
+}
+
+.image-card:hover .card-actions .button {
+  color: var(--muted-strong);
+}
+
+.card-actions .button:hover {
+  color: var(--text);
 }
 
 .empty-state {
@@ -1264,6 +1424,91 @@ body.light-mode .dialog-scrim {
 
 body.dialog-open .dialog-scrim {
   display: block;
+}
+
+/* ==============================
+   Image viewer (viewer.js)
+   ============================== */
+.image-viewer {
+  position: fixed;
+  inset: var(--titlebar-height) 0 0 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: 12px 52px 56px;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.78);
+}
+
+.viewer-image {
+  max-width: 100%;
+  /* The grid row is as tall as the image unless told otherwise, so the limit is spelled out. */
+  max-height: calc(100vh - var(--titlebar-height) - 68px);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6);
+}
+
+.viewer-image.dragging {
+  cursor: grabbing;
+  opacity: 0.85;
+}
+
+body.blur-nsfw:not(.reveal-held) .viewer-image.is-nsfw {
+  filter: blur(40px);
+}
+
+.viewer-bar {
+  position: absolute;
+  inset: auto 0 0 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  color: #e6e6e6;
+}
+
+.viewer-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.viewer-count {
+  flex: none;
+  color: #a8a8a8;
+}
+
+.viewer-step {
+  position: absolute;
+  top: calc(50% - 50px);
+  width: 40px;
+  height: 72px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fff;
+  font-size: 30px;
+  cursor: pointer;
+}
+
+.viewer-step:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.viewer-step:disabled {
+  visibility: hidden;
+}
+
+.viewer-step.previous {
+  left: 6px;
+}
+
+.viewer-step.next {
+  right: 6px;
 }
 
 .dialog {
@@ -4200,39 +4445,29 @@ body.light-mode .pipe-kind.is-llm { color: #6d3fb0; }
    Narrow windows
    The window gets dragged down to a third of the screen routinely, so nothing below may depend on
    horizontal overflow to stay reachable: the action bar wraps, its two fixed-width controls become
-   shrinkable, and the sidebar stacks above the grid instead of competing with it for width.
+   shrinkable, and the sidebar narrows, then (under 720px) stacks above the grid.
    The shell keeps its exact height (the viewport minus the title bar) at every width — see the note
    on `grid-template-rows`.
    ============================== */
 
 @media (max-width: 980px) {
+  /* Beside the grid for as long as both fit, and that is most of the way down: half of a 1080p screen
+     is 960px. Stacked on top at that width it took nearly half the window, one item per row, and
+     still had to scroll. */
   .app-shell {
-    grid-template-columns: minmax(0, 1fr);
-    /* Rows rather than `height: auto` + a scrolling body. Letting the shell grow to fit its content
-       put the whole image grid below the fold (the sidebar alone is taller than a narrow window),
-       and left `.drop-target` with no definite height — which the virtual scroller reads as its
-       viewport via `clientHeight`, so it was sizing the window from the content it was supposed to
-       be windowing. `auto` bounded by the sidebar's `max-height`, then the grid takes the rest. */
-    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-columns: clamp(216px, 26vw, 280px) minmax(0, 1fr);
   }
 
   .sidebar {
-    /* Capped so the grid is always on screen; the sidebar scrolls within the cap, which it is
-       already set up to do. Drag-to-categorize keeps working because both stay visible. */
-    max-height: 40vh;
-    padding: 12px 14px;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
+    padding: 12px;
   }
 
   .sidebar-toggle {
     display: grid;
   }
 
-  /* Collapsed: the sidebar's row goes with it, or the grid would land in the leftover `auto` row
-     and lose the definite height it needs. */
   body.sidebar-collapsed .app-shell {
-    grid-template-rows: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
   }
 
   body.sidebar-collapsed .sidebar {
@@ -4257,6 +4492,16 @@ body.light-mode .pipe-kind.is-llm { color: #6d3fb0; }
 
   .top-actions {
     justify-content: flex-start;
+  }
+
+  /* The two buttons in the row already say Analyze; without the label they fit beside the boxes. */
+  .analysis-label {
+    display: none;
+  }
+
+  .analysis-controls {
+    gap: 3px;
+    padding: 3px 5px;
   }
 
   /* Both of these are declared at a fixed width for the wide layout, and both are wider than a
@@ -4317,5 +4562,79 @@ body.light-mode .pipe-kind.is-llm { color: #6d3fb0; }
 
   .pipe-legend {
     grid-template-columns: max-content minmax(0, 1fr);
+  }
+}
+
+/* Too narrow for two columns: the sidebar goes on top, as a strip of wrapping buttons rather than a
+   column of full-width rows. */
+@media (max-width: 720px) {
+  .app-shell {
+    grid-template-columns: minmax(0, 1fr);
+    /* Rows rather than `height: auto` + a scrolling body. Letting the shell grow to fit its content
+       put the whole image grid below the fold (the sidebar alone is taller than a narrow window),
+       and left `.drop-target` with no definite height — which the virtual scroller reads as its
+       viewport via `clientHeight`, so it was sizing the window from the content it was supposed to
+       be windowing. `auto` bounded by the sidebar's `max-height`, then the grid takes the rest. */
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  /* Collapsed: the sidebar's row goes with it, or the grid would land in the leftover `auto` row
+     and lose the definite height it needs. */
+  body.sidebar-collapsed .app-shell {
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .sidebar {
+    flex-flow: row wrap;
+    align-content: flex-start;
+    align-items: center;
+    gap: 4px 6px;
+    /* Capped so the grid is always on screen; the sidebar scrolls within the cap. Drag-to-categorize
+       keeps working because both stay visible. */
+    max-height: 34vh;
+    padding: 8px 14px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  /* Back, Forward and Settings lead the strip instead of taking a row of their own. */
+  .brand {
+    margin: 0;
+  }
+
+  .sidebar > .nav-item {
+    gap: 7px;
+    width: auto;
+    min-height: 30px;
+    padding: 4px 9px;
+  }
+
+  .sidebar > .section-title,
+  .sidebar > .category-list,
+  .sidebar > .source-folder-list,
+  .sidebar > .sidebar-footer {
+    flex: 1 0 100%;
+    min-width: 0;
+  }
+
+  .sidebar > .section-title {
+    margin-top: 2px;
+  }
+
+  .category-list,
+  .source-folder-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(210px, 100%), 1fr));
+    gap: 0 10px;
+  }
+
+  .category-item {
+    min-height: 30px;
+    padding: 4px 8px;
+  }
+
+  .sidebar-footer {
+    margin-top: 0;
+    padding-top: 6px;
   }
 }

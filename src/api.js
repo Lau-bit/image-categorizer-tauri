@@ -39,6 +39,8 @@ window.categorizerAPI = {
   getSettings: () => invoke('get_app_settings'),
   setTileSize: tileSize => invoke('set_tile_size', { tileSize }),
   setDarkMode: darkMode => invoke('set_dark_mode', { darkMode }),
+  setBlurHoverReveal: reveal => invoke('set_blur_hover_reveal', { reveal }),
+  setBlurNsfw: blurNsfw => invoke('set_blur_nsfw', { blurNsfw }),
 
   // Automatic daily refresh (headless, Task-Scheduler-driven)
   getAutoRefreshSettings: () => invoke('get_auto_refresh_settings'),
@@ -260,6 +262,7 @@ window.categorizerAPI = {
   revealImage: filePath => invoke('reveal_image', { filePath }),
   openRootFolder: root => invoke('open_root_folder', { root }),
 
+  floatImage: request => invoke('float_image', { request }),
   getFileUrl: filePath => convertFileSrc(filePath),
 
   chooseRootFolder: async currentPath => {
