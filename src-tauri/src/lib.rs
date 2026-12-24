@@ -2519,7 +2519,7 @@ fn analyze_text(
     };
     control.cancel.store(false, Ordering::SeqCst);
 
-    let app_handle = app.clone();
+    let app_handle = main_handle(&app);
     let scope = scope.unwrap_or_default();
     std::thread::spawn(move || {
         run_text_analysis(&app_handle, &root_buf, force, &scope);
@@ -2649,7 +2649,7 @@ fn extract_text(
     };
     control.cancel.store(false, Ordering::SeqCst);
 
-    let app_handle = app.clone();
+    let app_handle = main_handle(&app);
     let scope = scope.unwrap_or_default();
     std::thread::spawn(move || {
         run_text_extraction(&app_handle, &root_buf, force, indexed_only, &scope);
@@ -3272,7 +3272,7 @@ fn generate_topics(
     }
     control.cancel.store(false, Ordering::SeqCst);
 
-    let app_handle = app.clone();
+    let app_handle = main_handle(&app);
     std::thread::spawn(move || {
         run_topic_generation(&app_handle, &root_buf, bucket_hours.max(1), force);
     });
@@ -3376,7 +3376,7 @@ fn run_topic_generation(app: &AppHandle, root: &Path, width_hours: u32, force: b
                     model.clone(),
                     api_key.clone(),
                     prompt.clone(),
-                    app.clone(),
+                    main_handle(&app),
                 );
                 cancellable::until_cancelled(&is_cancelled, move || {
                     model_lease::with_claim(&app, &model, || {
@@ -5188,7 +5188,7 @@ fn analyze_nsfw(
         }
     };
     control.cancel.store(false, Ordering::SeqCst);
-    let app_handle = app.clone();
+    let app_handle = main_handle(&app);
     let scope = scope.unwrap_or_default();
     std::thread::spawn(move || run_nsfw_analysis(&app_handle, &root_buf, force, &scope));
     Ok(())
@@ -5869,7 +5869,7 @@ fn cancel_all_passes(app: &AppHandle) {
 /// long `scan_and_reconcile` (minutes on a 90k-image root) that reports no progress of its own,
 /// which is what stops the GUI from calling a working run stale.
 fn spawn_run_supervisor(app: &AppHandle, shared: &Arc<Mutex<auto_run::RunState>>) {
-    let app = app.clone();
+    let app = main_handle(app);
     let shared = Arc::clone(shared);
     let works = work_window::started_this_run();
     // The run's own limit, as armed and as moved along by pauses. `vision_deadline_ms` is what is
@@ -6627,7 +6627,7 @@ fn build_chunk_plan(
         }
     };
     control.cancel.store(false, Ordering::SeqCst);
-    let app_handle = app.clone();
+    let app_handle = main_handle(&app);
     let scope = scope.unwrap_or_default();
     std::thread::spawn(move || run_chunk_scan(&app_handle, &root_buf, force, &scope));
     Ok(())
@@ -6998,7 +6998,7 @@ fn analyze_vision(
         }
     };
     control.cancel.store(false, Ordering::SeqCst);
-    let app_handle = app.clone();
+    let app_handle = main_handle(&app);
     let scope = scope.unwrap_or_default();
     std::thread::spawn(move || {
         run_vision_analysis(&app_handle, &root_buf, force, &scope);
@@ -7265,7 +7265,7 @@ fn check_model_server(
         }
         let poked = {
             let (app, agent, endpoint, model, api_key) =
-                (app.clone(), agent.clone(), endpoint.to_string(), model.to_string(), api_key.map(str::to_string));
+                (main_handle(&app), agent.clone(), endpoint.to_string(), model.to_string(), api_key.map(str::to_string));
             cancellable::until_cancelled_or_deadline(is_cancelled, ENGINE_PROBE_DEADLINE, move || {
                 model_lease::with_claim(&app, &model, || warm_model(&agent, &endpoint, &model, api_key.as_deref()))
             })
@@ -7421,7 +7421,7 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
                 }
                 let warmed = {
                     let (agent, endpoint, model, api_key, app) =
-                        (agent.clone(), endpoint.clone(), model.clone(), api_key.clone(), app.clone());
+                        (agent.clone(), endpoint.clone(), model.clone(), api_key.clone(), main_handle(&app));
                     cancellable::until_cancelled_or_deadline(&is_cancelled, vision::REQUEST_DEADLINE, move || {
                         model_lease::with_claim(&app, &model, || {
                             warm_model(&agent, &endpoint, &model, api_key.as_deref())
@@ -7952,7 +7952,7 @@ fn classify_kinds(
         }
     };
     control.cancel.store(false, Ordering::SeqCst);
-    let handle = app.clone();
+    let handle = main_handle(&app);
     std::thread::spawn(move || run_kind_classification(&handle, &root_buf, force));
     Ok(())
 }
@@ -8073,7 +8073,7 @@ fn run_kind_classification(app: &AppHandle, root: &Path, force: bool) {
                     model.clone(),
                     api_key.clone(),
                     scenes.clone(),
-                    app.clone(),
+                    main_handle(&app),
                 );
                 cancellable::until_cancelled(&is_cancelled, move || {
                     model_lease::with_claim(&app, &model, || {
@@ -10189,6 +10189,14 @@ fn apply_window_icon(window: &tauri::WebviewWindow) {
     let _ = window.set_icon(tauri::image::Image::new(bytes, 1024, 1024));
 }
 
+/// Background threads borrow this and never clone or drop a handle of their own: tao's
+/// reference count is not atomic, and a race on it takes the app down with no message.
+/// `setup` calls it first, on the main thread.
+pub(crate) fn main_handle(app: &AppHandle) -> &'static AppHandle {
+    static HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+    HANDLE.get_or_init(|| app.clone())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let headless_refresh = std::env::args().any(|arg| arg == HEADLESS_REFRESH_ARG);
@@ -10221,6 +10229,7 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            main_handle(app.handle());
             let startup_settings = load_app_settings(&app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
                 apply_window_icon(&window);
@@ -10253,17 +10262,19 @@ pub fn run() {
                 }
                 tray_builder.build(app)?;
 
-                let app_handle = app.handle().clone();
+                let app_handle = main_handle(app.handle());
                 std::thread::spawn(move || {
-                    run_headless_refresh(&app_handle);
+                    run_headless_refresh(app_handle);
                 });
             } else {
-                let app_handle = app.handle().clone();
+                let app_handle = main_handle(app.handle());
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(1500));
-                    if let Some(window) = app_handle.get_webview_window("main") {
-                        let _ = window.show();
-                    }
+                    let _ = app_handle.run_on_main_thread(move || {
+                        if let Some(window) = app_handle.get_webview_window("main") {
+                            let _ = window.show();
+                        }
+                    });
                 });
             }
             Ok(())
