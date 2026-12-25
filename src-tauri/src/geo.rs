@@ -72,6 +72,11 @@ const WORKLIST_LIMIT: usize = 40;
 // Clusters are confusion neighbourhoods, not continents. Grouping this way is what makes the view
 // actionable for km-distance play: "Baltics 0/5" tells you where distance points are being lost in a
 // way that an alphabetical list of 109 rows never will.
+/// The English names of the countries this app knows.
+pub fn country_names() -> impl Iterator<Item = &'static str> {
+    COUNTRIES.iter().map(|(name, _, _)| *name)
+}
+
 const COUNTRIES: &[(&str, &str, &str)] = &[
     // (name, iso2, cluster)
     ("Finland", "FI", "Nordics"),

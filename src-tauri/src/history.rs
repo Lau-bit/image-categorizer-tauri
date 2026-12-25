@@ -33,6 +33,10 @@ pub const LEVEL: &str = "level";
 /// `by` of a label put back from an earlier version. The rules leave it alone, like one set by hand.
 pub const BY_RESTORED: &str = "restored";
 pub const BY_HAND: &str = "manual";
+/// `by` of a label the user set in a viewer, straight in this store. Nothing else changes it.
+pub const BY_USER: &str = "hand";
+/// Goes up whenever a label changes, so a viewer can ask for one number instead of reading them all.
+const LABELS_VERSION: &str = "labels-version";
 
 const SIDECAR: &str = ".image-categorizer.json";
 const WEEK: Duration = Duration::from_secs(7 * 86_400);
@@ -179,6 +183,9 @@ pub fn note<'a>(
         for (hash, (value, by), own_time) in now {
             let old = known.get(hash);
             let same = old.is_some_and(|(old_value, old_by)| *old_value == value && *old_by == by);
+            if old.is_some_and(|(_, old_by)| old_by.as_deref() == Some(BY_USER)) {
+                continue;
+            }
             if !same {
                 if let Some((old_value, old_by)) = old {
                     let lower = strength(value.as_deref()) < strength(old_value.as_deref());
@@ -204,8 +211,20 @@ pub fn note<'a>(
             params![looked, stamp],
         )
         .map_err(failed)?;
+    if changed > 0 {
+        labels_changed(&transaction)?;
+    }
     transaction.commit().map_err(failed)?;
     Ok(changed)
+}
+
+fn labels_changed(db: &Connection) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO meta VALUES (?1, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+        [LABELS_VERSION],
+    )
+    .map(|_| ())
+    .map_err(failed)
 }
 
 /// Copies the good answer `hash` has now, before another replaces it.
@@ -225,6 +244,7 @@ pub struct RunNote {
     root: PathBuf,
     id: Option<i64>,
     started: String,
+    items: Option<usize>,
 }
 
 impl RunNote {
@@ -241,14 +261,19 @@ impl RunNote {
             })
             .map_err(|error| eprintln!("{error}"))
             .ok();
-        Self { root: root.to_path_buf(), id, started }
+        Self { root: root.to_path_buf(), id, started, items: None }
+    }
+
+    /// Ends a run whose answers are not in the records database, saying how many there were.
+    pub fn finish(mut self, items: usize) {
+        self.items = Some(items);
     }
 }
 
 impl Drop for RunNote {
     fn drop(&mut self) {
         let Some(id) = self.id else { return };
-        let items = crate::records::count_since(&self.root, &self.started);
+        let items = self.items.unwrap_or_else(|| crate::records::count_since(&self.root, &self.started));
         let ended = open(&self.root).and_then(|db| {
             // A run that stood down before its first answer is not a version of anything.
             if items == 0 {
@@ -715,6 +740,9 @@ pub fn accept_held(root: &Path, hashes: Option<&HashSet<String>>) -> Result<usiz
             .map_err(failed)?;
         transaction.execute("DELETE FROM held WHERE hash = ?1 AND field = ?2", params![hash, field]).map_err(failed)?;
         accepted += 1;
+    }
+    if accepted > 0 {
+        labels_changed(&transaction)?;
     }
     transaction.commit().map_err(failed)?;
     Ok(accepted)

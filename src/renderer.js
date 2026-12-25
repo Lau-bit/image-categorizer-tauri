@@ -155,6 +155,7 @@ const els = {
   pipeRating: document.getElementById('pipe-rating'),
   pipeRatingCard: document.getElementById('pipe-rating-card'),
   pipeHistory: document.getElementById('pipe-history'),
+  pipeSorting: document.getElementById('pipe-sorting'),
   contentRatingsInput: document.getElementById('content-ratings-input'),
   contentRatingsStatus: document.getElementById('content-ratings-status'),
   openContentRatingButton: document.getElementById('open-content-rating-button'),
@@ -1363,6 +1364,16 @@ function buildImageCard(image) {
   card.querySelector('.thumb-image').src = window.categorizerAPI.getFileUrl(image.thumbnailPath || image.path);
   card.querySelector('.file-title').textContent = image.name;
   card.querySelector('.file-title').title = image.name;
+  const sorted = state.currentView === 'imageSet' && state.imageSet.sorted?.[image.hash];
+  if (sorted) {
+    const title = card.querySelector('.file-title');
+    title.textContent = sorted.title;
+    title.classList.add('is-generated');
+    const line = document.createElement('div');
+    line.className = 'file-meta sorted-line';
+    line.textContent = [sorted.type, sorted.topic, sorted.place, PEOPLE_LABELS[sorted.people]].filter(Boolean).join(' · ');
+    title.after(line);
+  }
   const folderText = image.sourceFolder ? ` · ${image.sourceFolder}` : '';
   const classifiedBy = image.classifiedBy;
   const badge = classifiedBy === 'manual' ? ' · manual'
@@ -5445,18 +5456,20 @@ async function loadPipeline() {
   state.pipeError = null;
   renderPipeline();
   try {
-    const [pipeline, kpop, rating, history] = await Promise.all([
+    const [pipeline, kpop, rating, history, sorting] = await Promise.all([
       window.categorizerAPI.getPipelineOverview(root, currentPipeScope()),
       window.categorizerAPI.getKpopOverview(root),
       window.categorizerAPI.getRatingOverview(root),
       // Its own trouble must not blank the rest of the panel.
       window.categorizerAPI.getHistoryOverview(root).catch(error => ({ error: errorText(error) })),
+      window.categorizerAPI.getSortingOverview(root).catch(error => ({ error: errorText(error) })),
     ]);
     if (token !== state.pipeToken) return;
     state.pipeline = pipeline;
     state.kpop = kpop;
     state.rating = rating;
     state.history = history;
+    state.sorting = sorting;
     state.versionPlan = null;
   } catch (error) {
     if (token !== state.pipeToken) return;
@@ -5531,6 +5544,7 @@ function renderPipeline() {
   els.pipeSteps.replaceChildren(...pipeline.steps.map(renderPipeStep), renderRulesStep(pipeline.rules));
   renderPipeTotals(pipeline);
   renderPipeRating(state.rating);
+  renderPipeSorting(state.sorting);
   renderPipeHistory(state.history);
   renderPipeRules(pipeline.rules);
   renderKpopReasons(state.kpop);
@@ -5749,6 +5763,74 @@ function renderPipeRating(rating) {
   }
   if (actions.childElementCount) parts.push(actions);
   els.pipeRating.replaceChildren(...parts);
+}
+
+const PEOPLE_LABELS = { none: 'Nobody', background: 'People in the background', active: 'People doing something', in_focus: 'People in focus' };
+
+// What the second step of analysis came to: types, topics and the rest, from the stored text. A click shows the
+// images with their new titles. Nothing is in force until it is used, and the old categories stay either way.
+function renderPipeSorting(sorting) {
+  if (!sorting || sorting.error) {
+    els.pipeSorting.replaceChildren(pipeElement('p', sorting?.error ? 'pipe-note is-warn' : 'pipe-note', sorting?.error || (state.pipeLoading ? 'Counting…' : 'Not counted yet.')));
+    return;
+  }
+  const parts = [];
+  parts.push(pipeElement('p', 'pipe-note', sorting.sorted
+    ? `${formatCount(sorting.sorted)} images sorted${sorting.waiting ? `, ${formatCount(sorting.waiting)} described ones waiting` : ''}. ${sorting.inUse ? 'In use.' : 'A preview: not in use yet.'} Click one to see its images with their new titles.`
+    : 'Nothing sorted yet.'));
+  const chips = (heading, entries) => {
+    if (!entries.length) return;
+    parts.push(pipeElement('p', 'pipe-note', heading));
+    const row = pipeElement('div', 'rating-chips');
+    for (const [label, hashes] of entries) {
+      const chip = pipeElement('button', 'rating-chip');
+      chip.type = 'button';
+      chip.append(pipeElement('span', null, label), pipeElement('strong', null, formatCount(hashes.length)));
+      chip.addEventListener('click', () => void showSorted(label, hashes));
+      row.append(chip);
+    }
+    parts.push(row);
+  };
+  chips('Type', sorting.types);
+  chips(`Topic — the ${Math.min(40, sorting.topics.length)} biggest of ${formatCount(sorting.topics.length)}`, sorting.topics.slice(0, 40));
+  chips('People', [
+    ...['none', 'background', 'active', 'in_focus'].filter(key => sorting.people[key]).map(key => [PEOPLE_LABELS[key], sorting.people[key]]),
+    ...(sorting.streamers.length ? [['Streamer in a small frame', sorting.streamers]] : []),
+  ]);
+  if (sorting.sorted && !sorting.inUse) {
+    const actions = pipeElement('div', 'rating-actions');
+    const use = pipeElement('button', 'button compact', state.rulesBusy ? 'Working…' : 'Use these labels');
+    use.type = 'button';
+    use.disabled = state.analyzing || state.rulesBusy;
+    use.addEventListener('click', () => void useSorting());
+    actions.append(use, pipeElement('span', 'pipe-note', 'The old categories stay as they are.'));
+    parts.push(actions);
+  }
+  els.pipeSorting.replaceChildren(...parts);
+}
+
+async function showSorted(title, hashes) {
+  try {
+    const sorted = await window.categorizerAPI.getSortedTitles(state.library.root, hashes);
+    selectImageSet({ title: `Sorted: ${title}`, hashes: new Set(hashes), sorted });
+  } catch (error) {
+    showToast(errorText(error), { sticky: true });
+  }
+}
+
+async function useSorting() {
+  const root = state.library?.root;
+  if (!root || state.rulesBusy) return;
+  state.rulesBusy = true;
+  renderPipeline();
+  try {
+    await window.categorizerAPI.useSorting(root);
+    setStatus('The new labels are in use');
+  } catch (error) {
+    showToast(errorText(error), { sticky: true });
+  }
+  state.rulesBusy = false;
+  void loadPipeline();
 }
 
 // The labels as they were before each day that re-sorted images. Choosing one only shows what would change;

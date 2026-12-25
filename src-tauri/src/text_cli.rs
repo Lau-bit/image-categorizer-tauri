@@ -119,6 +119,10 @@ EXAMPLES
   icat history a3f9c2b1d4e5f607             everything one image has been labelled
   icat history --back 2026-12-23T03:00Z     what going back would change; --apply does it
   icat history --newest                     let the rules decide again after going back
+  icat sort -k 100                          title, type, topic, place and people from the stored text
+  icat sort --status                        what sorting has come to so far; --use puts it in force
+  icat sort --merge "old topic=new topic"   one topic by one name, everywhere; can be taken back
+  icat faces                                measure the biggest face in every image (processor only)
 "#;
 
 /// Entry point for the `icat` binary. Returns the process exit code.
@@ -150,6 +154,8 @@ pub fn run() -> i32 {
         "index" => cmd_index(&args),
         "folders" => cmd_folders(&args),
         "history" => cmd_history(&args),
+        "sort" => cmd_sort(&args),
+        "faces" => cmd_faces(&args),
         other => Err(format!("unknown command `{other}`. Run `icat --help`.")),
     };
 
@@ -173,7 +179,7 @@ pub fn run() -> i32 {
 /// Anything not named here keeps the old heuristic, so an unknown flag still behaves sensibly.
 const SWITCHES: &[&str] = &[
     "json", "raw", "no-build", "all", "dupes", "full", "force", "group", "hashes", "vocabulary",
-    "all-categories", "help", "apply", "allow-milder", "newest",
+    "all-categories", "help", "apply", "allow-milder", "newest", "status", "use",
 ];
 
 struct Args {
@@ -1459,6 +1465,75 @@ fn cmd_extract(args: &Args) -> Result<(), String> {
     let index = build_text_index_for(&root, &config);
     text_index::save(&root, &index)?;
     println!("Index rebuilt: {} documents.", index.report.docs);
+    Ok(())
+}
+
+/// Says how a long pass is getting on, at most every few seconds.
+fn reporter(what: &'static str) -> impl Fn(usize, usize) + Sync {
+    let started = std::time::Instant::now();
+    let said = std::sync::Mutex::new(std::time::Instant::now());
+    move |done, total| {
+        let Ok(mut said) = said.lock() else { return };
+        if said.elapsed().as_secs() < 10 && done < total {
+            return;
+        }
+        *said = std::time::Instant::now();
+        let minutes = started.elapsed().as_secs_f64() / 60.0;
+        println!("{} {what} {done}/{total}  {:.0}/min", now_iso(), done as f64 / minutes.max(0.001));
+    }
+}
+
+/// `icat sort`: the second step of analysis, over everything Describe has written.
+fn cmd_sort(args: &Args) -> Result<(), String> {
+    let root = resolve_root(args)?;
+    let images = crate::images_by_age(&crate::load_library_config(&root));
+    if args.is_set("use") {
+        println!("{} labels changed.", crate::sorting::use_answers(&root)?);
+        return Ok(());
+    }
+    if let Some(merge) = args.flag("merge") {
+        let (from, into) = merge.split_once('=').ok_or("--merge \"old topic=new topic\" (nothing after = drops it, the same name takes a merge back)")?;
+        crate::sorting::merge_topic(&root, from, into)?;
+        println!("{} -> {}", from.trim(), into.trim());
+        return Ok(());
+    }
+    if args.is_set("status") {
+        let overview = crate::sorting::overview(&root, &images)?;
+        println!("{} sorted, {} waiting, {} faces measured, in use: {}", overview.sorted, overview.waiting, overview.faces, overview.in_use);
+        for (name, hashes) in &overview.types {
+            println!("  {:>6}  {name}", hashes.len());
+        }
+        let people: Vec<String> = overview.people.iter().map(|(name, hashes)| format!("{name} {}", hashes.len())).collect();
+        println!(
+            "People: {}. Streamers: {}. With a place: {}. Without a topic: {}.",
+            people.join(", "), overview.streamers.len(), overview.with_place, overview.without_topic
+        );
+        let top: Vec<String> = overview.topics.iter().take(60).map(|(name, hashes)| format!("{name} {}", hashes.len())).collect();
+        println!("{} topics: {}", overview.topics.len(), top.join(", "));
+        return Ok(());
+    }
+    let settings = load_cli_settings();
+    apply_idle_ttl(&settings);
+    let server = crate::sorting::Server { endpoint: vision_endpoint(&settings), model: vision_model(&settings), api_key: vision_api_key(&settings) };
+    let begin_with = match args.flag("begin-with") {
+        Some(path) => serde_json::from_str(&fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| format!("{path}: {e}"))?,
+        None => HashMap::new(),
+    };
+    let outcome = crate::sorting::run(&root, &images, &server, args.number("limit", 0)?, &begin_with, &|| false, &reporter("sorted"))?;
+    println!("{} sorted, {} without an answer, {} were waiting.", outcome.sorted, outcome.failed, outcome.waiting);
+    outcome.stopped.map_or(Ok(()), Err)
+}
+
+/// `icat faces`: how big the biggest face in each image is.
+fn cmd_faces(args: &Args) -> Result<(), String> {
+    let root = resolve_root(args)?;
+    let model = app_settings_path().and_then(|path| Some(path.parent()?.join("320n.onnx"))).filter(|path| path.exists());
+    let model = model.ok_or("The NudeNet model is not downloaded (Settings in the app).")?;
+    let mut images: Vec<(String, PathBuf)> =
+        crate::load_library_config(&root).images.iter().map(|(hash, record)| (hash.clone(), root.join(&record.last_known_path))).collect();
+    images.sort();
+    let (measured, unreadable) = crate::sorting::measure_faces(&root, &images, &model, &|| false, &reporter("faces"))?;
+    println!("{measured} measured, {unreadable} could not be read.");
     Ok(())
 }
 

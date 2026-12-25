@@ -4273,6 +4273,11 @@ body.light-mode .pipe-kind.is-llm { color: #6d3fb0; }
   white-space: nowrap;
 }
 
+/* The generated title says what a blurred picture shows, so it goes with the picture. */
+body.blur-nsfw:not(.reveal-held) .is-nsfw .file-title.is-generated,
+body.blur-nsfw:not(.reveal-held) .is-nsfw .sorted-line { filter: blur(6px); }
+.file-title.is-generated { white-space: normal; }
+
 .rating-chips {
   display: flex;
   flex-wrap: wrap;

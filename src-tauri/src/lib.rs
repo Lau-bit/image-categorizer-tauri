@@ -66,6 +66,8 @@ mod pass_timings;
 mod records;
 // What every image is labelled, was labelled before, and which run said so.
 mod history;
+// Title, type, topic, place and people, worked out from the stored text.
+mod sorting;
 // Which unrated images Describe asks about first.
 mod rating_queue;
 use records::Rating;
@@ -1059,6 +1061,8 @@ fn note_history(root: &Path, config: &LibraryConfig) -> Result<(), String> {
     history::note(&mut db, history::CATEGORY, "library", categories)?;
     let levels = content_levels(config);
     history::note(&mut db, history::LEVEL, "library", levels.into_iter().map(|(hash, label)| (hash, label, None)))?;
+    history::note(&mut db, "text", "library", text_amounts(config).into_iter().map(|(hash, label)| (hash, label, None)))?;
+    history::note(&mut db, "mark", "library", marks(config).into_iter().map(|(hash, label)| (hash, label, None)))?;
     drop(db);
     history::upkeep(root, second_backup_folder(root).as_deref())
 }
@@ -1101,6 +1105,46 @@ fn content_levels(config: &LibraryConfig) -> Vec<(&str, history::Label)> {
             };
             (hash.as_str(), label)
         })
+        .collect()
+}
+
+/// How much there is to read in each image: "low" or "high", by the rule that splits Low Text from High Text.
+/// Apart from the category, so a K-pop frame or a Suggestive one has it too.
+fn text_amounts(config: &LibraryConfig) -> Vec<(&str, history::Label)> {
+    let (words, area) = ocr_thresholds(config);
+    let ui_screens: HashSet<&str> = kpop_cues(config)
+        .iter()
+        .filter(|(_, cue)| ui_screen::describes_ui(&cue.lead))
+        .filter_map(|(hash, _)| config.images.get_key_value(hash).map(|(hash, _)| hash.as_str()))
+        .collect();
+    config
+        .images
+        .iter()
+        .filter_map(|(hash, record)| {
+            let by_hand = record.classified_by.as_deref() == Some(history::BY_HAND);
+            let amount = match record.category.as_deref().filter(|_| by_hand) {
+                Some(LOW_TEXT_CATEGORY) => ("low", history::BY_HAND),
+                Some(HIGH_TEXT_CATEGORY) => ("high", history::BY_HAND),
+                _ => {
+                    let low = record.ocr_word_count? <= words && record.ocr_text_area_ratio? <= area;
+                    (if low && !ui_screens.contains(hash.as_str()) { "low" } else { "high" }, "ocr")
+                }
+            };
+            Some((hash.as_str(), (Some(amount.0.to_string()), Some(amount.1.to_string()))))
+        })
+        .collect()
+}
+
+/// The categories that say neither what an image shows nor how revealing it is: marks of their own.
+fn marks(config: &LibraryConfig) -> Vec<(&str, history::Label)> {
+    config
+        .images
+        .iter()
+        .map(|(hash, record)| {
+            let mark = record.category.as_deref().filter(|name| matches!(*name, "Low quality" | "Previously pinned"));
+            (hash.as_str(), (mark.map(str::to_ascii_lowercase), mark.and(record.classified_by.clone())))
+        })
+        .filter(|(_, label)| label.0.is_some())
         .collect()
 }
 
@@ -4027,6 +4071,31 @@ fn accept_lower_levels(root: String) -> Result<usize, String> {
 #[tauri::command(async)]
 fn return_to_newest_labels(root: String) -> Result<usize, String> {
     return_to_newest(&root_path(&root)?)
+}
+
+#[tauri::command(async)]
+fn get_sorting_overview(root: String) -> Result<sorting::Overview, String> {
+    let root = root_path(&root)?;
+    sorting::overview(&root, &images_by_age(&load_library_config(&root)))
+}
+
+/// Puts what sorting came to in force as labels. The old categories are not touched by it.
+#[tauri::command(async)]
+fn use_sorting(root: String) -> Result<usize, String> {
+    let root = root_path(&root)?;
+    let _sidecar_lock = SidecarLock::acquire(&root);
+    sorting::use_answers(&root)
+}
+
+/// The titles sorting gave these images, for showing under them.
+#[tauri::command(async)]
+fn get_sorted_titles(root: String, hashes: Vec<String>) -> Result<HashMap<String, sorting::Sorted>, String> {
+    sorting::of(&root_path(&root)?, &hashes)
+}
+
+/// Every image of the library and when its file was last changed, for the passes that work through `sorting`.
+fn images_by_age(config: &LibraryConfig) -> HashMap<String, u64> {
+    config.images.iter().map(|(hash, record)| (hash.clone(), record.modified_ms.unwrap_or(0))).collect()
 }
 
 /// One image the content ratings would move.
@@ -10497,6 +10566,9 @@ pub fn run() {
             go_back,
             return_to_newest_labels,
             accept_lower_levels,
+            get_sorting_overview,
+            use_sorting,
+            get_sorted_titles,
             set_ratings_in_use,
             ask_again_unanswered,
             refresh_search_index,
@@ -11202,6 +11274,38 @@ mod history_tests {
         assert_eq!(records::by_hash(&root, ["a"])["a"].description, "The second answer.");
         drop(db);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_label_the_user_set_in_a_viewer_is_not_touched_and_changes_are_counted() {
+        let root = scratch("viewer-label");
+        let mut db = history::open(&root).unwrap();
+        let version = |db: &rusqlite::Connection| {
+            db.query_row("SELECT value FROM meta WHERE key = 'labels-version'", [], |row| row.get::<_, String>(0)).unwrap()
+        };
+        let label = |value: &str, by: &str| (Some(value.to_string()), Some(by.to_string()));
+        history::note(&mut db, history::LEVEL, "test", [("a", label("safe", "rating"), None)]).unwrap();
+        assert_eq!(version(&db), "1");
+        history::note(&mut db, history::LEVEL, "test", [("a", label("safe", "rating"), None)]).unwrap();
+        assert_eq!(version(&db), "1", "nothing changed");
+        db.execute("UPDATE labels SET value = 'explicit', decided_by = 'hand'", []).unwrap();
+        history::note(&mut db, history::LEVEL, "test", [("a", label("suggestive", "rating"), None)]).unwrap();
+        let now: String = db.query_row("SELECT value FROM labels", [], |row| row.get(0)).unwrap();
+        assert_eq!((now.as_str(), version(&db).as_str()), ("explicit", "1"));
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn text_amount_and_marks_are_kept_apart_from_the_category() {
+        let mut config = library(&[("kpop", "K-pop", "auto-kpop"), ("page", "High Text", "auto"), ("hand", "Low Text", "manual"), ("bad", "Low quality", "manual"), ("new", "Low Text", "auto")]);
+        for (hash, words, area) in [("kpop", 0, 0.0), ("page", 900, 0.5), ("hand", 900, 0.5), ("bad", 0, 0.0)] {
+            let record = config.images.get_mut(hash).unwrap();
+            (record.ocr_word_count, record.ocr_text_area_ratio) = (Some(words), Some(area));
+        }
+        let text: HashMap<_, _> = text_amounts(&config).into_iter().map(|(hash, (value, _))| (hash, value.unwrap())).collect();
+        assert_eq!((text["kpop"].as_str(), text["page"].as_str(), text["hand"].as_str(), text.contains_key("new")), ("low", "high", "low", false));
+        assert_eq!(marks(&config), [("bad", (Some("low quality".to_string()), Some("manual".to_string())))]);
     }
 
     #[test]

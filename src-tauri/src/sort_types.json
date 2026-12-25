@@ -1,0 +1,78 @@
+{
+ "AI Chats": {
+  "covers": "a conversation with a chatbot, whatever it is about",
+  "topic": "what the conversation is about, such as \"buddhism\", \"career\", \"cannabis\", \"computer networks\"; that it is with an AI is no topic"
+ },
+ "Software & Coding": {
+  "covers": "an app, tool, settings or account page, terminal, code or desktop",
+  "topic": "the app or tool, or \"own apps\" for the owner's own programs"
+ },
+ "Web & Search": {
+  "covers": "an ordinary web page, shop, form, article or search results",
+  "topic": "what the page or search is about"
+ },
+ "Video Feeds": {
+  "covers": "a page or grid listing many videos or pictures, such as the YouTube homepage",
+  "topic": "empty, unless the whole page is about one subject"
+ },
+ "Social & Comments": {
+  "covers": "posts, comment sections, forums, messages",
+  "topic": "what is being discussed"
+ },
+ "Gaming": {
+  "covers": "a video game, a simulator, a game's shop page or footage of one",
+  "topic": "the game or game series"
+ },
+ "K-pop": {
+  "covers": "Korean pop only: its performers, music videos, stages, charts, fan content, also when the frame itself shows no performer",
+  "topic": "the group or solo artist by the usual English name, such as \"aespa\"; several or none named: empty"
+ },
+ "Music": {
+  "covers": "any other music, concerts, albums, church bands",
+  "topic": "the artist, else the genre"
+ },
+ "Film & TV": {
+  "covers": "scenes from films, series and shows",
+  "topic": "the film or series"
+ },
+ "Driving & Rail": {
+  "covers": "the view from, or a ride in, a moving car, bus, bike or train",
+  "topic": "\"train rides\", \"motorcycle riding\" or \"bus rides\"; an ordinary car drive: empty"
+ },
+ "Places & Nature": {
+  "covers": "towns, streets, walks, landscapes, travel, buildings and interiors",
+  "topic": "the kind of place, such as \"beaches\", \"old towns\", \"markets\", \"airports\", \"mountains\", \"luxury homes\""
+ },
+ "Machines & Construction": {
+  "covers": "heavy machinery, vehicles, gadgets, factories, workshops, building work, industry, ships, civil aircraft",
+  "topic": "the kind of machine or work, such as \"excavators\", \"ships\", \"logging\", \"snow removal\""
+ },
+ "Military": {
+  "covers": "soldiers, weapons, military vehicles, ships and aircraft, combat footage",
+  "topic": "the conflict, else the kind of equipment"
+ },
+ "News & Talks": {
+  "covers": "a person presenting or discussing something, or a news report: war updates with a host, interviews, podcasts, lectures, sermons. Footage without a presenter goes under what it shows",
+  "topic": "the story or subject, such as \"ukraine war\", \"ai news\", \"christianity\""
+ },
+ "People": {
+  "covers": "a person is the subject and nothing above fits: portrait, posing, lifestyle, exercise, cooking and crafts",
+  "topic": "what they do or are known for, such as \"fitness\", \"fashion\""
+ },
+ "3D & Art": {
+  "covers": "3D models, renders, drawings, paintings, religious art, animation",
+  "topic": "what it shows, 1 or 2 words"
+ },
+ "Documents & Charts": {
+  "covers": "text pages, books, tables, charts, infographics",
+  "topic": "the subject"
+ },
+ "Maps": {
+  "covers": "maps of any subject, satellite views, and Google Street View even when it looks like a road",
+  "topic": "empty, unless the map is about a subject"
+ },
+ "Unsorted": {
+  "covers": "nothing above fits",
+  "topic": "the subject"
+ }
+}

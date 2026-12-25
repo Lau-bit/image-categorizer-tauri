@@ -154,6 +154,57 @@ pub fn analyze_image_nsfw(session: &mut Session, path: &Path) -> Result<NsfwStat
     Ok(NsfwStats { score, suggestive, labels })
 }
 
+/// A face, in percent of the picture's width (`x`, `w`) and height (`y`, `h`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Face {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub sure: f32,
+}
+
+const FACES: [usize; 2] = [1, 12];
+/// Set on 71 images looked at by a person: below it, headlights and posters turn up as faces.
+const FACE_MIN_CONFIDENCE: f32 = 0.3;
+
+/// The tallest face in the picture. The model tells women's from men's; here they are the same.
+pub fn biggest_face(session: &mut Session, path: &Path) -> Result<Option<Face>, String> {
+    let img = image::open(path).map_err(|e| format!("Cannot open image: {e}"))?.into_rgb8();
+    let (width, height) = (img.width() as f32, img.height() as f32);
+    let tensor = letterbox_to_tensor(&img);
+    let input = session.inputs().first().map(|input| input.name().to_string()).ok_or("NudeNet model has no inputs.")?;
+    let tensor = TensorRef::from_array_view(tensor.view()).map_err(|e| format!("Failed to create tensor: {e}"))?;
+    let outputs = session.run(ort::inputs![input.as_str() => tensor]).map_err(|e| format!("Inference error: {e}"))?;
+    let view = outputs[0].try_extract_array::<f32>().map_err(|e| format!("Cannot extract output tensor: {e}"))?;
+    if view.shape().len() < 3 || view.shape()[1] < 4 + CLASS_NAMES.len() {
+        return Err(format!("Unexpected model output shape: {:?}", view.shape()));
+    }
+    let size = MODEL_INPUT_SIZE as f32;
+    let scale = (size / width).min(size / height);
+    let (pad_x, pad_y) = ((size - width * scale) / 2.0, (size - height * scale) / 2.0);
+    let mut biggest: Option<Face> = None;
+    for anchor in 0..view.shape()[2] {
+        let sure = FACES.iter().map(|class| view[[0, 4 + class, anchor]]).fold(0.0f32, f32::max);
+        if sure < FACE_MIN_CONFIDENCE {
+            continue;
+        }
+        let at = |row: usize| view[[0, row, anchor]];
+        let (w, h) = (at(2) / scale, at(3) / scale);
+        let face = Face {
+            x: (((at(0) - pad_x) / scale - w / 2.0) / width * 100.0).clamp(0.0, 100.0),
+            y: (((at(1) - pad_y) / scale - h / 2.0) / height * 100.0).clamp(0.0, 100.0),
+            w: (w / width * 100.0).min(100.0),
+            h: (h / height * 100.0).min(100.0),
+            sure,
+        };
+        if biggest.is_none_or(|other| face.h > other.h) {
+            biggest = Some(face);
+        }
+    }
+    Ok(biggest)
+}
+
 fn letterbox_to_tensor(img: &RgbImage) -> Array4<f32> {
     let size = MODEL_INPUT_SIZE as usize;
     let (w, h) = img.dimensions();

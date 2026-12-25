@@ -452,6 +452,31 @@ fn read_ratings(root: &Path) -> Result<RatingMap, String> {
     Ok(map)
 }
 
+/// Every good record, with its image's hash.
+pub fn all(root: &Path) -> Result<Vec<(String, Record)>, String> {
+    let Some(connection) = open_to_read(root) else { return Ok(Vec::new()) };
+    let mut statement = connection
+        .prepare("SELECT hash, description, facts, kind, tags, title, app_or_site, location FROM records WHERE status = 'ok'")
+        .map_err(sql_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                Record {
+                    description: row.get(1)?,
+                    facts: serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default(),
+                    kind: row.get(3)?,
+                    tags: serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or_default(),
+                    title: row.get(5)?,
+                    app_or_site: row.get(6)?,
+                    location: row.get(7)?,
+                },
+            ))
+        })
+        .map_err(sql_error)?;
+    rows.collect::<Result<_, _>>().map_err(sql_error)
+}
+
 /// `(hash, desc_chars)` of every good record — what the sidecar's `vision_desc_chars` should say. A
 /// run that died between saving a record and committing the sidecar is put right from this.
 pub fn described(root: &Path) -> Vec<(String, u32)> {

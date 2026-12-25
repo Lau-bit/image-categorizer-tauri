@@ -275,6 +275,50 @@ pub fn chat_text(
     ))
 }
 
+/// Asks a text question whose answer must have the given format (a `response_format` value, as text: a
+/// parsed one would have its fields sorted, and the model answers in their order). Returns the answer's JSON.
+#[allow(clippy::too_many_arguments)]
+pub fn chat_json(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    model: &str,
+    api_key: Option<&str>,
+    instructions: &str,
+    question: &str,
+    format: &str,
+    max_tokens: u32,
+) -> Result<String, String> {
+    const FORMAT_SLOT: &str = "@answer-format@";
+    let body = with_idle_ttl(serde_json::json!({
+        "model": model,
+        "messages": [{ "role": "system", "content": instructions }, { "role": "user", "content": question }],
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "reasoning_effort": "none",
+        "response_format": FORMAT_SLOT,
+        "stream": false
+    }));
+    let body = serde_json::to_string(&body)
+        .map_err(|e| format!("Failed to build request: {e}"))?
+        .replacen(&format!("\"{FORMAT_SLOT}\""), format, 1);
+    let mut request = agent.post(endpoint).set("Content-Type", "application/json");
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        request = request.set("Authorization", &format!("Bearer {key}"));
+    }
+    let response = match request.send_string(&body) {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, response)) => return Err(status_error(endpoint, code, response)),
+        Err(error) => return Err(format!("Request to {endpoint} failed: {error}")),
+    };
+    let text = response.into_string().map_err(|e| format!("Failed to read response: {e}"))?;
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("Response was not JSON: {e}"))?;
+    let choice = &json["choices"][0];
+    match choice["message"]["content"].as_str().map(str::trim) {
+        Some(content) if !content.is_empty() && choice["finish_reason"] != "length" => Ok(content.to_string()),
+        _ => Err(format!("No complete answer (finish_reason: {}).", choice["finish_reason"].as_str().unwrap_or("unknown"))),
+    }
+}
+
 /// Reads the server's error body on a non-2xx response and folds it into a one-line message, so a
 /// failure carries LM Studio's own explanation (missing token, no model loaded) instead of a code.
 fn status_error(context: &str, code: u16, response: ureq::Response) -> String {
