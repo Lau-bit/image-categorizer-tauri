@@ -32,4 +32,6 @@ ndarray = "0.17"
 ureq = "2"
 # The per-image records database (`records.rs`).
 rusqlite = { version = "0.37", features = ["bundled"] }
+# Packs the label history and its backups (`history.rs`).
+zstd = { version = "0.13", default-features = false }
 zip = { version = "2", default-features = false, features = ["deflate"] }

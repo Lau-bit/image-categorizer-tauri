@@ -154,6 +154,7 @@ const els = {
   pipeTotals: document.getElementById('pipe-totals'),
   pipeRating: document.getElementById('pipe-rating'),
   pipeRatingCard: document.getElementById('pipe-rating-card'),
+  pipeHistory: document.getElementById('pipe-history'),
   contentRatingsInput: document.getElementById('content-ratings-input'),
   contentRatingsStatus: document.getElementById('content-ratings-status'),
   openContentRatingButton: document.getElementById('open-content-rating-button'),
@@ -5444,15 +5445,19 @@ async function loadPipeline() {
   state.pipeError = null;
   renderPipeline();
   try {
-    const [pipeline, kpop, rating] = await Promise.all([
+    const [pipeline, kpop, rating, history] = await Promise.all([
       window.categorizerAPI.getPipelineOverview(root, currentPipeScope()),
       window.categorizerAPI.getKpopOverview(root),
       window.categorizerAPI.getRatingOverview(root),
+      // Its own trouble must not blank the rest of the panel.
+      window.categorizerAPI.getHistoryOverview(root).catch(error => ({ error: errorText(error) })),
     ]);
     if (token !== state.pipeToken) return;
     state.pipeline = pipeline;
     state.kpop = kpop;
     state.rating = rating;
+    state.history = history;
+    state.versionPlan = null;
   } catch (error) {
     if (token !== state.pipeToken) return;
     state.pipeError = errorText(error);
@@ -5526,6 +5531,7 @@ function renderPipeline() {
   els.pipeSteps.replaceChildren(...pipeline.steps.map(renderPipeStep), renderRulesStep(pipeline.rules));
   renderPipeTotals(pipeline);
   renderPipeRating(state.rating);
+  renderPipeHistory(state.history);
   renderPipeRules(pipeline.rules);
   renderKpopReasons(state.kpop);
   renderKpopLearned(state.kpop);
@@ -5743,6 +5749,130 @@ function renderPipeRating(rating) {
   }
   if (actions.childElementCount) parts.push(actions);
   els.pipeRating.replaceChildren(...parts);
+}
+
+// The labels as they were before each day that re-sorted images. Choosing one only shows what would change;
+// going back is a second click.
+function renderPipeHistory(history) {
+  if (!history || history.error) {
+    els.pipeHistory.replaceChildren(pipeElement('p', history?.error ? 'pipe-note is-warn' : 'pipe-note', history?.error || (state.pipeLoading ? 'Reading…' : 'Not read yet.')));
+    return;
+  }
+  const busy = state.analyzing || state.rulesBusy;
+  const parts = [];
+  if (!history.changes) {
+    parts.push(pipeElement('p', 'pipe-note', 'The history starts at the next scan or save. Older backups beside the library become its first versions.'));
+    els.pipeHistory.replaceChildren(...parts);
+    return;
+  }
+  parts.push(pipeElement('p', 'pipe-note',
+    `${formatCount(history.changes)} label changes kept, ${formatBytes(history.historyBytes)}. ${history.backups} packed ${history.backups === 1 ? 'backup' : 'backups'}, ${formatBytes(history.backupBytes)}. Nothing here is deleted.`));
+
+  const button = (label, action, className = 'button compact') => {
+    const element = pipeElement('button', className, label);
+    element.type = 'button';
+    element.disabled = busy;
+    element.addEventListener('click', action);
+    return element;
+  };
+  if (history.versions.length) {
+    const row = pipeElement('div', 'rating-actions');
+    const label = pipeElement('label', 'pipe-note', 'Labels as they were before ');
+    const select = pipeElement('select', 'pipe-select');
+    for (const version of history.versions) {
+      const option = pipeElement('option', null, `${new Date(version.at).toLocaleDateString()} (${formatCount(version.changes)} re-sorted that day)`);
+      option.value = version.at;
+      select.append(option);
+    }
+    if (state.versionPlan) select.value = state.versionPlan.at;
+    select.disabled = busy;
+    select.addEventListener('change', () => { state.versionPlan = null; renderPipeline(); void previewVersion(select.value); });
+    label.append(select);
+    row.append(label, button('Show what would change', () => void previewVersion(select.value), 'button compact ghost'));
+    parts.push(row);
+  }
+
+  const plan = state.versionPlan;
+  if (plan) {
+    if (plan.moves.length) {
+      const table = pipeElement('div', 'pipe-move-table');
+      for (const move of plan.moves) {
+        table.append(pipeElement('span', 'pipe-move-count', formatCount(move.count)), pipeElement('span', null, `${categoryName(move.from)} → ${categoryName(move.to)}`));
+      }
+      parts.push(table);
+    }
+    const kept = [
+      plan.keptByHand && `${formatCount(plan.keptByHand)} you sorted by hand`,
+      plan.keptLevel && `${formatCount(plan.keptLevel)} that would get a milder NSFW category`,
+      plan.newer && `${formatCount(plan.newer)} newer than this version`,
+    ].filter(Boolean);
+    parts.push(pipeElement('p', 'pipe-note', `${plan.changed ? `${imageCountLabel(plan.changed)} would move.` : 'Nothing would move.'}${kept.length ? ` Left alone: ${kept.join(', ')}.` : ''}`));
+    if (plan.changed) {
+      const actions = pipeElement('div', 'rating-actions');
+      actions.append(button(state.rulesBusy ? 'Working…' : 'Go back to this version', () => void changeVersion(plan.at)));
+      parts.push(actions);
+    }
+  }
+  if (history.restored) {
+    const actions = pipeElement('div', 'rating-actions');
+    actions.append(
+      pipeElement('span', 'pipe-note', `${imageCountLabel(history.restored)} are shown as they were in an earlier version.`),
+      button('Return to the newest', () => void changeVersion(null), 'button compact ghost'),
+    );
+    parts.push(actions);
+  }
+  if (history.held) {
+    const actions = pipeElement('div', 'rating-actions');
+    actions.append(
+      pipeElement('span', 'pipe-note', `${imageCountLabel(history.held)} got a milder NSFW level from a new analysis. They keep the stronger one until you accept.`),
+      button('Accept milder levels', () => void acceptLowerLevels(), 'button compact ghost'),
+    );
+    parts.push(actions);
+  }
+  els.pipeHistory.replaceChildren(...parts);
+}
+
+async function previewVersion(at) {
+  const root = state.library?.root;
+  if (!root) return;
+  try {
+    const plan = await window.categorizerAPI.goBack(root, at);
+    if (state.library?.root !== root) return;
+    state.versionPlan = plan;
+    if (state.currentView === 'analysis') renderPipeline();
+  } catch (error) {
+    showToast(errorText(error), { sticky: true });
+  }
+}
+
+// `at` = null returns to the newest labels.
+async function changeVersion(at) {
+  const root = state.library?.root;
+  if (!root || state.analyzing || state.rulesBusy) return;
+  state.rulesBusy = true;
+  renderPipeline();
+  try {
+    const moved = at
+      ? (await window.categorizerAPI.goBack(root, at, { apply: true })).changed
+      : await window.categorizerAPI.returnToNewestLabels(root);
+    state.rulesBusy = false;
+    await refreshAfterCategoryChange(at ? `Went back: ${imageCountLabel(moved)} moved` : `Newest labels again: ${imageCountLabel(moved)}`);
+  } catch (error) {
+    state.rulesBusy = false;
+    showToast(errorText(error), { sticky: true });
+    renderPipeline();
+  }
+}
+
+async function acceptLowerLevels() {
+  const root = state.library?.root;
+  if (!root) return;
+  try {
+    await window.categorizerAPI.acceptLowerLevels(root);
+    void loadPipeline();
+  } catch (error) {
+    showToast(errorText(error), { sticky: true });
+  }
 }
 
 function renderPipeRules(rules) {

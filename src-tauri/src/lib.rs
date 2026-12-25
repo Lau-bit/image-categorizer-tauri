@@ -64,6 +64,8 @@ mod pass_timings;
 
 // The structured record the vision model writes per image, and the content rating worked out of it.
 mod records;
+// What every image is labelled, was labelled before, and which run said so.
+mod history;
 // Which unrated images Describe asks about first.
 mod rating_queue;
 use records::Rating;
@@ -181,6 +183,8 @@ const SUGGESTIVE_CATEGORY: &str = "Suggestive";
 const CLASSIFIED_BY_NSFW: &str = "auto-nsfw";
 const CLASSIFIED_BY_SUGGESTIVE: &str = "auto-suggestive";
 const NUDITY_CATEGORY: &str = "Nudity";
+// Made by hand: every image in it was looked at by a person and found fit for guests.
+const GUEST_SAFE_CATEGORY: &str = "Guest safe";
 /// Explicit, Nudity or Suggestive, decided by the image's record (`records::rate`) rather than NudeNet.
 const CLASSIFIED_BY_RATING: &str = "auto-rating";
 const ROOT_SOURCE_FOLDER: &str = "Root";
@@ -1033,11 +1037,84 @@ fn save_library_config(root: &Path, config: &LibraryConfig) -> Result<(), String
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    result.map_err(failed)
+    result.map_err(failed)?;
+    // The library is saved by now, so trouble with its history is reported and does not fail the save.
+    if let Err(error) = note_history(root, config) {
+        eprintln!("{error}");
+    }
+    Ok(())
+}
+
+/// Brings the label history up to the library just saved, and does its weekly and monthly jobs. The first
+/// time, the `.bak` copies beside the library become the first versions.
+fn note_history(root: &Path, config: &LibraryConfig) -> Result<(), String> {
+    if config.images.is_empty() {
+        return Ok(());
+    }
+    let mut db = history::open(root)?;
+    history::begin(root, &mut db)?;
+    let categories = config.images.iter().map(|(hash, record)| {
+        (hash.as_str(), (record.category.clone(), record.classified_by.clone()), record.classified_at.as_deref())
+    });
+    history::note(&mut db, history::CATEGORY, "library", categories)?;
+    let levels = content_levels(config);
+    history::note(&mut db, history::LEVEL, "library", levels.into_iter().map(|(hash, label)| (hash, label, None)))?;
+    drop(db);
+    history::upkeep(root, second_backup_folder(root).as_deref())
+}
+
+/// Where the second copy of a backup goes: the app's own folder, when that is on another disk than the
+/// library.
+fn second_backup_folder(root: &Path) -> Option<PathBuf> {
+    let drive = |path: &Path| path.components().next().map(|part| part.as_os_str().to_ascii_lowercase());
+    let app_data = PathBuf::from(std::env::var_os("APPDATA")?);
+    if drive(&app_data) == drive(root) {
+        return None;
+    }
+    let library = root.file_name()?.to_string_lossy().into_owned();
+    Some(app_data.join("com.slaur.image-categorizer").join("library-backups").join(library))
+}
+
+/// The NSFW level of every image, apart from the category it is filed under: a Suggestive K-pop frame is
+/// Suggestive here. "not checked" is an image the full rating has not reached; "quick check" beside it means
+/// NudeNet found nothing.
+fn content_levels(config: &LibraryConfig) -> Vec<(&str, history::Label)> {
+    let rule = ContentRule::of(config);
+    let level = |value: &str, by: Option<&str>| (Some(value.to_string()), by.map(str::to_string));
+    config
+        .images
+        .iter()
+        .map(|(hash, record)| {
+            let by_hand = record.classified_by.as_deref() == Some(history::BY_HAND);
+            let label = match record.category.as_deref().filter(|_| by_hand) {
+                Some(category @ (EXPLICIT_CATEGORY | NUDITY_CATEGORY | SUGGESTIVE_CATEGORY)) => {
+                    level(&category.to_ascii_lowercase(), Some(history::BY_HAND))
+                }
+                Some(GUEST_SAFE_CATEGORY) => level("guest safe", Some(history::BY_HAND)),
+                _ => match (rule.verdict(hash, record), rule.ratings.get(hash).map(|rated| rated.rating)) {
+                    (Some((category, CLASSIFIED_BY_RATING)), _) => level(&category.to_ascii_lowercase(), Some("rating")),
+                    (Some((category, _)), _) => level(&category.to_ascii_lowercase(), Some("quick check")),
+                    (None, Some(Rating::Safe)) => level("safe", Some("rating")),
+                    (None, Some(_)) => level("unsure", Some("rating")),
+                    (None, None) => level("not checked", record.nsfw_score.map(|_| "quick check")),
+                },
+            };
+            (hash.as_str(), label)
+        })
+        .collect()
+}
+
+/// A label the rules leave alone: set by hand, or put back from an earlier version.
+fn is_settled(record: &ImageRecord) -> bool {
+    matches!(record.classified_by.as_deref(), Some(history::BY_HAND | history::BY_RESTORED))
 }
 
 fn now_iso() -> String {
-    let duration = SystemTime::now()
+    iso_of(SystemTime::now())
+}
+
+fn iso_of(time: SystemTime) -> String {
+    let duration = time
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let secs = duration.as_secs();
@@ -1504,7 +1581,7 @@ fn reclassify_text_categories(config: &mut LibraryConfig) -> HashMap<String, Kpo
     }
 
     for (hash, record) in config.images.iter_mut() {
-        if record.classified_by.as_deref() == Some("manual") {
+        if is_settled(record) {
             continue;
         }
         if let Some((category, classified_by)) = leading.verdict(hash, record) {
@@ -3832,6 +3909,126 @@ fn preview_rules(root: String) -> Result<RulesDiff, String> {
     Ok(apply_rules(&mut config).0)
 }
 
+// =================================================================================================
+// Versions: the labels as they were (`history`)
+// =================================================================================================
+
+/// What going back to an earlier version changes, and what it leaves alone.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VersionPlan {
+    at: String,
+    moves: Vec<CategoryMove>,
+    changed: usize,
+    /// Set by hand since: stays.
+    kept_by_hand: usize,
+    /// Would be filed under a milder NSFW category than now: stays, unless that is asked for.
+    kept_level: usize,
+    /// Not in the library at that time: stays.
+    newer: usize,
+    applied: bool,
+}
+
+/// Works out the categories as they were at `at`, and puts them into `config`. What the plan says it leaves
+/// alone is left alone whichever version is asked for.
+fn restore_labels(root: &Path, config: &mut LibraryConfig, at: &str, allow_milder: bool) -> Result<VersionPlan, String> {
+    let then = history::as_of(root, history::CATEGORY, at)?;
+    let mut plan = VersionPlan { at: at.to_string(), ..VersionPlan::default() };
+    let mut moves: BTreeMap<(Option<String>, Option<String>), usize> = BTreeMap::new();
+    let stamp = now_iso();
+    for (hash, label) in then {
+        let Some(record) = config.images.get_mut(&hash) else { continue };
+        let Some((category, by)) = label else {
+            plan.newer += 1;
+            continue;
+        };
+        if record.category == category {
+            continue;
+        }
+        if record.classified_by.as_deref() == Some(history::BY_HAND) {
+            plan.kept_by_hand += 1;
+            continue;
+        }
+        if !allow_milder && history::strength(category.as_deref()) < history::strength(record.category.as_deref()) {
+            plan.kept_level += 1;
+            continue;
+        }
+        *moves.entry((record.category.clone(), category.clone())).or_insert(0) += 1;
+        record.category = category;
+        let by_hand = by.as_deref() == Some(history::BY_HAND);
+        record.classified_by = Some(if by_hand { history::BY_HAND } else { history::BY_RESTORED }.to_string());
+        record.classified_at = Some(stamp.clone());
+    }
+    for name in moves.keys().filter_map(|(_, to)| to.clone()) {
+        ensure_category(config, &name);
+    }
+    plan.changed = moves.values().sum();
+    plan.moves = moves.into_iter().map(|((from, to), count)| CategoryMove { from, to, count }).collect();
+    plan.moves.sort_by(|a, b| b.count.cmp(&a.count));
+    Ok(plan)
+}
+
+/// Goes back to the labels as they were at `at`, or only says what that would change. A packed copy of the
+/// library as it is now is written first.
+fn go_back_to(root: &Path, at: &str, allow_milder: bool, apply: bool) -> Result<VersionPlan, String> {
+    let _sidecar_lock = SidecarLock::acquire(root);
+    let mut config = load_library_config(root);
+    // An edit another app made since the last save belongs in the history before anything is undone.
+    note_history(root, &config)?;
+    let mut plan = restore_labels(root, &mut config, at, allow_milder)?;
+    if apply && plan.changed > 0 {
+        history::back_up_labels(root, second_backup_folder(root).as_deref(), "-before-going-back")?;
+        save_library_config(root, &config)?;
+        plan.applied = true;
+    }
+    Ok(plan)
+}
+
+/// Ends going back: every label that was put back is decided by the rules again.
+fn return_to_newest(root: &Path) -> Result<usize, String> {
+    let _sidecar_lock = SidecarLock::acquire(root);
+    let mut config = load_library_config(root);
+    let mut released = 0;
+    for record in config.images.values_mut() {
+        if record.classified_by.as_deref() == Some(history::BY_RESTORED) {
+            // The category stays until the rules have looked: an image none of them claims keeps it.
+            record.classified_by = Some("auto".to_string());
+            released += 1;
+        }
+    }
+    if released > 0 {
+        refresh_desc_cues(root, &mut config, false);
+        apply_rules(&mut config);
+        save_library_config(root, &config)?;
+    }
+    Ok(released)
+}
+
+#[tauri::command(async)]
+fn get_history_overview(root: String) -> Result<history::Overview, String> {
+    history::overview(&root_path(&root)?)
+}
+
+#[tauri::command(async)]
+fn get_image_history(root: String, hash: String) -> Result<Vec<history::Change>, String> {
+    history::of_image(&root_path(&root)?, &hash)
+}
+
+#[tauri::command(async)]
+fn go_back(root: String, at: String, allow_milder: bool, apply: bool) -> Result<VersionPlan, String> {
+    go_back_to(&root_path(&root)?, &at, allow_milder, apply)
+}
+
+#[tauri::command(async)]
+fn accept_lower_levels(root: String) -> Result<usize, String> {
+    history::accept_held(&root_path(&root)?, None)
+}
+
+#[tauri::command(async)]
+fn return_to_newest_labels(root: String) -> Result<usize, String> {
+    return_to_newest(&root_path(&root)?)
+}
+
 /// One image the content ratings would move.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -5063,7 +5260,7 @@ fn reclassify_nsfw_categories(config: &mut LibraryConfig) {
         if record.suggestive_score.is_none() {
             record.suggestive_score = suggestive_score(record);
         }
-        if record.classified_by.as_deref() == Some("manual") {
+        if is_settled(record) {
             continue;
         }
         if let Some((category, classified_by)) = rules.verdict(hash, record) {
@@ -7465,6 +7662,13 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
         let mut endpoint_failures = 0usize;
         let mut last_endpoint_error: Option<String> = None;
         let db = records::open(root_buf)?;
+        let _run = history::RunNote::start(
+            root_buf,
+            "describe",
+            &model,
+            records::PROMPT_VERSION,
+            serde_json::json!({ "instructions": records::prompt(), "pictureEdge": vision::MAX_EDGE, "askedAgain": force }),
+        );
         let mut committed = std::time::Instant::now();
 
         let mut abandoned: Option<String> = None;
@@ -10288,6 +10492,11 @@ pub fn run() {
             open_kpop_terms_file,
             preview_rules,
             get_rating_overview,
+            get_history_overview,
+            get_image_history,
+            go_back,
+            return_to_newest_labels,
+            accept_lower_levels,
             set_ratings_in_use,
             ask_again_unanswered,
             refresh_search_index,
@@ -10711,6 +10920,8 @@ mod sidecar_safety_tests {
         save_library_config(&root, &one_image()).unwrap();
         assert_eq!(load_library_config(&root).images["a"].category.as_deref(), Some("Guest safe"));
         let left: Vec<_> = fs::read_dir(&root).unwrap().filter_map(|entry| entry.ok()).map(|entry| entry.file_name()).collect();
+        let mut left: Vec<_> = left.into_iter().filter(|name| *name != history::DB_FILE_NAME && *name != history::DIR_NAME).collect();
+        left.sort();
         assert_eq!(left, [SIDECAR_FILE_NAME], "no temporary file stays behind");
         let _ = fs::remove_dir_all(&root);
     }
@@ -10804,5 +11015,227 @@ mod sidecar_safety_tests {
         assert!(reads > 0);
         assert_eq!(torn, 0, "of {reads} reads");
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("icat-history-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn image(category: &str, by: &str) -> ImageRecord {
+        ImageRecord { category: Some(category.into()), classified_by: Some(by.into()), ..Default::default() }
+    }
+
+    fn library(images: &[(&str, &str, &str)]) -> LibraryConfig {
+        LibraryConfig {
+            images: images.iter().map(|(hash, category, by)| (hash.to_string(), image(category, by))).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn category(root: &Path, hash: &str) -> String {
+        load_library_config(root).images[hash].category.clone().unwrap_or_default()
+    }
+
+    fn pause() -> String {
+        std::thread::sleep(Duration::from_millis(5));
+        let at = now_iso();
+        std::thread::sleep(Duration::from_millis(5));
+        at
+    }
+
+    #[test]
+    fn going_back_restores_labels_but_not_hand_sorting_levels_or_newer_images() {
+        let root = scratch("back");
+        save_library_config(&root, &library(&[("moved", "Low Text", "auto"), ("hand", "Low Text", "auto"), ("nsfw", "Low Text", "auto")])).unwrap();
+        let before = pause();
+        save_library_config(
+            &root,
+            &library(&[("moved", "K-pop", "auto-kpop"), ("hand", "High Text", "manual"), ("nsfw", "Explicit", "auto-rating"), ("new", "Low Text", "auto")]),
+        )
+        .unwrap();
+
+        let plan = go_back_to(&root, &before, false, false).unwrap();
+        assert_eq!((plan.changed, plan.kept_by_hand, plan.kept_level, plan.newer, plan.applied), (1, 1, 1, 1, false));
+        assert_eq!(category(&root, "moved"), "K-pop", "a preview changes nothing");
+
+        assert!(go_back_to(&root, &before, false, true).unwrap().applied);
+        assert_eq!(category(&root, "moved"), "Low Text");
+        assert_eq!(category(&root, "hand"), "High Text");
+        assert_eq!(category(&root, "nsfw"), "Explicit");
+        assert_eq!(category(&root, "new"), "Low Text");
+        assert_eq!(fs::read_dir(history::dir(&root).join("backups")).unwrap().filter(|entry| {
+            entry.as_ref().unwrap().file_name().to_string_lossy().contains("before-going-back")
+        }).count(), 1);
+
+        // Only when asked for in so many words.
+        go_back_to(&root, &before, true, true).unwrap();
+        assert_eq!(category(&root, "nsfw"), "Low Text");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_restored_label_survives_the_rules_until_the_newest_is_asked_for() {
+        let root = scratch("settled");
+        let mut config = library(&[("a", "K-pop", "restored")]);
+        let record = config.images.get_mut("a").unwrap();
+        (record.ocr_word_count, record.ocr_text_area_ratio) = (Some(0), Some(0.0));
+        save_library_config(&root, &config).unwrap();
+        let mut config = load_library_config(&root);
+        apply_rules(&mut config);
+        assert_eq!(config.images["a"].category.as_deref(), Some("K-pop"));
+        assert_eq!(return_to_newest(&root).unwrap(), 1);
+        assert_eq!(category(&root, "a"), "Low Text");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_edit_by_another_app_is_noted_at_the_next_save() {
+        let root = scratch("other-app");
+        save_library_config(&root, &library(&[("a", "Low Text", "auto")])).unwrap();
+        let text = fs::read_to_string(sidecar_path(&root)).unwrap().replace("Low Text", "Explicit").replace("\"auto\"", "\"manual\"");
+        fs::write(sidecar_path(&root), text).unwrap();
+        let config = load_library_config(&root);
+        save_library_config(&root, &config).unwrap();
+        let changes = history::of_image(&root, "a").unwrap();
+        assert!(changes.iter().any(|change| change.field == "category"
+            && change.old.as_deref() == Some("Low Text")
+            && change.new.as_deref() == Some("Explicit")
+            && change.new_by.as_deref() == Some("manual")));
+        assert!(changes.iter().any(|change| change.field == "level" && change.new.as_deref() == Some("explicit")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_level_from_the_model_goes_up_by_itself_and_down_only_when_accepted() {
+        let root = scratch("held");
+        let mut db = history::open(&root).unwrap();
+        let mut say = |value: &str, by: &str| {
+            let label = (Some(value.to_string()), Some(by.to_string()));
+            history::note(&mut db, history::LEVEL, "test", [("a", label, None)]).unwrap();
+        };
+        let level = || {
+            history::open(&root).unwrap().query_row("SELECT value FROM labels WHERE field = 'level'", [], |row| row.get::<_, String>(0)).unwrap()
+        };
+        say("explicit", "quick check");
+        say("safe", "rating");
+        assert_eq!(level(), "safe", "the full rating may correct the quick check");
+        say("suggestive", "rating");
+        say("explicit", "rating");
+        assert_eq!(level(), "explicit");
+        say("safe", "rating");
+        assert_eq!(level(), "explicit");
+        assert_eq!(history::overview(&root).unwrap().held, 1);
+        assert_eq!(history::accept_held(&root, None).unwrap(), 1);
+        assert_eq!(level(), "safe");
+        say("explicit", "rating");
+        say("safe", "rating");
+        say("explicit", "rating");
+        assert_eq!(history::overview(&root).unwrap().held, 0, "nothing waits once the rules agree again");
+        say("safe", "manual");
+        assert_eq!(level(), "safe", "the user's own word counts at once");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn old_backups_become_the_first_versions_and_finished_months_are_sealed_readable() {
+        let root = scratch("import");
+        let copy = |name: &str, category: &str, at: &str, made: u64| {
+            let path = root.join(format!("{SIDECAR_FILE_NAME}.{name}"));
+            let text = serde_json::json!({ "images": { "a": { "category": category, "classifiedBy": "auto", "classifiedAt": at } } }).to_string();
+            fs::write(&path, text).unwrap();
+            File::options().write(true).open(&path).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(made)).unwrap();
+        };
+        // 2026-07-15 and 2026-10-28.
+        copy("backup-20260715-1", "High Text", "2026-07-14T10:00:00.000Z", 1_784_073_600);
+        copy("bak-before-review", "K-pop", "2026-10-01T10:00:00.000Z", 1_793_145_600);
+        save_library_config(&root, &library(&[("a", "Mosaic", "auto-mosaic")])).unwrap();
+
+        let past = history::of_image(&root, "a").unwrap();
+        let categories: Vec<_> = past.iter().filter(|change| change.field == "category").map(|change| (change.at.get(..10).unwrap(), change.new.as_deref().unwrap())).collect();
+        assert_eq!(&categories[..2], &[("2026-07-14", "High Text"), ("2026-10-01", "K-pop")]);
+        assert_eq!(categories[2].1, "Mosaic");
+
+        let sealed = history::dir(&root).join("labels-2026-07.jsonl.zst");
+        let text = String::from_utf8(history::read_packed(&sealed).unwrap()).unwrap();
+        let line: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!((&line["id"], &line["new"], &line["source"]), (&"a".into(), &"High Text".into(), &"backup: 20260715 1".into()));
+        assert!(history::dir(&root).join("README.txt").exists());
+
+        // A history that was only looked at first still takes the backups in.
+        let looked_at = scratch("import-looked-at");
+        fs::copy(root.join(format!("{SIDECAR_FILE_NAME}.bak-before-review")), looked_at.join(format!("{SIDECAR_FILE_NAME}.bak-x"))).unwrap();
+        assert!(history::overview(&looked_at).unwrap().versions.is_empty());
+        save_library_config(&looked_at, &library(&[("a", "Mosaic", "auto-mosaic")])).unwrap();
+        assert!(history::of_image(&looked_at, "a").unwrap().iter().any(|change| change.new.as_deref() == Some("K-pop")));
+        let _ = fs::remove_dir_all(&looked_at);
+
+        // Going back reads the sealed months.
+        go_back_to(&root, "2026-09-01", false, true).unwrap();
+        assert_eq!(category(&root, "a"), "High Text");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_answer_is_kept_before_it_is_replaced_or_it_is_not_replaced() {
+        let root = scratch("answers");
+        let reply = |text: &str| records::Reply::Record(Box::new(records::Record { description: text.into(), ..Default::default() }));
+        let db = records::open(&root).unwrap();
+        records::save(&db, "a", &reply("The first answer."), None, "one", "2026-12-01T00:00:00.000Z").unwrap();
+        records::save(&db, "a", &reply("The second answer."), None, "two", "2026-12-02T00:00:00.000Z").unwrap();
+        let kept: String = history::open(&root).unwrap().query_row("SELECT answer FROM old_answers", [], |row| row.get(0)).unwrap();
+        assert!(kept.contains("The first answer.") && kept.contains("\"model\":\"one\""));
+
+        // The history cannot be written: the answer there is stays.
+        for end in ["", "-journal"] {
+            let _ = fs::remove_file(root.join(format!("{}{end}", history::DB_FILE_NAME)));
+        }
+        fs::create_dir(history::db_path(&root)).unwrap();
+        assert!(records::save(&db, "a", &reply("The third answer."), None, "three", "2026-12-03T00:00:00.000Z").is_err());
+        assert_eq!(records::by_hash(&root, ["a"])["a"].description, "The second answer.");
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_run_is_written_down_with_what_it_answered_and_an_empty_one_is_not() {
+        let root = scratch("runs");
+        let db = records::open(&root).unwrap();
+        let answer = records::Reply::Record(Box::new(records::Record { description: "A road.".into(), ..Default::default() }));
+        {
+            let _run = history::RunNote::start(&root, "describe", "one", 3, serde_json::json!({ "instructions": "Look." }));
+            records::save(&db, "a", &answer, None, "one", &now_iso()).unwrap();
+            records::save(&db, "b", &answer, None, "one", &now_iso()).unwrap();
+        }
+        pause();
+        drop(history::RunNote::start(&root, "describe", "two", 3, serde_json::json!({})));
+        let runs = history::overview(&root).unwrap().runs;
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].model.as_str(), runs[0].items, runs[0].ended_at.is_some()), ("one", 2, true));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_level_is_kept_apart_from_the_category() {
+        let mut config = library(&[("kpop", "K-pop", "manual"), ("guest", "Guest safe", "manual"), ("hand", "Explicit", "manual"), ("new", "Low Text", "auto")]);
+        config.ratings_in_use = true;
+        let rated = |rating| records::Rated { rating, kpop: false, yoga: false };
+        config.ratings = Some(Arc::new(HashMap::from([
+            ("kpop".to_string(), rated(Rating::Suggestive)),
+            ("guest".to_string(), rated(Rating::Suggestive)),
+            ("hand".to_string(), rated(Rating::Safe)),
+        ])));
+        let levels: HashMap<_, _> = content_levels(&config).into_iter().map(|(hash, (value, _))| (hash, value.unwrap())).collect();
+        assert_eq!(levels["kpop"], "suggestive");
+        assert_eq!(levels["guest"], "guest safe");
+        assert_eq!(levels["hand"], "explicit");
+        assert_eq!(levels["new"], "not checked");
     }
 }

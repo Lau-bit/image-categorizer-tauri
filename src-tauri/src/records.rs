@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use regex::Regex;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 pub const DB_FILE_NAME: &str = ".image-categorizer-records.db";
@@ -316,6 +316,7 @@ pub fn save(
                 record.tags.iter().map(|tag| tag.replace('_', " ").trim().to_lowercase()).filter(|tag| !tag.is_empty()).collect();
             let tags = serde_json::to_string(&tags).map_err(|error| error.to_string())?;
             let chars = record.as_description_text().chars().count() as i64;
+            keep_replaced(connection, hash)?;
             connection.execute(
                 "INSERT INTO records (hash, status, description, facts, kind, tags, title, app_or_site, location, note,
                                       desc_chars, previous_description, model, prompt_version, analyzed_at)
@@ -347,6 +348,47 @@ pub fn save(
     }
     .map(|_| ())
     .map_err(sql_error)
+}
+
+/// Copies the good record `hash` has into the history before it is replaced. An error here stops the
+/// replacement: an answer took over a second of GPU time and cannot be asked for again word for word.
+fn keep_replaced(connection: &Connection, hash: &str) -> Result<(), String> {
+    let answer = connection
+        .query_row(
+            "SELECT json_object('model', model, 'promptVersion', prompt_version, 'analyzedAt', analyzed_at,
+                    'description', description, 'facts', json(facts), 'kind', kind, 'tags', json(tags), 'windowTitle', title,
+                    'appOrSite', app_or_site, 'location', location)
+             FROM records WHERE hash = ?1 AND status = 'ok'",
+            [hash],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    let (Some(answer), Some(root)) = (answer, connection.path().and_then(|path| Path::new(path).parent())) else {
+        return Ok(());
+    };
+    crate::history::keep_answer(root, hash, &serde_json::from_str(&answer).map_err(|error| error.to_string())?)
+}
+
+/// How many answers were written at or after `at`.
+pub fn count_since(root: &Path, at: &str) -> usize {
+    open_to_read(root)
+        .and_then(|db| db.query_row("SELECT COUNT(*) FROM records WHERE analyzed_at >= ?1", [at], |row| row.get::<_, i64>(0)).ok())
+        .unwrap_or(0) as usize
+}
+
+/// `(model, prompt version, answers, first, last)` of what is in the store.
+pub fn runs_so_far(root: &Path) -> Vec<(String, i64, i64, String, String)> {
+    let Some(db) = open_to_read(root) else { return Vec::new() };
+    let Ok(mut statement) = db.prepare(
+        "SELECT model, prompt_version, COUNT(*), MIN(analyzed_at), MAX(analyzed_at) FROM records GROUP BY 1, 2 ORDER BY 4",
+    ) else {
+        return Vec::new();
+    };
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
 }
 
 /// Forgets every refused and unusable answer, so the next Describe asks again — with whichever model

@@ -115,6 +115,10 @@ EXAMPLES
   icat show a3f9c2b1d4e5f607 --group
   icat topics --bucket 168
   icat topics --vocabulary
+  icat history                              versions, runs and what they take in space
+  icat history a3f9c2b1d4e5f607             everything one image has been labelled
+  icat history --back 2026-12-23T03:00Z     what going back would change; --apply does it
+  icat history --newest                     let the rules decide again after going back
 "#;
 
 /// Entry point for the `icat` binary. Returns the process exit code.
@@ -145,6 +149,7 @@ pub fn run() -> i32 {
         "topics" => cmd_topics(&args),
         "index" => cmd_index(&args),
         "folders" => cmd_folders(&args),
+        "history" => cmd_history(&args),
         other => Err(format!("unknown command `{other}`. Run `icat --help`.")),
     };
 
@@ -168,7 +173,7 @@ pub fn run() -> i32 {
 /// Anything not named here keeps the old heuristic, so an unknown flag still behaves sensibly.
 const SWITCHES: &[&str] = &[
     "json", "raw", "no-build", "all", "dupes", "full", "force", "group", "hashes", "vocabulary",
-    "all-categories", "help",
+    "all-categories", "help", "apply", "allow-milder", "newest",
 ];
 
 struct Args {
@@ -1454,6 +1459,46 @@ fn cmd_extract(args: &Args) -> Result<(), String> {
     let index = build_text_index_for(&root, &config);
     text_index::save(&root, &index)?;
     println!("Index rebuilt: {} documents.", index.report.docs);
+    Ok(())
+}
+
+/// `icat history`: the overview, one image's past, or going back.
+fn cmd_history(args: &Args) -> Result<(), String> {
+    let root = resolve_root(args)?;
+    let print = |value: serde_json::Value| println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+    let to_json = |error: serde_json::Error| error.to_string();
+    if args.is_set("newest") {
+        println!("{} labels are decided by the rules again.", crate::return_to_newest(&root)?);
+        return Ok(());
+    }
+    if let Some(at) = args.flag("back") {
+        let plan = crate::go_back_to(&root, at, args.is_set("allow-milder"), args.is_set("apply"))?;
+        if args.json() {
+            print(serde_json::to_value(&plan).map_err(to_json)?);
+            return Ok(());
+        }
+        println!("{} {} labels to {at}:", if plan.applied { "Put back" } else { "Would put back" }, plan.changed);
+        for change in &plan.moves {
+            let name = |label: &Option<String>| label.clone().unwrap_or_else(|| "nothing".to_string());
+            println!("  {:>6}  {} -> {}", change.count, name(&change.from), name(&change.to));
+        }
+        println!(
+            "Left as they are: {} set by hand, {} that would become milder, {} newer than that.",
+            plan.kept_by_hand, plan.kept_level, plan.newer
+        );
+        return Ok(());
+    }
+    if let Some(hash) = args.positional.first() {
+        for change in crate::history::of_image(&root, hash)? {
+            let name = |label: &Option<String>| label.clone().unwrap_or_else(|| "-".to_string());
+            println!(
+                "{}  {:<8}  {} ({}) -> {} ({})",
+                change.at, change.field, name(&change.old), name(&change.old_by), name(&change.new), name(&change.new_by)
+            );
+        }
+        return Ok(());
+    }
+    print(serde_json::to_value(crate::history::overview(&root)?).map_err(to_json)?);
     Ok(())
 }
 
