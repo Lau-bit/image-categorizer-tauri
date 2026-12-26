@@ -12,8 +12,8 @@ const imageTypes = (() => {
   ];
   const BY_HAND = LEVELS.slice(0, 5);
   // Say something neither a type nor a level does. Whether an analysis skips them is ticked at the older
-  // category of the same name.
-  const MARKS = [['low quality', 'Low quality'], ['previously pinned', 'Previously pinned']];
+  // category of the same name; blank images are always skipped.
+  const MARKS = [['low quality', 'Low quality'], ['blank', 'Blank'], ['previously pinned', 'Previously pinned']];
   const KPOP = 'K-pop';
   const UNSORTED = 'Unsorted';
   // Sorting reads stored text: about 330 images a minute.

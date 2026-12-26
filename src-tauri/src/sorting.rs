@@ -21,6 +21,7 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::nsfw::Face;
 use crate::{history, type_edits};
 
 /// Raised when the wording or the rules change enough that every image should be asked again.
@@ -85,6 +86,7 @@ pub fn open(root: &Path) -> Result<Connection, String> {
             title TEXT NOT NULL, people TEXT NOT NULL, place TEXT NOT NULL, type TEXT NOT NULL, topic TEXT NOT NULL
          ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS faces (hash TEXT PRIMARY KEY, height REAL NOT NULL, x REAL, y REAL, w REAL, h REAL, sure REAL) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS all_faces (hash TEXT PRIMARY KEY, faces TEXT NOT NULL) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS topic_names (name TEXT PRIMARY KEY, becomes TEXT NOT NULL) WITHOUT ROWID;",
     )
     .map_err(failed)?;
@@ -772,6 +774,29 @@ fn tells_of_streamer(description: &str) -> bool {
 
 /// Face heights an inset has. A bigger one is a person who fills the picture.
 const INSET_FACE: std::ops::Range<f64> = 5.0..25.0;
+/// From this height on, a face beside the streamer's can be what the model meant by a person in focus.
+const FACE_IN_FOCUS: f32 = 8.0;
+
+/// The tallest face that is not the streamer's, 0 if there is none. The streamer's is the one furthest into a
+/// corner, or a small one at the side; without such a face, every face counts.
+fn face_beside_streamer(faces: &[Face]) -> f32 {
+    let from_edges = |face: &Face| {
+        let (x, y) = (face.x + face.w / 2.0, face.y + face.h / 2.0);
+        (x.min(100.0 - x), y.min(100.0 - y))
+    };
+    let could_be_inset = |face: &Face| {
+        let (side, end) = from_edges(face);
+        INSET_FACE.contains(&f64::from(face.h)) && ((side <= 28.0 && end <= 36.0) || (side <= 20.0 && face.h < 17.5))
+    };
+    let into_corner = |face: &Face| {
+        let (side, end) = from_edges(face);
+        side + end
+    };
+    let streamer = (0..faces.len())
+        .filter(|&at| could_be_inset(&faces[at]))
+        .min_by(|&a, &b| into_corner(&faces[a]).total_cmp(&into_corner(&faces[b])));
+    faces.iter().enumerate().filter(|(at, _)| Some(*at) != streamer).map(|(_, face)| face.h).fold(0.0, f32::max)
+}
 
 const KPOP: &str = "K-pop";
 /// What decided the type of an image that only the older categories say something about.
@@ -807,9 +832,10 @@ pub struct Settled {
     pub answers: HashMap<String, Sorted>,
     /// Images whose type the user decided.
     pub typed_by_hand: HashSet<String>,
-    /// Images with a streamer in a small frame. The streamer is not what the picture shows, so they do not count
-    /// as a person in focus there; they have a switch of their own.
-    pub streamers: HashSet<String>,
+    /// Images with a streamer in a small frame → the tallest face besides the streamer's. The streamer is not what
+    /// the picture shows, so they do not count as a person in focus there; they have a switch of their own.
+    /// Whoever else is in the picture does count. None = the faces beside the streamer are not measured yet.
+    pub streamers: HashMap<String, Option<f32>>,
     /// Images no answer covers yet whose older category says what type they are, and whether it was a person
     /// who filed them there.
     pub earlier: Vec<(String, String, bool)>,
@@ -821,12 +847,13 @@ pub fn settled(root: &Path) -> Result<Settled, String> {
     let db = open(root)?;
     let mut answers = all_sorted(&db)?;
     let faces = face_heights(&db)?;
+    let every_face = all_faces(&db)?;
     let names = topic_names(&db)?;
     for answer in answers.values_mut() {
         answer.topic = current_name(&answer.topic, &names);
     }
     let mut video_of: HashMap<String, String> = HashMap::new();
-    let mut streamers = HashSet::new();
+    let mut streamers = HashMap::new();
     let mut typed_by_hand = HashSet::new();
     let filed: HashMap<String, (String, String)> = {
         let mut statement = db
@@ -847,15 +874,19 @@ pub fn settled(root: &Path) -> Result<Settled, String> {
                 typed_by_hand.insert(hash.clone());
             }
         }
-        if faces.get(&hash).is_some_and(|height| INSET_FACE.contains(height)) && tells_of_streamer(&record.description) {
-            if let Some(answer) = answers.get_mut(&hash).filter(|answer| answer.people == "in_focus") {
-                answer.people = "background".to_string();
+        if shows_streamer(&faces, &hash, &record.description) {
+            let beside = every_face.get(&hash).map(|faces| face_beside_streamer(faces));
+            if let Some(answer) = answers.get_mut(&hash) {
+                let streamer_only = answer.people == "in_focus" && beside.is_some_and(|height| height < FACE_IN_FOCUS);
+                if streamer_only || answer.people == "none" {
+                    answer.people = "background".to_string();
+                }
             }
-            streamers.insert(hash);
+            streamers.insert(hash, beside);
         }
     }
     share_by_video(&mut answers, &video_of);
-    streamers.retain(|hash| answers.contains_key(hash));
+    streamers.retain(|hash, _| answers.contains_key(hash));
     let merged = type_edits::merged(&db)?;
     let shown: HashMap<String, String> = types(&db)?.into_iter().map(|kind| (kind.key, kind.name)).collect();
     let name_of = |key: &str| {
@@ -884,6 +915,21 @@ pub fn settled(root: &Path) -> Result<Settled, String> {
         })
         .collect();
     Ok(Settled { answers, typed_by_hand, streamers, earlier })
+}
+
+fn shows_streamer(faces: &HashMap<String, f64>, hash: &str, description: &str) -> bool {
+    faces.get(hash).is_some_and(|height| INSET_FACE.contains(height)) && tells_of_streamer(description)
+}
+
+fn all_faces(db: &Connection) -> Result<HashMap<String, Vec<Face>>, String> {
+    let mut statement = db.prepare("SELECT hash, faces FROM all_faces").map_err(failed)?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?))).map_err(failed)?;
+    let mut all = HashMap::new();
+    for row in rows {
+        let (hash, faces) = row.map_err(failed)?;
+        all.insert(hash, serde_json::from_str(&faces).map_err(|error| error.to_string())?);
+    }
+    Ok(all)
 }
 
 fn face_heights(db: &Connection) -> Result<HashMap<String, f64>, String> {
@@ -945,7 +991,7 @@ pub fn overview(root: &Path, wanted: &HashMap<String, u64>) -> Result<Overview, 
         without_topic,
         with_place,
         people,
-        streamers: streamers.into_iter().filter(|hash| wanted.contains_key(hash)).collect(),
+        streamers: streamers.into_keys().filter(|hash| wanted.contains_key(hash)).collect(),
         list: self::types(&db)?,
         edits: type_edits::made(&db)?,
     })
@@ -984,12 +1030,15 @@ pub fn use_answers(root: &Path) -> Result<usize, String> {
         changed += history::note(&mut db, field, "sort", labels.chain(filed))?;
     }
     let labels = answers.keys().map(|hash| {
-        let value = if streamers.contains(hash) { "yes" } else { "no" };
+        let value = if streamers.contains_key(hash) { "yes" } else { "no" };
         (hash.as_str(), (Some(value.to_string()), Some("words".to_string())), None)
     });
     changed += history::note(&mut db, STREAMER, "sort", labels)?;
     let faces = face_heights(&db)?;
-    let labels = faces.iter().map(|(hash, height)| (hash.as_str(), (Some(format!("{height:.1}")), Some("detector".to_string())), None));
+    let labels = faces.iter().map(|(hash, height)| {
+        let height = streamers.get(hash).copied().flatten().map_or(*height, f64::from);
+        (hash.as_str(), (Some(format!("{height:.1}")), Some("detector".to_string())), None)
+    });
     changed += history::note(&mut db, FACE, "sort", labels)?;
     db.execute("INSERT INTO meta VALUES ('sorting-in-use', 'yes') ON CONFLICT(key) DO UPDATE SET value = 'yes'", []).map_err(failed)?;
     Ok(changed)
@@ -999,7 +1048,8 @@ pub fn use_answers(root: &Path) -> Result<usize, String> {
 // Faces
 // -------------------------------------------------------------------------------------------
 
-/// Measures the biggest face in every image that has not been measured. The detector is the one Explicit
+/// Measures the faces in every image that has not been measured, and again where a streamer turned up in one
+/// that was measured before every face was kept. The detector is the one Explicit
 /// uses; it runs on the processor.
 pub fn measure_faces(
     root: &Path,
@@ -1009,12 +1059,15 @@ pub fn measure_faces(
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<(usize, usize), String> {
     let db = open(root)?;
-    let done: HashSet<String> = {
-        let mut statement = db.prepare("SELECT hash FROM faces").map_err(failed)?;
-        let rows = statement.query_map([], |row| row.get(0)).map_err(failed)?;
-        rows.collect::<Result<_, _>>().map_err(failed)?
-    };
-    let waiting: Vec<&(String, std::path::PathBuf)> = images.iter().filter(|(hash, _)| !done.contains(hash)).collect();
+    let done = face_heights(&db)?;
+    let every_face = all_faces(&db)?;
+    let streamers: HashSet<String> = crate::records::all(root)?
+        .into_iter()
+        .filter(|(hash, record)| !every_face.contains_key(hash) && shows_streamer(&done, hash, &record.description))
+        .map(|(hash, _)| hash)
+        .collect();
+    let waiting: Vec<&(String, std::path::PathBuf)> =
+        images.iter().filter(|(hash, _)| !done.contains_key(hash) || streamers.contains(hash)).collect();
     let db = Mutex::new(db);
     let next = AtomicUsize::new(0);
     let (measured, unreadable) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -1039,8 +1092,8 @@ pub fn measure_faces(
                         if cancelled() {
                             break;
                         }
-                        match crate::nsfw::biggest_face(&mut session, path) {
-                            Ok(face) => found.push((hash, face)),
+                        match crate::nsfw::find_faces(&mut session, path) {
+                            Ok(faces) => found.push((hash, faces)),
                             Err(_) => {
                                 unreadable.fetch_add(1, Ordering::SeqCst);
                             }
@@ -1048,8 +1101,13 @@ pub fn measure_faces(
                     }
                     let saved = db.lock().map_err(failed).and_then(|mut db| {
                         let transaction = db.transaction().map_err(failed)?;
-                        for (hash, face) in &found {
-                            let (height, face) = (face.map_or(0.0, |face| face.h), *face);
+                        for (hash, faces) in found.iter() {
+                            let face = crate::nsfw::biggest_face(faces);
+                            let height = face.map_or(0.0, |face| face.h);
+                            let every = serde_json::to_string(&crate::nsfw::distinct_faces(faces.clone())).map_err(|error| error.to_string())?;
+                            transaction
+                                .execute("INSERT OR REPLACE INTO all_faces VALUES (?1, ?2)", params![hash, every])
+                                .map_err(failed)?;
                             transaction
                                 .execute(
                                     "INSERT OR REPLACE INTO faces VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1155,6 +1213,20 @@ mod tests {
         assert_eq!(kind("News & Talks", filed("manual"), &facts(false, false)), ("K-pop".into(), "fashion".into(), true));
         assert_eq!(kind("Unsorted", None, &facts(false, true)).0, "People");
         assert_eq!(kind("Unsorted", None, &facts(false, false)).0, "Unsorted");
+    }
+
+    #[test]
+    fn whoever_is_beside_a_streamer_counts() {
+        let face = |x: f32, y: f32, w: f32, h: f32| Face { x, y, w, h, sure: 0.5 };
+        let streamer = face(78.6, 79.2, 7.6, 13.9);
+        // The three pictures the user pointed out (2026-12-26).
+        assert_eq!(face_beside_streamer(&[streamer, face(36.4, 32.7, 7.9, 14.2)]), 14.2);
+        assert_eq!(face_beside_streamer(&[face(77.8, 21.4, 9.7, 16.1), face(39.9, 34.5, 11.0, 18.3)]), 18.3);
+        assert_eq!(face_beside_streamer(&[face(22.7, 33.3, 11.4, 20.3), streamer]), 20.3);
+        assert_eq!(face_beside_streamer(&[streamer]), 0.0);
+        assert_eq!(face_beside_streamer(&[face(77.0, 39.0, 10.0, 17.0)]), 0.0, "a frame halfway up the side");
+        assert_eq!(face_beside_streamer(&[face(43.0, 30.0, 10.0, 15.0)]), 15.0, "nobody in a corner");
+        assert_eq!(face_beside_streamer(&[]), 0.0);
     }
 
     #[test]

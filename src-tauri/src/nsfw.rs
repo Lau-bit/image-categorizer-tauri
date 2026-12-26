@@ -155,7 +155,7 @@ pub fn analyze_image_nsfw(session: &mut Session, path: &Path) -> Result<NsfwStat
 }
 
 /// A face, in percent of the picture's width (`x`, `w`) and height (`y`, `h`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Face {
     pub x: f32,
     pub y: f32,
@@ -167,9 +167,34 @@ pub struct Face {
 const FACES: [usize; 2] = [1, 12];
 /// Set on 71 images looked at by a person: below it, headlights and posters turn up as faces.
 const FACE_MIN_CONFIDENCE: f32 = 0.3;
+/// Enough for a face beside a streamer: such a picture has people in it, and faces in the shade score low.
+const ANY_FACE_MIN_CONFIDENCE: f32 = 0.2;
 
-/// The tallest face in the picture. The model tells women's from men's; here they are the same.
-pub fn biggest_face(session: &mut Session, path: &Path) -> Result<Option<Face>, String> {
+/// The tallest face of those the detector is sure enough about.
+pub fn biggest_face(faces: &[Face]) -> Option<Face> {
+    faces.iter().copied().filter(|face| face.sure >= FACE_MIN_CONFIDENCE).max_by(|a, b| a.h.total_cmp(&b.h))
+}
+
+/// Every face once: of boxes that cover each other, the one the detector is surest about.
+pub fn distinct_faces(mut faces: Vec<Face>) -> Vec<Face> {
+    faces.sort_by(|a, b| b.sure.total_cmp(&a.sure));
+    let mut kept: Vec<Face> = Vec::new();
+    for face in faces {
+        let covers = |other: &Face| {
+            let wide = (face.x + face.w).min(other.x + other.w) - face.x.max(other.x);
+            let tall = (face.y + face.h).min(other.y + other.h) - face.y.max(other.y);
+            wide.max(0.0) * tall.max(0.0) > 0.45 * (face.w * face.h).min(other.w * other.h)
+        };
+        if !kept.iter().any(covers) {
+            kept.push(face);
+        }
+    }
+    kept
+}
+
+/// Every box the detector takes for a face, several for the same one. The model tells women's from men's; here
+/// they are the same.
+pub fn find_faces(session: &mut Session, path: &Path) -> Result<Vec<Face>, String> {
     let img = image::open(path).map_err(|e| format!("Cannot open image: {e}"))?.into_rgb8();
     let (width, height) = (img.width() as f32, img.height() as f32);
     let tensor = letterbox_to_tensor(&img);
@@ -183,26 +208,23 @@ pub fn biggest_face(session: &mut Session, path: &Path) -> Result<Option<Face>, 
     let size = MODEL_INPUT_SIZE as f32;
     let scale = (size / width).min(size / height);
     let (pad_x, pad_y) = ((size - width * scale) / 2.0, (size - height * scale) / 2.0);
-    let mut biggest: Option<Face> = None;
+    let mut found = Vec::new();
     for anchor in 0..view.shape()[2] {
         let sure = FACES.iter().map(|class| view[[0, 4 + class, anchor]]).fold(0.0f32, f32::max);
-        if sure < FACE_MIN_CONFIDENCE {
+        if sure < ANY_FACE_MIN_CONFIDENCE {
             continue;
         }
         let at = |row: usize| view[[0, row, anchor]];
         let (w, h) = (at(2) / scale, at(3) / scale);
-        let face = Face {
+        found.push(Face {
             x: (((at(0) - pad_x) / scale - w / 2.0) / width * 100.0).clamp(0.0, 100.0),
             y: (((at(1) - pad_y) / scale - h / 2.0) / height * 100.0).clamp(0.0, 100.0),
             w: (w / width * 100.0).min(100.0),
             h: (h / height * 100.0).min(100.0),
             sure,
-        };
-        if biggest.is_none_or(|other| face.h > other.h) {
-            biggest = Some(face);
-        }
+        });
     }
-    Ok(biggest)
+    Ok(found)
 }
 
 fn letterbox_to_tensor(img: &RgbImage) -> Array4<f32> {

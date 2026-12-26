@@ -248,7 +248,7 @@ pub struct InForce {
     pub kind: Option<String>,
     pub level: Option<String>,
     pub title: Option<String>,
-    /// "low quality" or "previously pinned".
+    /// "low quality", "blank" or "previously pinned".
     pub mark: Option<String>,
 }
 

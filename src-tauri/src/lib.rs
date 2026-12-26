@@ -38,6 +38,8 @@ use nsfw::{analyze_image_nsfw, create_session};
 mod ocr;
 use ocr::{analyze_image_text, extract_image_text};
 
+mod blank;
+
 mod thumbnails;
 use thumbnails::{ensure_thumbnail, THUMBNAIL_DIR_NAME};
 
@@ -2058,6 +2060,17 @@ fn scan_and_reconcile_cancellable(
     }
 
     save_library_config(root, &config)?;
+    // After the save: the history takes in the older copies of the library only while it is still empty.
+    let pictures: Vec<blank::Picture> = all_images
+        .iter()
+        .filter_map(|image| {
+            let thumbnail = PathBuf::from(thumbnail_paths.get(&image.hash)?);
+            Some(blank::Picture { hash: image.hash.clone(), thumbnail, original: image.absolute_path.clone() })
+        })
+        .collect();
+    if let Err(error) = blank::mark_blank(root, &pictures) {
+        eprintln!("{error}");
+    }
 
     let mut category_counts: HashMap<String, usize> = config.categories.iter().map(|name| (name.clone(), 0)).collect();
     let mut unclassified_count = 0usize;
@@ -3780,8 +3793,9 @@ fn excluded_analysis_categories(config: &LibraryConfig) -> std::collections::Has
     config.excluded_analysis_categories.iter().cloned().collect()
 }
 
+/// A blank image has nothing to analyze, so it has no switch.
 fn mark_is_excluded(mark: &str, excluded: &std::collections::HashSet<String>) -> bool {
-    excluded.iter().any(|name| name.eq_ignore_ascii_case(mark))
+    mark == blank::MARK || excluded.iter().any(|name| name.eq_ignore_ascii_case(mark))
 }
 
 /// The marks by image. Without them nothing is left out, which costs time and loses nothing.
@@ -4146,7 +4160,7 @@ fn set_label(root: String, hashes: Vec<String>, field: String, value: String) ->
     let known = match field.as_str() {
         "type" => sorting::types(&db)?.iter().any(|kind| kind.name == value),
         "level" => ["guest safe", "safe", "suggestive", "nudity", "explicit"].contains(&value.as_str()),
-        "mark" => ["low quality", "previously pinned"].contains(&value.as_str()),
+        "mark" => ["low quality", blank::MARK, "previously pinned"].contains(&value.as_str()),
         _ => false,
     };
     if !known {

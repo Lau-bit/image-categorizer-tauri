@@ -127,6 +127,7 @@ EXAMPLES
   icat types --add "Shooters" --covers "a first-person shooter" --from "Gaming" --try
                                             what a new type would take; without --try it is added, and
                                             `icat sort` then moves the images
+  icat blank                                find images with nothing in them, mark them and list them
   icat faces                                measure the biggest face in every image (processor only)
 "#;
 
@@ -163,6 +164,7 @@ pub fn run() -> i32 {
         "sort" => cmd_sort(&args),
         "types" => cmd_types(&args),
         "faces" => cmd_faces(&args),
+        "blank" => cmd_blank(&args),
         other => Err(format!("unknown command `{other}`. Run `icat --help`.")),
     };
 
@@ -1589,6 +1591,36 @@ fn cmd_faces(args: &Args) -> Result<(), String> {
     images.sort();
     let (measured, unreadable) = crate::sorting::measure_faces(&root, &images, &model, &|| false, &reporter("faces"))?;
     println!("{measured} measured, {unreadable} could not be read.");
+    Ok(())
+}
+
+/// `icat blank`: marks the images with nothing in them, as every scan does, and lists all that are marked.
+fn cmd_blank(args: &Args) -> Result<(), String> {
+    let root = resolve_root(args)?;
+    let config = crate::load_library_config(&root);
+    let thumbnails = root.join(crate::THUMBNAIL_DIR_NAME);
+    let pictures: Vec<crate::blank::Picture> = config
+        .images
+        .iter()
+        .map(|(hash, record)| crate::blank::Picture {
+            hash: hash.clone(),
+            thumbnail: thumbnails.join(format!("{hash}.jpg")),
+            original: root.join(&record.last_known_path),
+        })
+        .collect();
+    let (measured, marked) = crate::blank::mark_blank(&root, &pictures)?;
+    let marks = crate::history::marked(&root)?;
+    let mut paths: Vec<&str> = config
+        .images
+        .iter()
+        .filter(|(hash, _)| marks.get(*hash).is_some_and(|mark| mark == crate::blank::MARK))
+        .map(|(_, record)| record.last_known_path.as_str())
+        .collect();
+    paths.sort_unstable();
+    for path in &paths {
+        println!("{path}");
+    }
+    println!("{measured} new images looked at, {marked} newly marked blank, {} in all.", paths.len());
     Ok(())
 }
 
