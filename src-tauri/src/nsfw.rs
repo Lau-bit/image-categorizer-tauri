@@ -164,11 +164,27 @@ pub struct Face {
     pub sure: f32,
 }
 
+impl Face {
+    /// Whether two boxes are the same face: they share close to half of the smaller one.
+    pub fn is_same(&self, other: &Face) -> bool {
+        let wide = (self.x + self.w).min(other.x + other.w) - self.x.max(other.x);
+        let tall = (self.y + self.h).min(other.y + other.h) - self.y.max(other.y);
+        wide.max(0.0) * tall.max(0.0) > 0.45 * (self.w * self.h).min(other.w * other.h)
+    }
+}
+
 const FACES: [usize; 2] = [1, 12];
 /// Set on 71 images looked at by a person: below it, headlights and posters turn up as faces.
 const FACE_MIN_CONFIDENCE: f32 = 0.3;
 /// Enough for a face beside a streamer: such a picture has people in it, and faces in the shade score low.
 const ANY_FACE_MIN_CONFIDENCE: f32 = 0.2;
+
+/// For a face that only a closer look found. Below it, parts of maps, tanks and microphones turn up as faces
+/// (514 streamer pictures, 2026-12-26).
+const CLOSER_FACE_MIN_CONFIDENCE: f32 = 0.5;
+/// How much a closer look sees at once, as a share of the picture's shorter side, and how far it moves on.
+const CLOSER_LOOK: f32 = 0.65;
+const CLOSER_STEP: f32 = 0.6;
 
 /// The tallest face of those the detector is sure enough about.
 pub fn biggest_face(faces: &[Face]) -> Option<Face> {
@@ -180,12 +196,7 @@ pub fn distinct_faces(mut faces: Vec<Face>) -> Vec<Face> {
     faces.sort_by(|a, b| b.sure.total_cmp(&a.sure));
     let mut kept: Vec<Face> = Vec::new();
     for face in faces {
-        let covers = |other: &Face| {
-            let wide = (face.x + face.w).min(other.x + other.w) - face.x.max(other.x);
-            let tall = (face.y + face.h).min(other.y + other.h) - face.y.max(other.y);
-            wide.max(0.0) * tall.max(0.0) > 0.45 * (face.w * face.h).min(other.w * other.h)
-        };
-        if !kept.iter().any(covers) {
+        if !kept.iter().any(|other| face.is_same(other)) {
             kept.push(face);
         }
     }
@@ -196,8 +207,42 @@ pub fn distinct_faces(mut faces: Vec<Face>) -> Vec<Face> {
 /// they are the same.
 pub fn find_faces(session: &mut Session, path: &Path) -> Result<Vec<Face>, String> {
     let img = image::open(path).map_err(|e| format!("Cannot open image: {e}"))?.into_rgb8();
+    faces_in(session, &img)
+}
+
+/// The faces found by looking at one part of the picture after the other. The detector sees everything at 320
+/// pixels: in a whole screenshot a face a tenth of its height is 18 of them, and half hidden it is missed.
+pub fn find_faces_closer(session: &mut Session, path: &Path) -> Result<Vec<Face>, String> {
+    let img = image::open(path).map_err(|e| format!("Cannot open image: {e}"))?.into_rgb8();
+    let (width, height) = img.dimensions();
+    let side = ((width.min(height) as f32 * CLOSER_LOOK) as u32).max(1);
+    let mut found = Vec::new();
+    for top in part_starts(height, side) {
+        for left in part_starts(width, side) {
+            let part = image::imageops::crop_imm(&img, left, top, side, side).to_image();
+            let (across, down) = (side as f32 / width as f32, side as f32 / height as f32);
+            found.extend(faces_in(session, &part)?.into_iter().filter(|face| face.sure >= CLOSER_FACE_MIN_CONFIDENCE).map(|face| Face {
+                x: left as f32 / width as f32 * 100.0 + face.x * across,
+                y: top as f32 / height as f32 * 100.0 + face.y * down,
+                w: face.w * across,
+                h: face.h * down,
+                sure: face.sure,
+            }));
+        }
+    }
+    Ok(distinct_faces(found))
+}
+
+/// Where parts of `side` pixels start so that they overlap and reach from end to end.
+fn part_starts(length: u32, side: u32) -> Vec<u32> {
+    let room = length.saturating_sub(side);
+    let steps = (room as f32 / (side as f32 * CLOSER_STEP)).ceil() as u32;
+    (0..=steps).map(|step| if steps == 0 { 0 } else { (u64::from(room) * u64::from(step) / u64::from(steps)) as u32 }).collect()
+}
+
+fn faces_in(session: &mut Session, img: &RgbImage) -> Result<Vec<Face>, String> {
     let (width, height) = (img.width() as f32, img.height() as f32);
-    let tensor = letterbox_to_tensor(&img);
+    let tensor = letterbox_to_tensor(img);
     let input = session.inputs().first().map(|input| input.name().to_string()).ok_or("NudeNet model has no inputs.")?;
     let tensor = TensorRef::from_array_view(tensor.view()).map_err(|e| format!("Failed to create tensor: {e}"))?;
     let outputs = session.run(ort::inputs![input.as_str() => tensor]).map_err(|e| format!("Inference error: {e}"))?;
@@ -254,6 +299,16 @@ fn letterbox_to_tensor(img: &RgbImage) -> Array4<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closer_look_covers_the_whole_picture() {
+        for (length, side) in [(1920, 702), (1080, 702), (702, 702), (300, 702), (5000, 100)] {
+            let starts = part_starts(length, side);
+            assert_eq!(starts[0], 0);
+            assert!(starts.last().unwrap() + side >= length, "{length} {side}");
+            assert!(starts.windows(2).all(|pair| pair[1] > pair[0] && pair[1] - pair[0] <= side), "{length} {side}");
+        }
+    }
 
     #[test]
     fn suggestive_is_read_back_from_covered_classes_only() {

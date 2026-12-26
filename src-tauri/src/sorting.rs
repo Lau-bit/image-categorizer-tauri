@@ -87,6 +87,7 @@ pub fn open(root: &Path) -> Result<Connection, String> {
          ) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS faces (hash TEXT PRIMARY KEY, height REAL NOT NULL, x REAL, y REAL, w REAL, h REAL, sure REAL) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS all_faces (hash TEXT PRIMARY KEY, faces TEXT NOT NULL) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS closer_faces (hash TEXT PRIMARY KEY, faces TEXT NOT NULL) WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS topic_names (name TEXT PRIMARY KEY, becomes TEXT NOT NULL) WITHOUT ROWID;",
     )
     .map_err(failed)?;
@@ -778,8 +779,10 @@ const INSET_FACE: std::ops::Range<f64> = 5.0..25.0;
 const FACE_IN_FOCUS: f32 = 8.0;
 
 /// The tallest face that is not the streamer's, 0 if there is none. The streamer's is the one furthest into a
-/// corner, or a small one at the side; without such a face, every face counts.
-fn face_beside_streamer(faces: &[Face]) -> f32 {
+/// corner, or a small one at the side; without such a face, every face counts. `closer` are the faces a closer
+/// look found: only one the look at the whole picture did not have adds anything, and the streamer is picked
+/// among them only if the whole picture shows none.
+fn face_beside_streamer(faces: &[Face], closer: &[Face]) -> f32 {
     let from_edges = |face: &Face| {
         let (x, y) = (face.x + face.w / 2.0, face.y + face.h / 2.0);
         (x.min(100.0 - x), y.min(100.0 - y))
@@ -792,10 +795,12 @@ fn face_beside_streamer(faces: &[Face]) -> f32 {
         let (side, end) = from_edges(face);
         side + end
     };
-    let streamer = (0..faces.len())
-        .filter(|&at| could_be_inset(&faces[at]))
-        .min_by(|&a, &b| into_corner(&faces[a]).total_cmp(&into_corner(&faces[b])));
-    faces.iter().enumerate().filter(|(at, _)| Some(*at) != streamer).map(|(_, face)| face.h).fold(0.0, f32::max)
+    let added: Vec<Face> = closer.iter().filter(|face| !faces.iter().any(|known| face.is_same(known))).copied().collect();
+    let furthest_in = |faces: &[Face]| {
+        faces.iter().copied().filter(|face| could_be_inset(face)).min_by(|a, b| into_corner(a).total_cmp(&into_corner(b)))
+    };
+    let streamer = furthest_in(faces).or_else(|| furthest_in(&added));
+    faces.iter().chain(&added).filter(|face| Some(**face) != streamer).map(|face| face.h).fold(0.0, f32::max)
 }
 
 const KPOP: &str = "K-pop";
@@ -847,7 +852,8 @@ pub fn settled(root: &Path) -> Result<Settled, String> {
     let db = open(root)?;
     let mut answers = all_sorted(&db)?;
     let faces = face_heights(&db)?;
-    let every_face = all_faces(&db)?;
+    let every_face = all_faces(&db, "all_faces")?;
+    let closer_faces = all_faces(&db, "closer_faces")?;
     let names = topic_names(&db)?;
     for answer in answers.values_mut() {
         answer.topic = current_name(&answer.topic, &names);
@@ -875,7 +881,8 @@ pub fn settled(root: &Path) -> Result<Settled, String> {
             }
         }
         if shows_streamer(&faces, &hash, &record.description) {
-            let beside = every_face.get(&hash).map(|faces| face_beside_streamer(faces));
+            let closer = closer_faces.get(&hash).map_or(&[][..], Vec::as_slice);
+            let beside = every_face.get(&hash).map(|faces| face_beside_streamer(faces, closer));
             if let Some(answer) = answers.get_mut(&hash) {
                 let streamer_only = answer.people == "in_focus" && beside.is_some_and(|height| height < FACE_IN_FOCUS);
                 if streamer_only || answer.people == "none" {
@@ -921,8 +928,9 @@ fn shows_streamer(faces: &HashMap<String, f64>, hash: &str, description: &str) -
     faces.get(hash).is_some_and(|height| INSET_FACE.contains(height)) && tells_of_streamer(description)
 }
 
-fn all_faces(db: &Connection) -> Result<HashMap<String, Vec<Face>>, String> {
-    let mut statement = db.prepare("SELECT hash, faces FROM all_faces").map_err(failed)?;
+/// `table`: `all_faces`, from a look at each picture as a whole, or `closer_faces`, from one part by part.
+fn all_faces(db: &Connection, table: &str) -> Result<HashMap<String, Vec<Face>>, String> {
+    let mut statement = db.prepare(&format!("SELECT hash, faces FROM {table}")).map_err(failed)?;
     let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?))).map_err(failed)?;
     let mut all = HashMap::new();
     for row in rows {
@@ -1050,7 +1058,7 @@ pub fn use_answers(root: &Path) -> Result<usize, String> {
 
 /// Measures the faces in every image that has not been measured, and again where a streamer turned up in one
 /// that was measured before every face was kept. The detector is the one Explicit
-/// uses; it runs on the processor.
+/// uses; it runs on the processor. Pictures with a streamer then get a closer look for who else is in them.
 pub fn measure_faces(
     root: &Path,
     images: &[(String, std::path::PathBuf)],
@@ -1060,7 +1068,7 @@ pub fn measure_faces(
 ) -> Result<(usize, usize), String> {
     let db = open(root)?;
     let done = face_heights(&db)?;
-    let every_face = all_faces(&db)?;
+    let every_face = all_faces(&db, "all_faces")?;
     let streamers: HashSet<String> = crate::records::all(root)?
         .into_iter()
         .filter(|(hash, record)| !every_face.contains_key(hash) && shows_streamer(&done, hash, &record.description))
@@ -1135,7 +1143,53 @@ pub fn measure_faces(
     if let Some(error) = trouble.into_inner().ok().flatten() {
         return Err(error);
     }
-    Ok((measured.load(Ordering::SeqCst), unreadable.load(Ordering::SeqCst)))
+    let looked = if cancelled() { 0 } else { look_closer(root, images, model, cancelled, progress)? };
+    Ok((measured.load(Ordering::SeqCst) + looked, unreadable.load(Ordering::SeqCst)))
+}
+
+/// Looks part by part at the pictures with a streamer that have not been looked at that way: there a missed face
+/// turns "in focus" into "background" (a soldier with a hand before the face, 2026-12-26). Returns how many.
+fn look_closer(
+    root: &Path,
+    images: &[(String, std::path::PathBuf)],
+    model: &Path,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<usize, String> {
+    let db = open(root)?;
+    let heights = face_heights(&db)?;
+    let done = all_faces(&db, "closer_faces")?;
+    let streamers: HashSet<String> = crate::records::all(root)?
+        .into_iter()
+        .filter(|(hash, record)| !done.contains_key(hash) && shows_streamer(&heights, hash, &record.description))
+        .map(|(hash, _)| hash)
+        .collect();
+    let waiting: Vec<&(String, std::path::PathBuf)> = images.iter().filter(|(hash, _)| streamers.contains(hash)).collect();
+    if waiting.is_empty() {
+        return Ok(0);
+    }
+    let db = Mutex::new(db);
+    let (next, looked) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let work = || -> Result<(), String> {
+        let mut session = crate::nsfw::create_session(model)?;
+        while !cancelled() {
+            let Some((hash, path)) = waiting.get(next.fetch_add(1, Ordering::SeqCst)) else { break };
+            // An unreadable file was counted as such already.
+            let Ok(faces) = crate::nsfw::find_faces_closer(&mut session, path) else { continue };
+            let faces = serde_json::to_string(&faces).map_err(|error| error.to_string())?;
+            db.lock()
+                .map_err(failed)?
+                .execute("INSERT OR REPLACE INTO closer_faces VALUES (?1, ?2)", params![hash, faces])
+                .map_err(failed)?;
+            progress(looked.fetch_add(1, Ordering::SeqCst) + 1, waiting.len());
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS).map(|_| scope.spawn(work)).collect();
+        workers.into_iter().try_for_each(|worker| worker.join().unwrap_or_else(|_| Err("Looking for faces failed.".to_string())))
+    })?;
+    Ok(looked.load(Ordering::SeqCst))
 }
 
 #[cfg(test)]
@@ -1218,15 +1272,23 @@ mod tests {
     #[test]
     fn whoever_is_beside_a_streamer_counts() {
         let face = |x: f32, y: f32, w: f32, h: f32| Face { x, y, w, h, sure: 0.5 };
+        let beside = face_beside_streamer;
+        let whole = |faces: &[Face]| face_beside_streamer(faces, &[]);
         let streamer = face(78.6, 79.2, 7.6, 13.9);
         // The three pictures the user pointed out (2026-12-26).
-        assert_eq!(face_beside_streamer(&[streamer, face(36.4, 32.7, 7.9, 14.2)]), 14.2);
-        assert_eq!(face_beside_streamer(&[face(77.8, 21.4, 9.7, 16.1), face(39.9, 34.5, 11.0, 18.3)]), 18.3);
-        assert_eq!(face_beside_streamer(&[face(22.7, 33.3, 11.4, 20.3), streamer]), 20.3);
-        assert_eq!(face_beside_streamer(&[streamer]), 0.0);
-        assert_eq!(face_beside_streamer(&[face(77.0, 39.0, 10.0, 17.0)]), 0.0, "a frame halfway up the side");
-        assert_eq!(face_beside_streamer(&[face(43.0, 30.0, 10.0, 15.0)]), 15.0, "nobody in a corner");
-        assert_eq!(face_beside_streamer(&[]), 0.0);
+        assert_eq!(whole(&[streamer, face(36.4, 32.7, 7.9, 14.2)]), 14.2);
+        assert_eq!(whole(&[face(77.8, 21.4, 9.7, 16.1), face(39.9, 34.5, 11.0, 18.3)]), 18.3);
+        assert_eq!(whole(&[face(22.7, 33.3, 11.4, 20.3), streamer]), 20.3);
+        assert_eq!(whole(&[streamer]), 0.0);
+        assert_eq!(whole(&[face(77.0, 39.0, 10.0, 17.0)]), 0.0, "a frame halfway up the side");
+        assert_eq!(whole(&[face(43.0, 30.0, 10.0, 15.0)]), 15.0, "nobody in a corner");
+        assert_eq!(whole(&[]), 0.0);
+        // The soldier with a hand before the face, whom only the closer look finds; it finds the streamer again too.
+        let again = face(78.7, 81.2, 6.8, 12.8);
+        assert_eq!(beside(&[streamer], &[face(32.2, 43.8, 6.0, 10.6), again]), 10.6);
+        assert_eq!(beside(&[streamer], &[again]), 0.0);
+        assert_eq!(beside(&[face(43.0, 30.0, 10.0, 6.0)], &[streamer]), 6.0, "the streamer found only up close");
+        assert_eq!(beside(&[streamer], &[face(90.0, 90.0, 5.0, 9.0)]), 9.0, "a face further into the corner takes no one's place");
     }
 
     #[test]
