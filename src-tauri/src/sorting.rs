@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::history;
+use crate::{history, type_edits};
 
 /// Raised when the wording or the rules change enough that every image should be asked again.
 pub const VERSION: u32 = 1;
@@ -49,11 +49,19 @@ fn failed(error: impl std::fmt::Display) -> String {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Type {
+    /// What it was first called: the stored answers and the rules here go by it (see `type_edits`).
+    #[serde(default)]
+    pub key: String,
+    /// What it is called now: in labels, in viewers and for the model.
     #[serde(default)]
     pub name: String,
     pub covers: String,
     /// What a topic says for an image of this type.
     pub topic: String,
+    /// Keys of the types it was split off. What fits both belongs here: without that said, the model gave
+    /// half of the Battlefield pictures to either (2026-12-25).
+    #[serde(default)]
+    pub before: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -82,24 +90,32 @@ pub fn open(root: &Path) -> Result<Connection, String> {
     .map_err(failed)?;
     if db.query_row("SELECT NOT EXISTS (SELECT 1 FROM types)", [], |row| row.get(0)).map_err(failed)? {
         for (at, kind) in first_types().into_iter().enumerate() {
-            db.execute("INSERT INTO types VALUES (?1, ?2, ?3, ?4)", params![kind.name, kind.covers, kind.topic, at as i64]).map_err(failed)?;
+            db.execute(
+                "INSERT INTO types (name, covers, topic, place_in_list) VALUES (?1, ?2, ?3, ?4)",
+                params![kind.name, kind.covers, kind.topic, at as i64],
+            )
+            .map_err(failed)?;
         }
     }
+    type_edits::prepare(&db)?;
     Ok(db)
 }
 
 /// The list this app starts a library with, in its order (`serde_json` would sort it).
 fn first_types() -> Vec<Type> {
     let all: HashMap<String, Type> = serde_json::from_str(FIRST_TYPES).expect("sort_types.json");
-    let mut types: Vec<Type> = all.into_iter().map(|(name, kind)| Type { name, ..kind }).collect();
+    let mut types: Vec<Type> = all.into_iter().map(|(name, kind)| Type { key: name.clone(), name, ..kind }).collect();
     types.sort_by_key(|kind| FIRST_TYPES.find(&format!("\"{}\"", kind.name)));
     types
 }
 
 pub fn types(db: &Connection) -> Result<Vec<Type>, String> {
-    let mut statement = db.prepare("SELECT name, covers, topic FROM types ORDER BY place_in_list, name").map_err(failed)?;
+    let mut statement = db.prepare("SELECT key, name, covers, topic, goes_before FROM types ORDER BY place_in_list, name").map_err(failed)?;
     let rows = statement
-        .query_map([], |row| Ok(Type { name: row.get(0)?, covers: row.get(1)?, topic: row.get(2)? }))
+        .query_map([], |row| {
+            let before = row.get::<_, Option<String>>(4)?.and_then(|list| serde_json::from_str(&list).ok()).unwrap_or_default();
+            Ok(Type { key: row.get(0)?, name: row.get(1)?, covers: row.get(2)?, topic: row.get(3)?, before })
+        })
         .map_err(failed)?;
     rows.collect::<Result<_, _>>().map_err(failed)
 }
@@ -141,7 +157,7 @@ fn topic_names(db: &Connection) -> Result<HashMap<String, String>, String> {
 }
 
 /// Saves answers, copying each one they replace into the history first.
-fn save(db: &mut Connection, model: &str, answers: &[(String, Sorted)]) -> Result<(), String> {
+pub fn save(db: &mut Connection, model: &str, answers: &[(String, Sorted)]) -> Result<(), String> {
     let at = crate::now_iso();
     let transaction = db.transaction().map_err(failed)?;
     for (hash, answer) in answers {
@@ -279,16 +295,15 @@ fn current_name(topic: &str, names: &HashMap<String, String>) -> String {
 
 /// Lets `from` go by the name `into` everywhere, from now on and in what is already sorted. An empty `into`
 /// drops the topic; `into` = `from` takes a merge back. The answers themselves are never rewritten.
-pub fn merge_topic(root: &Path, from: &str, into: &str) -> Result<(), String> {
+pub fn rename_topic(db: &Connection, from: &str, into: &str) -> Result<(), String> {
     let (from, into) = (from.trim().to_lowercase(), into.trim().to_lowercase());
     if from.is_empty() {
         return Err("Which topic?".to_string());
     }
-    let db = open(root)?;
     if from == into {
         return db.execute("DELETE FROM topic_names WHERE name = ?1", [from]).map(|_| ()).map_err(failed);
     }
-    if !into.is_empty() && current_name(&into, &topic_names(&db)?) == from {
+    if !into.is_empty() && current_name(&into, &topic_names(db)?) == from {
         return Err(format!("\"{into}\" already goes by \"{from}\"."));
     }
     db.execute("INSERT OR REPLACE INTO topic_names VALUES (?1, ?2)", params![from, into]).map(|_| ()).map_err(failed)
@@ -340,8 +355,20 @@ fn share_by_video(answers: &mut HashMap<String, Sorted>, video_of: &HashMap<Stri
 // Asking
 // -------------------------------------------------------------------------------------------
 
-fn instructions(types: &[Type]) -> String {
-    let list: Vec<String> = types.iter().map(|kind| format!(" - {}: {}. Topic: {}", kind.name, kind.covers, kind.topic)).collect();
+pub fn instructions(types: &[Type]) -> String {
+    let split_off = |kind: &Type| -> Vec<&str> { types.iter().filter(|other| kind.before.contains(&other.key)).map(|other| other.name.as_str()).collect() };
+    let list: Vec<String> = types
+        .iter()
+        .map(|kind| {
+            let better: Vec<&str> = types.iter().filter(|other| other.before.contains(&kind.key)).map(|other| other.name.as_str()).collect();
+            let not_here = if better.is_empty() { String::new() } else { format!(". Never for what fits {}: use that instead", better.join(" or ")) };
+            let first = match split_off(kind).as_slice() {
+                [] => String::new(),
+                names => format!(". Whatever fits here goes here, not under {}", names.join(" or ")),
+            };
+            format!(" - {}: {}{first}{not_here}. Topic: {}", kind.name, kind.covers, kind.topic)
+        })
+        .collect();
     PROMPT.replace("\r\n", "\n").trim().replace("@types@", &list.join("\n"))
 }
 
@@ -390,7 +417,8 @@ fn ask(agent: &ureq::Agent, server: &Server, instructions: &str, types: &[Type],
     )?;
     let answer: Answer = serde_json::from_str(&content).map_err(failed)?;
     let mut found: Vec<Option<Sorted>> = vec![None; items.len()];
-    for item in answer.items {
+    for mut item in answer.items {
+        item.answer.kind = types.iter().find(|kind| kind.name == item.answer.kind).map_or(type_edits::UNSORTED, |kind| &kind.key).to_string();
         if item.n >= 1 && item.n <= items.len() && !item.answer.title.trim().is_empty() {
             found[item.n - 1] = Some(item.answer);
         }
@@ -434,6 +462,166 @@ fn sources(root: &Path, db: &Connection, wanted: &HashMap<String, u64>) -> Resul
     Ok((sources, waiting))
 }
 
+/// What a question about one image says: what it was given before, then its description.
+fn question(before: Option<&Sorted>, source: &Source) -> String {
+    let known = before.map_or_else(String::new, |answer| {
+        let topic = if answer.topic.is_empty() { "-" } else { &answer.topic };
+        format!("Title: {}. Topic: {topic}. ", answer.title)
+    });
+    format!("{known}{}", source.text)
+}
+
+/// The images among `hashes` that have a description, each with the question about it.
+pub fn questions(root: &Path, db: &Connection, hashes: &[String]) -> Result<Vec<(String, String)>, String> {
+    let wanted = hashes.iter().map(|hash| (hash.clone(), 0)).collect();
+    let (sources, _) = sources(root, db, &wanted)?;
+    let answers = all_sorted(db)?;
+    Ok(hashes.iter().filter_map(|hash| Some((hash.clone(), question(answers.get(hash), sources.get(hash)?)))).collect())
+}
+
+/// Asks of each image whether it belongs in one type. A narrow question: shown the whole list of types again,
+/// the model left half of the Battlefield pictures in "Gaming", which fits them as well (2026-12-25).
+fn fits(agent: &ureq::Agent, server: &Server, kind: &Type, items: &[(String, String)]) -> Result<Vec<(String, bool)>, String> {
+    #[derive(Deserialize)]
+    struct Item {
+        n: usize,
+        fits: bool,
+    }
+    #[derive(Deserialize)]
+    struct Answer {
+        items: Vec<Item>,
+    }
+    let instructions = format!(
+        "Each numbered item describes one screenshot: its title, its topic, the window title and a description. Someone is making a \
+         new group for their screenshots and wants every one in it that belongs there.\n\nThe group \"{}\": {}.\n\n\
+         For each item say whether it belongs in the group (fits: true or false). It is true whenever the screenshot mainly shows \
+         something the group is for, also when it would fit elsewhere as well. Go by what you know about the names in the title and \
+         topic. False when it is about something else, or only mentions it in passing.",
+        kind.name, kind.covers
+    );
+    let count = items.len();
+    let format = format!(
+        r#"{{"type":"json_schema","json_schema":{{"name":"fits","strict":true,"schema":{{"type":"object","properties":{{"items":{{"type":"array","minItems":{count},"maxItems":{count},"items":{{"type":"object","properties":{{"n":{{"type":"integer"}},"fits":{{"type":"boolean"}}}},"required":["n","fits"],"additionalProperties":false}}}}}},"required":["items"],"additionalProperties":false}}}}}}"#
+    );
+    let asked: Vec<String> = items.iter().enumerate().map(|(at, (_, text))| format!("{}. {text}", at + 1)).collect();
+    let content = crate::vision::chat_json(
+        agent,
+        &server.endpoint,
+        &server.model,
+        server.api_key.as_deref(),
+        &instructions,
+        &asked.join("\n\n"),
+        &format,
+        20 * count as u32 + 100,
+    )?;
+    let answer: Answer = serde_json::from_str(&content).map_err(failed)?;
+    let found: HashMap<usize, bool> = answer.items.into_iter().map(|item| (item.n, item.fits)).collect();
+    Ok(items.iter().enumerate().filter_map(|(at, (hash, _))| Some((hash.clone(), *found.get(&(at + 1))?))).collect())
+}
+
+/// Asks about all of them, four requests at a time, and hands over each answer as it comes.
+pub fn ask_whether(
+    server: &Server,
+    kind: &Type,
+    items: &[(String, String)],
+    cancelled: &(dyn Fn() -> bool + Sync),
+    answered: &(dyn Fn(&[(String, bool)]) -> Result<(), String> + Sync),
+) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    if let Some(held) = crate::llm_brake::held() {
+        if let crate::llm_brake::Waited::Held(held) = crate::llm_brake::wait_out(held, &|| cancelled(), &|_| {}) {
+            return Err(held.message);
+        }
+    }
+    let agent = crate::vision::build_agent();
+    crate::vision::warm_model(&agent, &server.endpoint, &server.model, server.api_key.as_deref())?;
+    let batches: Vec<&[(String, String)]> = items.chunks(BATCH).collect();
+    let next = AtomicUsize::new(0);
+    let trouble: Mutex<Option<String>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS {
+            scope.spawn(|| {
+                while !cancelled() && trouble.lock().is_ok_and(|trouble| trouble.is_none()) {
+                    if let Some(held) = crate::llm_brake::held() {
+                        if let crate::llm_brake::Waited::Held(held) = crate::llm_brake::wait_out(held, &|| cancelled(), &|_| {}) {
+                            if let Ok(mut trouble) = trouble.lock() {
+                                *trouble = Some(held.message);
+                            }
+                            return;
+                        }
+                    }
+                    let Some(batch) = batches.get(next.fetch_add(1, Ordering::SeqCst)) else { return };
+                    let answer = fits(&agent, server, kind, batch).or_else(|_| {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        fits(&agent, server, kind, batch)
+                    });
+                    if let Err(error) = answer.and_then(|answers| answered(&answers)) {
+                        if let Ok(mut trouble) = trouble.lock() {
+                            *trouble = Some(error);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    trouble.into_inner().map_err(failed)?.map_or(Ok(()), Err)
+}
+
+/// Goes through the images that wait for a new type: each moves there or keeps the answer it had. Returns how
+/// many were asked about.
+fn ask_again(
+    db: &Mutex<Connection>,
+    server: &Server,
+    types: &[Type],
+    sources: &HashMap<String, Source>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    progress: &(dyn Fn(usize) + Sync),
+) -> Result<usize, String> {
+    let locked = || db.lock().map_err(failed);
+    let (waiting, before) = {
+        let db = locked()?;
+        (type_edits::waiting(&db)?, all_sorted(&db)?)
+    };
+    let done = AtomicUsize::new(0);
+    for (edit, key, hashes) in waiting {
+        let kind = types.iter().find(|kind| kind.key == key);
+        let (ask, skip): (Vec<String>, Vec<String>) =
+            hashes.into_iter().partition(|hash| kind.is_some() && sources.contains_key(hash) && before.get(hash).is_some_and(|answer| answer.kind != key));
+        type_edits::answered(&mut *locked()?, edit, &skip)?;
+        let Some(kind) = kind else { continue };
+        let items: Vec<(String, String)> = ask.into_iter().map(|hash| (question(before.get(&hash), &sources[&hash]), hash)).map(|(text, hash)| (hash, text)).collect();
+        ask_whether(server, kind, &items, cancelled, &|answers| {
+            let mut db = locked()?;
+            let moving: Vec<(String, Sorted)> = answers
+                .iter()
+                .filter(|(_, fits)| *fits)
+                .map(|(hash, _)| (hash.clone(), Sorted { kind: key.clone(), ..before[hash].clone() }))
+                .collect();
+            for (hash, _) in &moving {
+                type_edits::remember(&db, edit, hash, &before[hash])?;
+            }
+            save(&mut db, &server.model, &moving)?;
+            type_edits::answered(&mut db, edit, &answers.iter().map(|(hash, _)| hash.clone()).collect::<Vec<_>>())?;
+            drop(db);
+            progress(done.fetch_add(answers.len(), Ordering::SeqCst) + answers.len());
+            Ok(())
+        })?;
+    }
+    Ok(done.into_inner())
+}
+
+/// How many images `run` would sort. Cheap: no text is read.
+pub fn waiting(root: &Path, wanted: &HashMap<String, u64>) -> Result<usize, String> {
+    let db = open(root)?;
+    let mut statement = db.prepare("SELECT hash FROM sorted WHERE version >= ?1").map_err(failed)?;
+    let rows = statement.query_map([VERSION], |row| row.get(0)).map_err(failed)?;
+    let done: HashSet<String> = rows.collect::<Result<_, _>>().map_err(failed)?;
+    let again: HashSet<String> = type_edits::waiting(&db)?.into_iter().flat_map(|(_, _, hashes)| hashes).collect();
+    Ok(crate::records::described(root).iter().filter(|(hash, _)| wanted.contains_key(hash) && (!done.contains(hash) || again.contains(hash))).count())
+}
+
 /// Sorts what is waiting, `limit` images at most (0 = all). Each request is saved as it comes back, so a run
 /// that is stopped goes on where it was.
 pub fn run(
@@ -452,17 +640,28 @@ pub fn run(
     let names = topic_names(&db)?;
     let countries: HashSet<String> = crate::geo::country_names().map(plain).collect();
     let (sources, mut waiting) = sources(root, &db, wanted)?;
-    let mut outcome = Outcome { waiting: waiting.len(), ..Outcome::default() };
+    let again: usize = type_edits::waiting(&db)?.iter().map(|(_, _, hashes)| hashes.len()).sum();
+    let mut outcome = Outcome { waiting: again + waiting.len(), ..Outcome::default() };
     if limit > 0 {
         waiting.truncate(limit);
     }
-    if waiting.is_empty() {
+    // Somebody has just made a type for these and wants to see it.
+    let db = Mutex::new(db);
+    if again > 0 {
+        let total = again + waiting.len();
+        outcome.sorted = ask_again(&db, server, &types, &sources, cancelled, &|done| progress(done, total))?;
+    }
+    if waiting.is_empty() || cancelled() {
+        outcome.stopped = cancelled().then(|| "Stopped.".to_string());
         return Ok(outcome);
     }
+    let db = db.into_inner().map_err(failed)?;
+    let again = outcome.sorted;
     let mut topics = Topics::default();
     for (hash, answer) in all_sorted(&db)? {
-        if let (false, Some(source)) = (answer.topic.is_empty(), sources.get(&hash)) {
-            topics.add(&answer.topic, source);
+        let topic = current_name(&answer.topic, &names);
+        if let (false, Some(source)) = (topic.is_empty(), sources.get(&hash)) {
+            topics.add(&topic, source);
         }
     }
     for (hash, topic) in begin_with {
@@ -534,7 +733,7 @@ pub fn run(
                             }
                         }
                         let so_far = sorted.fetch_add(answers.len(), Ordering::SeqCst) + answers.len();
-                        progress(so_far + lost.load(Ordering::SeqCst), waiting.len());
+                        progress(again + so_far + lost.load(Ordering::SeqCst), again + waiting.len());
                     }
                     Err(error) => {
                         if let Ok(mut reason) = stopped.lock() {
@@ -545,10 +744,10 @@ pub fn run(
             });
         }
     });
-    outcome.sorted = sorted.load(Ordering::SeqCst);
+    outcome.sorted += sorted.load(Ordering::SeqCst);
     outcome.failed = lost.load(Ordering::SeqCst);
     outcome.stopped = stopped.into_inner().ok().flatten().or_else(|| cancelled().then(|| "Stopped.".to_string()));
-    note.finish(outcome.sorted);
+    note.finish(outcome.sorted - again);
     Ok(outcome)
 }
 
@@ -575,6 +774,8 @@ fn tells_of_streamer(description: &str) -> bool {
 const INSET_FACE: std::ops::Range<f64> = 5.0..25.0;
 
 const KPOP: &str = "K-pop";
+/// What decided the type of an image that only the older categories say something about.
+const EARLIER: &str = "earlier sorting";
 
 /// What the text alone cannot know. `filed` is the image's category in the old list and what decided it.
 /// Returns whether the type is the user's own word.
@@ -609,9 +810,13 @@ pub struct Settled {
     /// Images with a streamer in a small frame. The streamer is not what the picture shows, so they do not count
     /// as a person in focus there; they have a switch of their own.
     pub streamers: HashSet<String>,
+    /// Images no answer covers yet whose older category says what type they are, and whether it was a person
+    /// who filed them there.
+    pub earlier: Vec<(String, String, bool)>,
 }
 
-/// The answers as they would be used: a video's frames share one topic, and streamers are told apart.
+/// The answers as they would be used: a video's frames share one topic, streamers are told apart, and every
+/// type has the name it goes by now.
 pub fn settled(root: &Path) -> Result<Settled, String> {
     let db = open(root)?;
     let mut answers = all_sorted(&db)?;
@@ -651,7 +856,34 @@ pub fn settled(root: &Path) -> Result<Settled, String> {
     }
     share_by_video(&mut answers, &video_of);
     streamers.retain(|hash| answers.contains_key(hash));
-    Ok(Settled { answers, typed_by_hand, streamers })
+    let merged = type_edits::merged(&db)?;
+    let shown: HashMap<String, String> = types(&db)?.into_iter().map(|kind| (kind.key, kind.name)).collect();
+    let name_of = |key: &str| {
+        let key = current_name(key, &merged);
+        let key = if shown.contains_key(&key) { key } else { type_edits::UNSORTED.to_string() };
+        let name = shown.get(&key).unwrap_or(&key).clone();
+        (key, name)
+    };
+    for answer in answers.values_mut() {
+        let (key, name) = name_of(&answer.kind);
+        if repeats(&key, &answer.topic) || plain(&name) == plain(&answer.topic) {
+            answer.topic.clear();
+        }
+        answer.kind = name;
+    }
+    let earlier = filed
+        .iter()
+        .filter(|(hash, _)| !answers.contains_key(*hash))
+        .filter_map(|(hash, (category, by))| {
+            let key = match category.as_str() {
+                KPOP => KPOP,
+                crate::mosaic::MOSAIC_CATEGORY => "Video Feeds",
+                _ => return None,
+            };
+            Some((hash.clone(), name_of(key).1, by == history::BY_HAND))
+        })
+        .collect();
+    Ok(Settled { answers, typed_by_hand, streamers, earlier })
 }
 
 fn face_heights(db: &Connection) -> Result<HashMap<String, f64>, String> {
@@ -675,6 +907,9 @@ pub struct Overview {
     /// What part people play → the images.
     pub people: BTreeMap<String, Vec<String>>,
     pub streamers: Vec<String>,
+    /// The list of types as it is, for changing it, and the changes made to it.
+    pub list: Vec<Type>,
+    pub edits: Vec<type_edits::Made>,
 }
 
 pub fn overview(root: &Path, wanted: &HashMap<String, u64>) -> Result<Overview, String> {
@@ -711,6 +946,8 @@ pub fn overview(root: &Path, wanted: &HashMap<String, u64>) -> Result<Overview, 
         with_place,
         people,
         streamers: streamers.into_iter().filter(|hash| wanted.contains_key(hash)).collect(),
+        list: self::types(&db)?,
+        edits: type_edits::made(&db)?,
     })
 }
 
@@ -721,7 +958,7 @@ pub fn in_use(db: &Connection) -> bool {
 /// Puts the answers in force as labels (or, once they are, brings the labels up to date). A label set by hand
 /// stays as it is.
 pub fn use_answers(root: &Path) -> Result<usize, String> {
-    let Settled { answers, typed_by_hand, streamers } = settled(root)?;
+    let Settled { answers, typed_by_hand, streamers, earlier } = settled(root)?;
     let mut db = open(root)?;
     let mut changed = 0;
     for field in FIELDS {
@@ -741,7 +978,10 @@ pub fn use_answers(root: &Path) -> Result<usize, String> {
             let by = if field == "type" && typed_by_hand.contains(hash) { history::BY_HAND } else { "sort" };
             (hash.as_str(), ((!value.is_empty()).then(|| value.clone()), Some(by.to_string())), None)
         });
-        changed += history::note(&mut db, field, "sort", labels)?;
+        let filed = earlier.iter().filter(|(hash, ..)| field == "type" && !by_hand.contains(hash)).map(|(hash, kind, by_hand)| {
+            (hash.as_str(), (Some(kind.clone()), Some(if *by_hand { history::BY_HAND } else { EARLIER }.to_string())), None)
+        });
+        changed += history::note(&mut db, field, "sort", labels.chain(filed))?;
     }
     let labels = answers.keys().map(|hash| {
         let value = if streamers.contains(hash) { "yes" } else { "no" };
@@ -873,13 +1113,13 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         save(&mut open(&root).unwrap(), "m", &[("a".to_string(), answer("Software & Coding", "aikodaas"))]).unwrap();
         let topic = || settled(&root).unwrap().answers["a"].topic.clone();
-        merge_topic(&root, "aikodaas", "My apps").unwrap();
-        merge_topic(&root, "my apps", "own apps").unwrap();
+        rename_topic(&open(&root).unwrap(), "aikodaas", "My apps").unwrap();
+        rename_topic(&open(&root).unwrap(), "my apps", "own apps").unwrap();
         assert_eq!(topic(), "own apps");
-        assert!(merge_topic(&root, "own apps", "aikodaas").is_err(), "no going round in circles");
-        merge_topic(&root, "aikodaas", "aikodaas").unwrap();
+        assert!(rename_topic(&open(&root).unwrap(), "own apps", "aikodaas").is_err(), "no going round in circles");
+        rename_topic(&open(&root).unwrap(), "aikodaas", "aikodaas").unwrap();
         assert_eq!(topic(), "aikodaas");
-        merge_topic(&root, "aikodaas", "").unwrap();
+        rename_topic(&open(&root).unwrap(), "aikodaas", "").unwrap();
         assert_eq!(topic(), "");
         let _ = std::fs::remove_dir_all(&root);
     }

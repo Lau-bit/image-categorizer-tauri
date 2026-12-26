@@ -8,6 +8,7 @@
     <script src="api.js" defer></script>
     <script src="renderer.js" defer></script>
     <script src="viewer.js" defer></script>
+    <script src="types.js" defer></script>
   </head>
   <body>
     <!-- The window is undecorated (tauri.conf.json), so this strip IS the title bar: it supplies the
@@ -112,11 +113,26 @@
           <span class="count-pill" id="automation-count">0</span>
         </button>
 
-        <div class="section-title">
-          <span>Categories</span>
-          <button class="icon-button" id="add-category-button" type="button" title="Add category">+</button>
+        <!-- What images are sorted by (types.js). Hidden in a library that is not sorted by type yet. -->
+        <div class="label-lists hidden" id="label-lists">
+          <div class="section-title">
+            <span>Types</span>
+            <button class="icon-button" id="edit-types-button" type="button" aria-label="Change types and topics">✎</button>
+          </div>
+          <div class="category-list" id="type-list"></div>
+          <div class="section-title"><span>NSFW level</span></div>
+          <div class="category-list" id="level-list"></div>
+          <div class="section-title" id="mark-title"><span>Marks</span></div>
+          <div class="category-list" id="mark-list"></div>
         </div>
-        <div class="category-list" id="category-list"></div>
+
+        <details class="older-categories" id="older-categories" open>
+          <summary class="section-title">
+            <span id="older-categories-title">Categories</span>
+            <button class="icon-button" id="add-category-button" type="button" title="Add category">+</button>
+          </summary>
+          <div class="category-list" id="category-list"></div>
+        </details>
 
         <div class="section-title">
           <span>Source Folders</span>
@@ -549,7 +565,7 @@
               <div id="pipe-rating"></div>
             </div>
             <div class="pipe-card pipe-card-wide" id="pipe-sorting-card">
-              <h2>New sorting</h2>
+              <h2>Types and topics</h2>
               <div id="pipe-sorting"></div>
             </div>
             <div class="pipe-card pipe-card-wide" id="pipe-history-card">
@@ -775,6 +791,14 @@
           <button class="button" value="default" type="submit">Rename</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog class="dialog types-dialog" id="types-dialog">
+      <div class="types-title">
+        <h2>Types and topics</h2>
+        <button class="button secondary compact" id="types-close" type="button">Done</button>
+      </div>
+      <div class="types-body" id="types-body"></div>
     </dialog>
 
     <dialog class="dialog" id="import-dialog">

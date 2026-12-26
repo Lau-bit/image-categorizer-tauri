@@ -86,7 +86,7 @@ pub struct RunState {
     pub started_ms: u64,
     pub heartbeat_ms: u64,
     /// Machine-readable stage: `starting`, `scanning`, `explicit`, `text`, `ocr`, `gpu-wait`,
-    /// `vision`, `finishing`.
+    /// `vision`, `sorting`, `finishing`.
     pub phase: String,
     /// One human line for the banner, e.g. "Describing images".
     pub label: String,

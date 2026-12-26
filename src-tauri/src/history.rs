@@ -103,6 +103,7 @@ pub fn open(root: &Path) -> Result<Connection, String> {
                 file TEXT PRIMARY KEY, kind TEXT NOT NULL, first_at TEXT NOT NULL, last_at TEXT NOT NULL,
                 items INTEGER NOT NULL, bytes INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS files (hash TEXT PRIMARY KEY, path TEXT NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;",
         )
         .map_err(failed)?;
@@ -218,7 +219,94 @@ pub fn note<'a>(
     Ok(changed)
 }
 
-fn labels_changed(db: &Connection) -> Result<(), String> {
+/// Writes down where each image is, for the viewers: they list a picture that is new to the library by it. No
+/// label, so no history.
+pub fn note_paths<'a>(db: &mut Connection, paths: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<usize, String> {
+    let known: HashMap<String, String> = {
+        let mut statement = db.prepare("SELECT hash, path FROM files").map_err(failed)?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(failed)?;
+        rows.collect::<Result<_, _>>().map_err(failed)?
+    };
+    let transaction = db.transaction().map_err(failed)?;
+    let mut changed = 0;
+    for (hash, path) in paths {
+        if !path.is_empty() && known.get(hash).map(String::as_str) != Some(path) {
+            transaction.execute("INSERT OR REPLACE INTO files VALUES (?1, ?2)", params![hash, path]).map_err(failed)?;
+            changed += 1;
+        }
+    }
+    transaction.commit().map_err(failed)?;
+    Ok(changed)
+}
+
+/// What decided a label that a person set in one of the apps. Nothing but another such choice changes it.
+pub const BY_PERSON: &str = "hand";
+
+/// The labels in force that the app lists images by.
+#[derive(Debug, Clone, Default)]
+pub struct InForce {
+    pub kind: Option<String>,
+    pub level: Option<String>,
+    pub title: Option<String>,
+}
+
+pub fn in_force(root: &Path) -> Result<HashMap<String, InForce>, String> {
+    let db = open(root)?;
+    let mut statement =
+        db.prepare("SELECT hash, field, value FROM labels WHERE field IN ('type', 'level', 'title') AND value IS NOT NULL").map_err(failed)?;
+    let mut rows = statement.query([]).map_err(failed)?;
+    let mut labels: HashMap<String, InForce> = HashMap::new();
+    while let Some(row) = rows.next().map_err(failed)? {
+        let label = labels.entry(row.get(0).map_err(failed)?).or_default();
+        let value = Some(row.get(2).map_err(failed)?);
+        match row.get_ref(1).map_err(failed)?.as_str().map_err(failed)? {
+            "type" => label.kind = value,
+            "level" => label.level = value,
+            _ => label.title = value,
+        }
+    }
+    Ok(labels)
+}
+
+/// Sets a label by a person's hand on these images. Returns how many changed.
+pub fn set_by_person(db: &mut Connection, field: &str, value: &str, hashes: &[String]) -> Result<usize, String> {
+    let at = crate::now_iso();
+    let transaction = db.transaction().map_err(failed)?;
+    let mut changed = 0;
+    for hash in hashes {
+        let before: Option<Label> = transaction
+            .query_row("SELECT value, decided_by FROM labels WHERE hash = ?1 AND field = ?2", params![hash, field], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(failed)?;
+        let (old, old_by) = before.unwrap_or_default();
+        if old.as_deref() == Some(value) && old_by.as_deref() == Some(BY_PERSON) {
+            continue;
+        }
+        transaction
+            .execute(
+                "INSERT INTO labels VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(hash, field) DO UPDATE SET
+                    value = excluded.value, decided_by = excluded.decided_by, at = excluded.at",
+                params![hash, field, value, BY_PERSON, at],
+            )
+            .map_err(failed)?;
+        transaction
+            .execute(
+                "INSERT INTO changes (at, source, hash, field, old, old_by, new, new_by) VALUES (?1, 'image-categorizer', ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![at, hash, field, old, old_by, value, BY_PERSON],
+            )
+            .map_err(failed)?;
+        transaction.execute("DELETE FROM held WHERE hash = ?1 AND field = ?2", params![hash, field]).map_err(failed)?;
+        changed += 1;
+    }
+    if changed > 0 {
+        labels_changed(&transaction)?;
+    }
+    transaction.commit().map_err(failed)?;
+    Ok(changed)
+}
+
+/// Tells the viewers that something about the labels changed.
+pub fn labels_changed(db: &Connection) -> Result<(), String> {
     db.execute(
         "INSERT INTO meta VALUES (?1, '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
         [LABELS_VERSION],

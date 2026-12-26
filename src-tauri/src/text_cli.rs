@@ -122,13 +122,19 @@ EXAMPLES
   icat sort -k 100                          title, type, topic, place and people from the stored text
   icat sort --status                        what sorting has come to so far; --use puts it in force
   icat sort --merge "old topic=new topic"   one topic by one name, everywhere; can be taken back
+  icat types                                the list of types and the changes made to it
+  icat types --rename "Maps=Maps & Globes"  also --merge "Maps=Places & Nature"; --undo takes the last change back
+  icat types --add "Shooters" --covers "a first-person shooter" --from "Gaming" --try
+                                            what a new type would take; without --try it is added, and
+                                            `icat sort` then moves the images
   icat faces                                measure the biggest face in every image (processor only)
 "#;
 
 /// Entry point for the `icat` binary. Returns the process exit code.
 pub fn run() -> i32 {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" || argv[0] == "help" {
+    // After a command as well: `icat sort --help` must not start sorting.
+    if argv.is_empty() || argv[0] == "help" || argv.iter().any(|word| word == "--help" || word == "-h") {
         print!("{USAGE}");
         return 0;
     }
@@ -155,6 +161,7 @@ pub fn run() -> i32 {
         "folders" => cmd_folders(&args),
         "history" => cmd_history(&args),
         "sort" => cmd_sort(&args),
+        "types" => cmd_types(&args),
         "faces" => cmd_faces(&args),
         other => Err(format!("unknown command `{other}`. Run `icat --help`.")),
     };
@@ -179,7 +186,7 @@ pub fn run() -> i32 {
 /// Anything not named here keeps the old heuristic, so an unknown flag still behaves sensibly.
 const SWITCHES: &[&str] = &[
     "json", "raw", "no-build", "all", "dupes", "full", "force", "group", "hashes", "vocabulary",
-    "all-categories", "help", "apply", "allow-milder", "newest", "status", "use",
+    "all-categories", "help", "apply", "allow-milder", "newest", "status", "use", "undo", "try",
 ];
 
 struct Args {
@@ -1488,12 +1495,14 @@ fn cmd_sort(args: &Args) -> Result<(), String> {
     let root = resolve_root(args)?;
     let images = crate::images_by_age(&crate::load_library_config(&root));
     if args.is_set("use") {
+        // Text amount, levels, marks and where each image is come from the library's own file.
+        crate::note_history(&root, &crate::load_library_config(&root))?;
         println!("{} labels changed.", crate::sorting::use_answers(&root)?);
         return Ok(());
     }
     if let Some(merge) = args.flag("merge") {
         let (from, into) = merge.split_once('=').ok_or("--merge \"old topic=new topic\" (nothing after = drops it, the same name takes a merge back)")?;
-        crate::sorting::merge_topic(&root, from, into)?;
+        crate::type_edits::apply(&root, &crate::type_edits::Edit::Topic { name: from.trim().to_string(), becomes: into.trim().to_string() })?;
         println!("{} -> {}", from.trim(), into.trim());
         return Ok(());
     }
@@ -1522,6 +1531,52 @@ fn cmd_sort(args: &Args) -> Result<(), String> {
     let outcome = crate::sorting::run(&root, &images, &server, args.number("limit", 0)?, &begin_with, &|| false, &reporter("sorted"))?;
     println!("{} sorted, {} without an answer, {} were waiting.", outcome.sorted, outcome.failed, outcome.waiting);
     outcome.stopped.map_or(Ok(()), Err)
+}
+
+/// `icat types`: the list of types, and changing it.
+fn cmd_types(args: &Args) -> Result<(), String> {
+    use crate::type_edits::{self, Edit};
+    let root = resolve_root(args)?;
+    let types = crate::sorting::types(&crate::sorting::open(&root)?)?;
+    let key = |name: &str| {
+        let wanted = name.trim().to_lowercase();
+        types.iter().find(|kind| kind.name.to_lowercase() == wanted).map(|kind| kind.key.clone()).ok_or(format!("There is no type \"{}\".", name.trim()))
+    };
+    let two = |text: &str| text.split_once('=').map(|(a, b)| (a.trim().to_string(), b.trim().to_string())).ok_or(format!("\"{text}\": write it as \"old=new\"."));
+    let edit = if let Some(rename) = args.flag("rename") {
+        let (old, name) = two(rename)?;
+        Edit::Rename { key: key(&old)?, name, covers: args.flag("covers").unwrap_or_default().to_string() }
+    } else if let Some(merge) = args.flag("merge") {
+        let (old, into) = two(merge)?;
+        Edit::Merge { key: key(&old)?, into: key(&into)? }
+    } else if let Some(name) = args.flag("add") {
+        let from = args.flag("from").unwrap_or_default().split(',').filter(|name| !name.trim().is_empty()).map(key).collect::<Result<Vec<_>, _>>()?;
+        let (covers, topic) = (args.flag("covers").unwrap_or_default(), args.flag("topic").unwrap_or_default());
+        if args.is_set("try") {
+            let settings = load_cli_settings();
+            apply_idle_ttl(&settings);
+            let server = crate::sorting::Server { endpoint: vision_endpoint(&settings), model: vision_model(&settings), api_key: vision_api_key(&settings) };
+            let tried = type_edits::try_type(&root, &server, name, covers, topic, &from)?;
+            let share = tried.moved.len() as f64 / tried.asked.max(1) as f64;
+            println!("{} of {} asked would move: about {:.0} of {}.", tried.moved.len(), tried.asked, share * tried.of as f64, tried.of);
+            println!("{}", tried.moved.join("\n"));
+            return Ok(());
+        }
+        Edit::Add { name: name.to_string(), covers: covers.to_string(), topic: topic.to_string(), from }
+    } else if args.is_set("undo") {
+        println!("Undone: {}", type_edits::undo(&root)?);
+        return Ok(());
+    } else {
+        for kind in &types {
+            println!("  {}: {}", kind.name, kind.covers);
+        }
+        for made in type_edits::made(&crate::sorting::open(&root)?)? {
+            println!("{}  {}{}{}", made.at, made.says, if made.undone { " (undone)" } else { "" }, if made.asking > 0 { format!(", {} images still to ask about", made.asking) } else { String::new() });
+        }
+        return Ok(());
+    };
+    println!("{}.", type_edits::apply(&root, &edit)?);
+    Ok(())
 }
 
 /// `icat faces`: how big the biggest face in each image is.

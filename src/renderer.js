@@ -940,7 +940,10 @@ function visibleImages() {
 
   let images = imagesInIncludedSourceFolders(library.images);
   if (state.currentView === 'unclassified') {
-    images = images.filter(image => !image.category);
+    images = images.filter(image => !(imageTypes.inUse() ? image.type : image.category));
+  } else if (state.currentView === 'label') {
+    const { field, value } = state.currentLabel;
+    images = images.filter(image => image[field] === value);
   } else if (state.currentView === 'category') {
     images = images.filter(image => image.category === state.currentCategory);
   } else if (state.currentView === 'imageSet') {
@@ -1028,12 +1031,15 @@ function setCountPill(element, value) {
   element.title = count.toLocaleString();
 }
 
+const unclassifiedName = () => (imageTypes.inUse() ? 'Not sorted yet' : 'Unclassified');
+
 function renderSidebar() {
   const library = state.library;
   const includedImages = imagesInIncludedSourceFolders();
   const { counts: categoryCounts, unclassified } = categoryCountsForIncludedSources();
   const allCount = includedImages.length;
-  const unclassifiedCount = unclassified;
+  const unclassifiedCount = imageTypes.inUse() ? includedImages.filter(image => !image.type).length : unclassified;
+  els.unclassifiedTab.querySelector('.nav-label').textContent = unclassifiedName();
 
   setCountPill(els.allCount, allCount);
   setCountPill(els.unclassifiedCount, unclassifiedCount);
@@ -1129,6 +1135,8 @@ function renderSidebar() {
     }
   }
 
+  imageTypes.renderSidebar();
+
   els.sourceFolderList.innerHTML = '';
   const sourceFolders = library?.sourceFolders || [];
   if (state.loading && !library) {
@@ -1171,7 +1179,9 @@ function renderHeader() {
   } else if (state.currentView === 'all') {
     els.viewTitle.textContent = 'All Images';
   } else if (state.currentView === 'unclassified') {
-    els.viewTitle.textContent = 'Unclassified';
+    els.viewTitle.textContent = unclassifiedName();
+  } else if (state.currentView === 'label') {
+    els.viewTitle.textContent = state.currentLabel.name;
   } else if (state.currentView === 'geo') {
     els.viewTitle.textContent = 'Geo Coverage';
   } else if (state.currentView === 'text') {
@@ -1293,8 +1303,9 @@ function inNsfwFolder(relativePath) {
 function isNsfw(image) {
   if (inNsfwFolder(image.relativePath)) return true;
   const inCategory = NSFW_CATEGORIES.has((image.category || '').toLowerCase());
-  if (inCategory && image.classifiedBy === 'manual') return true;
+  if (inCategory && image.classifiedBy === 'manual' && !imageTypes.inUse()) return true;
   if (image.category === 'Guest safe') return false;
+  if (imageTypes.inUse() && image.level && !['unsure', 'not checked'].includes(image.level)) return NSFW_RATINGS.has(image.level);
   if (image.rating && image.rating !== 'unsure' && image.rating !== 'refused') {
     return NSFW_RATINGS.has(image.rating);
   }
@@ -1340,6 +1351,7 @@ function buildImageCard(image) {
   const card = document.createElement('article');
   card.className = 'image-card';
   card.classList.toggle('is-nsfw', isNsfw(image));
+  card.classList.toggle('by-type', imageTypes.inUse());
   card.dataset.hash = image.hash;
   card.dataset.path = image.path;
   card.dataset.name = image.name;
@@ -1362,7 +1374,8 @@ function buildImageCard(image) {
   `;
 
   card.querySelector('.thumb-image').src = window.categorizerAPI.getFileUrl(image.thumbnailPath || image.path);
-  card.querySelector('.file-title').textContent = image.name;
+  card.querySelector('.file-title').textContent = image.title || image.name;
+  card.querySelector('.file-title').classList.toggle('is-generated', !!image.title);
   card.querySelector('.file-title').title = image.name;
   const sorted = state.currentView === 'imageSet' && state.imageSet.sorted?.[image.hash];
   if (sorted) {
@@ -1394,9 +1407,13 @@ function buildImageCard(image) {
   summary.title = summaryLines.join('\n');
 
   const select = card.querySelector('.category-select');
-  fillCategorySelect(select, image.category);
-  select.disabled = state.analyzing;
-  select.addEventListener('change', () => assignCategory(image.hash, select.value || null));
+  if (imageTypes.inUse()) {
+    imageTypes.fillPickers(select, image);
+  } else {
+    fillCategorySelect(select, image.category);
+    select.disabled = state.analyzing;
+    select.addEventListener('change', () => assignCategory(image.hash, select.value || null));
+  }
 
   card.querySelector('.open-button').addEventListener('click', () => openImage(image.path));
   card.querySelector('.reveal-button').addEventListener('click', () => revealImage(image.path));
@@ -1730,6 +1747,7 @@ function navEntry(view, extra = {}) {
   return {
     view,
     category: extra.category ?? null,
+    label: extra.label ?? null,
     geoSetId: extra.geoSetId ?? null,
     geoSetTitle: extra.geoSetTitle ?? null,
     imageSet: extra.imageSet ?? null,
@@ -1738,7 +1756,7 @@ function navEntry(view, extra = {}) {
 }
 
 function navKey(entry) {
-  return `${entry.view}|${entry.category || ''}|${entry.geoSetId || ''}|${entry.imageSet?.title || ''}`;
+  return `${entry.view}|${entry.category || ''}|${entry.geoSetId || ''}|${entry.imageSet?.title || ''}|${entry.label ? `${entry.label.field}=${entry.label.value}` : ''}`;
 }
 
 function currentNavEntry() {
@@ -1748,7 +1766,8 @@ function currentNavEntry() {
 function navEntryLabel(entry) {
   if (!entry) return null;
   if (entry.view === 'all') return 'All Images';
-  if (entry.view === 'unclassified') return 'Unclassified';
+  if (entry.view === 'unclassified') return unclassifiedName();
+  if (entry.view === 'label') return entry.label.name;
   if (entry.view === 'geo') return 'Geo Coverage';
   if (entry.view === 'text') return 'Extracted Text';
   if (entry.view === 'automation') return 'Automation';
@@ -1891,6 +1910,7 @@ async function applyNavEntry(entry) {
     state.currentView = entry.view;
     state.currentCategory = entry.view === 'category' ? entry.category : null;
     if (entry.view === 'imageSet') state.imageSet = entry.imageSet;
+    if (entry.view === 'label') state.currentLabel = entry.label;
     if (entry.view === 'geoSet') {
       state.geoSetImages = images;
       state.geoSetTitle = entry.geoSetTitle;
@@ -3211,6 +3231,7 @@ function dialogClosers() {
     [els.categoryRenameDialog, closeCategoryRenameDialog],
     [els.moveDialog, closeMoveDialog],
     [els.importDialog, closeImportDialog],
+    [imageTypes.dialog, imageTypes.close],
     [els.settingsDialog, closeSettingsDialog],
   ];
 }
@@ -3616,13 +3637,13 @@ async function runNextInQueue() {
   }
 
   // `scope` comes only from the Analysis panel; the Analyze row always runs over the whole library.
-  const { type, force, indexedOnly, scope = null } = state.analysisQueue.shift();
+  const { type, force, indexedOnly, scope = null, sortOnly = false } = state.analysisQueue.shift();
   state.analysisRan = state.analysisRan || new Set();
   state.analysisRan.add(type);
   state.analysisRunning = type;
   const verb = force ? 'Re-analyzing' : 'Analyzing';
   const scopeNote = scope ? ` — ${scopeLabel(scope)}` : '';
-  setStatus(`${verb} (${analysisTypeLabel(type)})${scopeNote}…`);
+  setStatus(sortOnly ? 'Sorting by type and topic…' : `${verb} (${analysisTypeLabel(type)})${scopeNote}…`);
 
   try {
     if (type === 'text') {
@@ -3631,6 +3652,8 @@ async function runNextInQueue() {
       await window.categorizerAPI.extractText(state.library.root, force, !!indexedOnly, scope);
     } else if (type === 'chunk') {
       await window.categorizerAPI.buildChunkPlan(state.library.root, force, scope);
+    } else if (sortOnly) {
+      await window.categorizerAPI.sortWaiting(state.library.root);
     } else if (type === 'vision') {
       await window.categorizerAPI.analyzeVision(state.library.root, force, scope);
     } else {
@@ -3937,10 +3960,15 @@ function clearPointerDropTargets() {
 function categoryDropTargetFromPoint(x, y) {
   const element = document.elementFromPoint(x, y);
   const categoryRow = element?.closest?.('.category-row');
+  if (categoryRow?.dataset.labelField) {
+    const { labelField: field, labelValue: value } = categoryRow.dataset;
+    // Whether an image was fully checked is not something to say by hand.
+    return ['unsure', 'not checked'].includes(value) ? null : { element: categoryRow, label: { field, value } };
+  }
   if (categoryRow?.dataset.categoryName) {
     return { element: categoryRow, category: categoryRow.dataset.categoryName };
   }
-  if (element?.closest?.('#unclassified-tab')) {
+  if (!imageTypes.inUse() && element?.closest?.('#unclassified-tab')) {
     return { element: els.unclassifiedTab, category: null };
   }
   return null;
@@ -4225,7 +4253,9 @@ function onPointerDragEnd(event) {
   // The click that follows a drag belongs to the drag, not to the card under it.
   state.cardWasDragged = true;
   setTimeout(() => { state.cardWasDragged = false; }, 0);
-  if (drag.dropTarget) {
+  if (drag.dropTarget?.label) {
+    void imageTypes.setLabel([drag.hash], drag.dropTarget.label.field, drag.dropTarget.label.value);
+  } else if (drag.dropTarget) {
     assignCategory(drag.hash, drag.dropTarget.category);
   }
 }
@@ -4662,6 +4692,8 @@ function computeDashboardStats() {
     bytes: 0,
     byClassifier: { manual: 0, auto: 0, 'auto-nsfw': 0, 'auto-suggestive': 0, 'auto-mosaic': 0, 'auto-ui': 0, 'auto-kpop': 0, none: 0 },
     categories: new Map(),
+    types: new Map(),
+    unsorted: 0,
     unclassified: 0,
     done: { nsfw: 0, words: 0, extract: 0, described: 0 },
     text: { chars: 0, words: 0, measured: 0, low: 0, high: 0 },
@@ -4682,6 +4714,10 @@ function computeDashboardStats() {
     if (stats.byClassifier[classifier] === undefined) stats.byClassifier[classifier] = 0;
     stats.byClassifier[classifier] += 1;
 
+    if (imageTypes.inUse()) {
+      if (image.type) stats.types.set(image.type, (stats.types.get(image.type) || 0) + 1);
+      else stats.unsorted += 1;
+    }
     if (image.category) {
       stats.categories.set(image.category, (stats.categories.get(image.category) || 0) + 1);
       if (image.category === 'Low Text') stats.text.low += 1;
@@ -5117,16 +5153,19 @@ function renderDashboardContents(stats) {
   const container = els.dashContents;
   container.innerHTML = '';
 
-  const categories = [...stats.categories.entries()].sort((a, b) => b[1] - a[1]);
-  const max = Math.max(stats.unclassified, ...categories.map(([, count]) => count), 1);
+  const byType = imageTypes.inUse();
+  const categories = [...(byType ? stats.types : stats.categories).entries()].sort((a, b) => b[1] - a[1]);
+  const without = byType ? stats.unsorted : stats.unclassified;
+  const max = Math.max(without, ...categories.map(([, count]) => count), 1);
   for (const [name, count] of categories) {
+    const own = !byType && !BUILT_IN_CATEGORIES.has(name);
     container.append(dashBarRow(name, count, max, {
-      tone: BUILT_IN_CATEGORIES.has(name) ? '' : 'is-manual',
-      title: BUILT_IN_CATEGORIES.has(name) ? `${name} — maintained by a pass` : `${name} — your own category`,
+      tone: own ? 'is-manual' : '',
+      title: byType ? name : own ? `${name} — your own category` : `${name} — maintained by a pass`,
     }));
   }
-  if (stats.unclassified > 0) {
-    container.append(dashBarRow('Unclassified', stats.unclassified, max, { tone: 'is-muted' }));
+  if (without > 0) {
+    container.append(dashBarRow(unclassifiedName(), without, max, { tone: 'is-muted' }));
   }
 
   const avgWords = stats.text.measured ? Math.round(stats.text.words / stats.text.measured) : 0;
@@ -5387,7 +5426,7 @@ function autoRunLimitText(run) {
   if (run.phase === 'titles' && run.titleDeadlineMs > 0) {
     return `${formatAutoRunClock((run.titleDeadlineMs - Date.now()) / 1000)} left of ${run.titleLimitMinutes} min`;
   }
-  if (run.visionDeadlineMs > 0) {
+  if (run.visionDeadlineMs > 0 && run.phase !== 'sorting') {
     return `${formatAutoRunClock((run.visionDeadlineMs - Date.now()) / 1000)} left of ${run.visionLimitMinutes} min`;
   }
   return '';
@@ -5805,6 +5844,12 @@ function renderPipeSorting(sorting) {
     use.addEventListener('click', () => void useSorting());
     actions.append(use, pipeElement('span', 'pipe-note', 'The old categories stay as they are.'));
     parts.push(actions);
+  } else if (sorting.inUse) {
+    const change = pipeElement('button', 'button compact', 'Change types and topics');
+    change.type = 'button';
+    change.disabled = state.analyzing;
+    change.addEventListener('click', () => void imageTypes.open());
+    parts.push(change);
   }
   els.pipeSorting.replaceChildren(...parts);
 }
@@ -6906,6 +6951,14 @@ async function categorizeTextResults() {
   const hashes = textResultHashes();
   if (!root || !category || !hashes.length) return;
 
+  if (imageTypes.inUse()) {
+    if (!window.confirm(`Set the type of ${hashes.length} images to "${category}"?`)) return;
+    els.textCategorizeButton.disabled = true;
+    await imageTypes.setLabel(hashes, 'type', category);
+    els.textCategorizeButton.disabled = false;
+    return;
+  }
+
   // An image holds ONE category, so this overwrites whatever these were filed under — and since
   // the index only covers High Text, filing them elsewhere also drops them out of search. Both are
   // fine when meant and unpleasant when not, and there is no undo, so a whole result set is
@@ -7215,7 +7268,7 @@ function renderTextActions() {
 
   els.textActionsLabel.textContent = `${formatCount(hits.length)} results`;
 
-  const categories = (state.library?.categories || []).map(category => category.name);
+  const categories = (imageTypes.inUse() ? imageTypes.types() : state.library?.categories || []).map(category => category.name);
   const previous = els.textActionCategory.value;
   els.textActionCategory.innerHTML = '';
 
@@ -7224,7 +7277,7 @@ function renderTextActions() {
   // single click on a 200-result set would file two hundred screenshots under it.
   const placeholder = document.createElement('option');
   placeholder.value = '';
-  placeholder.textContent = 'Choose a category…';
+  placeholder.textContent = imageTypes.inUse() ? 'Choose a type…' : 'Choose a category…';
   els.textActionCategory.append(placeholder);
 
   for (const name of categories) {
@@ -7647,4 +7700,5 @@ function renderTextTopicsBar() {
   els.textTopicsProgress.textContent = line || '';
 }
 
-init();
+// Once viewer.js and types.js have run too.
+window.addEventListener('DOMContentLoaded', init);

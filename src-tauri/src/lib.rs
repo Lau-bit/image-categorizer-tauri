@@ -68,6 +68,7 @@ mod records;
 mod history;
 // Title, type, topic, place and people, worked out from the stored text.
 mod sorting;
+mod type_edits;
 // Which unrated images Describe asks about first.
 mod rating_queue;
 use records::Rating;
@@ -590,6 +591,11 @@ struct ImageView {
     vision_desc_chars: Option<u32>,
     // What the image's record says (`records::rate`), whether or not ratings decide categories yet.
     rating: Option<Rating>,
+    // The labels in force. The type and title only once sorting is in use.
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    level: Option<String>,
+    title: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -604,6 +610,8 @@ struct LibraryView {
     suggestive_score_threshold: f32,
     /// Whether content ratings decide Explicit, Nudity and Suggestive.
     ratings_in_use: bool,
+    /// The list of types, once sorting is in use; empty while the older categories are what there is.
+    types: Vec<sorting::Type>,
     source_folders: Vec<SourceFolderView>,
     categories: Vec<CategoryView>,
     unclassified_count: usize,
@@ -1055,6 +1063,7 @@ fn note_history(root: &Path, config: &LibraryConfig) -> Result<(), String> {
     }
     let mut db = history::open(root)?;
     history::begin(root, &mut db)?;
+    history::note_paths(&mut db, config.images.iter().map(|(hash, record)| (hash.as_str(), record.last_known_path.as_str())))?;
     let categories = config.images.iter().map(|(hash, record)| {
         (hash.as_str(), (record.category.clone(), record.classified_by.clone()), record.classified_at.as_deref())
     });
@@ -2052,6 +2061,7 @@ fn scan_and_reconcile_cancellable(
     let mut unclassified_count = 0usize;
     let mut image_views = Vec::with_capacity(all_images.len());
     let ratings = content_ratings(&config);
+    let (types, labels) = labels_in_force(root);
 
     for image in &all_images {
         let record = config.images.get(&image.hash).cloned().unwrap_or_default();
@@ -2084,6 +2094,9 @@ fn scan_and_reconcile_cancellable(
             video_title: record.video_title.filter(|title| !title.is_empty()),
             vision_desc_chars: record.vision_desc_chars,
             rating: ratings.get(&image.hash).map(|rated| rated.rating),
+            kind: labels.get(&image.hash).and_then(|label| label.kind.clone()),
+            level: labels.get(&image.hash).and_then(|label| label.level.clone()),
+            title: labels.get(&image.hash).and_then(|label| label.title.clone()),
         });
     }
 
@@ -2138,6 +2151,7 @@ fn scan_and_reconcile_cancellable(
         nsfw_score_threshold,
         suggestive_score_threshold: suggestive_threshold(&config),
         ratings_in_use: config.ratings_in_use,
+        types,
         source_folders: source_folder_views,
         categories,
         unclassified_count,
@@ -4087,6 +4101,92 @@ fn use_sorting(root: String) -> Result<usize, String> {
     sorting::use_answers(&root)
 }
 
+#[derive(Debug, Serialize)]
+struct LabelsView {
+    types: Vec<sorting::Type>,
+    /// Image → type, level, title.
+    labels: HashMap<String, (Option<String>, Option<String>, Option<String>)>,
+}
+
+/// The labels in force, for bringing the grid up to date without looking through the folders again.
+#[tauri::command(async)]
+fn get_labels(root: String) -> Result<LabelsView, String> {
+    let (types, labels) = labels_in_force(&root_path(&root)?);
+    Ok(LabelsView { types, labels: labels.into_iter().map(|(hash, label)| (hash, (label.kind, label.level, label.title))).collect() })
+}
+
+/// Sets the type or the NSFW level of images by hand.
+#[tauri::command(async)]
+fn set_label(root: String, hashes: Vec<String>, field: String, value: String) -> Result<usize, String> {
+    let root = root_path(&root)?;
+    let mut db = sorting::open(&root)?;
+    let known = match field.as_str() {
+        "type" => sorting::types(&db)?.iter().any(|kind| kind.name == value),
+        "level" => ["guest safe", "safe", "suggestive", "nudity", "explicit"].contains(&value.as_str()),
+        _ => false,
+    };
+    if !known {
+        return Err(format!("There is no {field} \"{value}\"."));
+    }
+    history::set_by_person(&mut db, &field, &value, &hashes)
+}
+
+/// Sorting goes by the list of types it started with, so the list stays put while it runs.
+fn nothing_is_sorting(app: &AppHandle) -> Result<(), String> {
+    if app.state::<VisionControl>().running.load(Ordering::SeqCst) || auto_run::read_live(app).is_some() {
+        return Err("Images are being described or sorted right now. Wait until that is done, or stop it.".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn edit_types(app: AppHandle, root: String, edit: type_edits::Edit) -> Result<String, String> {
+    nothing_is_sorting(&app)?;
+    let root = root_path(&root)?;
+    let _sidecar_lock = SidecarLock::acquire(&root);
+    type_edits::apply(&root, &edit)
+}
+
+#[tauri::command(async)]
+fn undo_type_edit(app: AppHandle, root: String) -> Result<String, String> {
+    nothing_is_sorting(&app)?;
+    let root = root_path(&root)?;
+    let _sidecar_lock = SidecarLock::acquire(&root);
+    type_edits::undo(&root)
+}
+
+/// What a new type would take, judged on a sample. Changes nothing.
+#[tauri::command(async)]
+fn try_type(app: AppHandle, root: String, name: String, covers: String, topic: String, from: Vec<String>) -> Result<type_edits::Tried, String> {
+    let root = root_path(&root)?;
+    let settings = load_app_settings(&app);
+    apply_idle_ttl(&settings);
+    let server = sorting::Server { endpoint: vision_endpoint(&settings), model: vision_model(&settings), api_key: vision_api_key(&settings) };
+    model_lease::with_claim(&app, &server.model, || type_edits::try_type(&root, &server, &name, &covers, &topic, &from))
+}
+
+/// Sorts what is waiting now, without describing anything. Shown and stopped like Describe.
+#[tauri::command]
+fn sort_waiting(app: AppHandle, control: tauri::State<'_, VisionControl>, root: String) -> Result<(), String> {
+    let root = root_path(&root)?;
+    nothing_is_sorting(&app)?;
+    if control.running.swap(true, Ordering::SeqCst) {
+        return Err("Describe is already running.".to_string());
+    }
+    control.cancel.store(false, Ordering::SeqCst);
+    let app = main_handle(&app);
+    std::thread::spawn(move || {
+        let stopped = || app.state::<VisionControl>().cancel.load(Ordering::SeqCst);
+        let (status, message) = match catch_up_sorting(&app, &root, &stopped) {
+            Ok(sorted) => (if stopped() { "cancelled" } else { "completed" }, format!("Went through {sorted} image{}.", if sorted == 1 { "" } else { "s" })),
+            Err(error) => ("error", error),
+        };
+        app.state::<VisionControl>().running.store(false, Ordering::SeqCst);
+        let _ = app.emit("vision-analysis-finished", TextAnalysisFinished { status: status.to_string(), message: Some(message) });
+    });
+    Ok(())
+}
+
 /// The titles sorting gave these images, for showing under them.
 #[tauri::command(async)]
 fn get_sorted_titles(root: String, hashes: Vec<String>) -> Result<HashMap<String, sorting::Sorted>, String> {
@@ -4587,6 +4687,7 @@ fn get_pipeline_overview(app: AppHandle, root: String, scope: Option<RunScope>) 
         nsfw_score_threshold: view.nsfw_score_threshold,
         suggestive_score_threshold: view.suggestive_score_threshold,
         ratings_in_use: view.ratings_in_use,
+        types: Vec::new(),
         source_folders: Vec::new(),
         categories: Vec::new(),
         unclassified_count: 0,
@@ -5916,6 +6017,10 @@ fn library_view_from_records(root: &Path, config: &LibraryConfig) -> LibraryView
             video_title: record.video_title.clone().filter(|title| !title.is_empty()),
             vision_desc_chars: record.vision_desc_chars,
             rating: ratings.get(hash).map(|rated| rated.rating),
+            // Only counted by, never shown.
+            kind: None,
+            level: None,
+            title: None,
         });
     }
 
@@ -5941,6 +6046,7 @@ fn library_view_from_records(root: &Path, config: &LibraryConfig) -> LibraryView
         nsfw_score_threshold: nsfw_threshold(config),
         suggestive_score_threshold: suggestive_threshold(config),
         ratings_in_use: config.ratings_in_use,
+        types: Vec::new(),
         source_folders,
         categories: Vec::new(),
         unclassified_count: 0,
@@ -6303,6 +6409,8 @@ struct PassQueue {
     titles: usize,
     ocr: usize,
     vision: usize,
+    /// Described images that have no type yet.
+    unsorted: usize,
 }
 
 impl PassQueue {
@@ -6323,7 +6431,7 @@ impl PassQueue {
             || (passes.text && self.text > 0)
             || (passes.titles && self.titles > 0)
             || (passes.ocr && self.ocr > 0)
-            || (passes.vision && self.vision > 0)
+            || (passes.vision && self.vision + self.unsorted > 0)
     }
 }
 
@@ -6434,6 +6542,10 @@ fn run_headless_refresh(app: &AppHandle) {
             Err(_) => continue,
         };
         queued.add(&view.pending);
+        if run_vision_pass && sorting_in_use(&root_buf) {
+            let wanted = images_by_age(&load_library_config(&root_buf));
+            queued.unsorted += sorting::waiting(&root_buf, &wanted).unwrap_or(0);
+        }
 
         if run_nsfw && !cancelled && pending_for_passes(&view.pending, PASS_BIT_NSFW) > 0 {
             set_run_phase(&shared, "explicit", "Explicit content analysis");
@@ -6512,7 +6624,7 @@ fn run_headless_refresh(app: &AppHandle) {
     // over as "not yet Explicit-analyzed".
     let vision_note = if !run_vision_pass || cancelled {
         None
-    } else if queued.vision == 0 {
+    } else if queued.vision + queued.unsorted == 0 {
         // Nothing to describe, and nothing tonight's Explicit pass could unlock. Skipping the gate
         // here is the payoff for keeping each scan's counts: the gate is a wait of up to four hours
         // for a card this run would then not have used, and until now it was taken unconditionally
@@ -6652,6 +6764,24 @@ fn vision_model_needs_loading(settings: &AppSettings) -> bool {
     ) != vision::ModelState::Loaded
 }
 
+/// Sorts what tonight described once the descriptions have used up their time: about a minute for every eight
+/// of describing, and never more than a quarter of it. Not in a run that ends with the working window; the
+/// next one starts with what is left.
+fn sort_after_the_limit(app: &AppHandle, roots: &[String], shared: &Arc<Mutex<auto_run::RunState>>, limit_minutes: u32, tally: &mut VisionTally) {
+    if work_window::started_this_run() {
+        return;
+    }
+    let asked_to_stop = || shared.lock().map_or(true, |state| state.cancel_requested);
+    let ends = auto_run::now_ms() + u64::from((limit_minutes / 4).max(5)) * 60_000;
+    // Set by the time limit, which has done its work.
+    app.state::<VisionControl>().cancel.store(false, Ordering::SeqCst);
+    set_run_phase(shared, "sorting", "Sorting by type and topic");
+    for root in roots {
+        let stop = || asked_to_stop() || auto_run::now_ms() >= ends;
+        tally.sort(catch_up_sorting(app, Path::new(root), &stop));
+    }
+}
+
 /// Describes every opted-in root with the local vision model, once the GPU is free to do it.
 ///
 /// Called only from the nightly job. The interactive Describe button has no gate on purpose: a user
@@ -6731,12 +6861,19 @@ fn run_headless_vision(
                 .map_or(limit_minutes, |end| (end.saturating_sub(now) / 60_000) as u32);
         }
     }
-    set_run_phase(shared, "vision", "Describing images");
 
     // The deadline is enforced by the supervisor, which stops the pass through `VisionControl`, so
     // check it first: it sets `cancel` too, and reading that alone would report a cancellation
     // nobody asked for.
     let hit_limit = || app.state::<VisionControl>().hit_time_limit.load(Ordering::SeqCst);
+
+    // What earlier nights described and did not get to sort goes first: a run that ends with the
+    // working window never reaches the sorting after its descriptions.
+    set_run_phase(shared, "vision", "Sorting by type and topic");
+    for root in roots {
+        tally.sort(catch_up_sorting(app, Path::new(root), &cancelled));
+    }
+    set_run_phase(shared, "vision", "Describing images");
 
     for root in roots {
         if hit_limit() {
@@ -6758,6 +6895,7 @@ fn run_headless_vision(
         control.running.store(true, Ordering::SeqCst);
         tally.add(run_vision_analysis(app, &PathBuf::from(root), false, &RunScope::default()));
         if hit_limit() {
+            sort_after_the_limit(app, roots, shared, limit_minutes, tally);
             return HeadlessVisionOutcome::HitTimeLimit;
         }
         if cancelled() {
@@ -7352,6 +7490,10 @@ struct VisionTally {
     smaller: usize,
     /// Times the model went away under an image and the pass waited for it to come back.
     outages: usize,
+    /// Images given a type, topic and title from their descriptions.
+    sorted: usize,
+    /// Why sorting did not finish, when nobody stopped it.
+    sorting_trouble: Option<String>,
     /// The pass ended with an error — a server that never came back, a model that would not load.
     ended_early: Option<String>,
 }
@@ -7365,6 +7507,10 @@ impl VisionTally {
         self.blank += other.blank;
         self.smaller += other.smaller;
         self.outages += other.outages;
+        self.sorted += other.sorted;
+        if other.sorting_trouble.is_some() {
+            self.sorting_trouble = other.sorting_trouble;
+        }
         if other.ended_early.is_some() {
             self.ended_early = other.ended_early;
         }
@@ -7372,6 +7518,16 @@ impl VisionTally {
 
     fn is_empty(&self) -> bool {
         *self == VisionTally::default()
+    }
+
+    fn sort(&mut self, outcome: Result<usize, String>) {
+        match outcome {
+            Ok(sorted) => self.sorted += sorted,
+            Err(error) => {
+                eprintln!("{error}");
+                self.sorting_trouble = Some(error);
+            }
+        }
     }
 
     /// "212 described, 3 failed, 1 set aside for crashing the model server; the model server went
@@ -7392,6 +7548,12 @@ impl VisionTally {
         }
         if self.smaller > 0 {
             parts.push(format!("{} only at the smaller retry size", self.smaller));
+        }
+        if self.sorted > 0 {
+            parts.push(format!("{} sorted by type and topic", self.sorted));
+        }
+        if self.sorting_trouble.is_some() {
+            parts.push("sorting did not finish".to_string());
         }
         let mut sentence = parts.join(", ");
         if self.outages > 0 {
@@ -7580,6 +7742,73 @@ fn put_back<T: Clone>(pending: &mut [T], next: &mut usize, group: &[T], unfinish
     }
 }
 
+/// The list of types and every image's labels. Without sorting in use there are no types, and only levels.
+fn labels_in_force(root: &Path) -> (Vec<sorting::Type>, HashMap<String, history::InForce>) {
+    let types = sorting::open(root).and_then(|db| if sorting::in_use(&db) { sorting::types(&db) } else { Ok(Vec::new()) });
+    let read = types.and_then(|types| Ok((types, history::in_force(root)?)));
+    let (types, mut labels) = read.unwrap_or_else(|error| {
+        eprintln!("{error}");
+        Default::default()
+    });
+    if types.is_empty() {
+        for label in labels.values_mut() {
+            (label.kind, label.title) = (None, None);
+        }
+    }
+    (types, labels)
+}
+
+/// Whether the labels sorting gives are in use in this library.
+fn sorting_in_use(root: &Path) -> bool {
+    sorting::open(root).is_ok_and(|db| sorting::in_use(&db))
+}
+
+/// Measures faces in new images, sorts what Describe has added, and brings the labels up to date. Nothing
+/// happens in a library that does not use those labels yet. Returns how many images were sorted.
+///
+/// What is left when `stop` says so waits for the next time: every answer is saved as it comes.
+fn catch_up_sorting(app: &AppHandle, root: &Path, stop: &(dyn Fn() -> bool + Sync)) -> Result<usize, String> {
+    if !sorting_in_use(root) || stop() {
+        return Ok(0);
+    }
+    let config = load_library_config(root);
+    let wanted = images_by_age(&config);
+    let report = |what: &'static str| {
+        move |processed: usize, total: usize| {
+            let _ = app.emit("vision-analysis-progress", TextAnalysisProgress { processed, total, current_name: what.to_string() });
+        }
+    };
+    let mut measured = 0;
+    if let Some(model) = nsfw_model_path(app) {
+        let images: Vec<(String, PathBuf)> =
+            config.images.iter().map(|(hash, record)| (hash.clone(), root.join(&record.last_known_path))).collect();
+        measured = sorting::measure_faces(root, &images, &model, stop, &report("measuring faces"))?.0;
+    }
+    drop(config);
+    let mut sorted = 0;
+    let mut trouble = None;
+    if !stop() && sorting::waiting(root, &wanted)? > 0 {
+        let settings = load_app_settings(app);
+        apply_idle_ttl(&settings);
+        let server = sorting::Server { endpoint: vision_endpoint(&settings), model: vision_model(&settings), api_key: vision_api_key(&settings) };
+        let outcome = model_lease::with_claim(app, &server.model, || {
+            sorting::run(root, &wanted, &server, 0, &HashMap::new(), stop, &report("sorting by type and topic"))
+        });
+        match outcome {
+            Ok(outcome) => {
+                sorted = outcome.sorted;
+                trouble = outcome.stopped.filter(|_| !stop());
+            }
+            Err(error) => trouble = Some(error),
+        }
+    }
+    if sorted + measured > 0 {
+        let _sidecar_lock = SidecarLock::acquire(root);
+        sorting::use_answers(root)?;
+    }
+    trouble.map_or(Ok(sorted), Err)
+}
+
 fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunScope) -> VisionTally {
     let control = app.state::<VisionControl>();
     let is_cancelled = || control.cancel.load(Ordering::SeqCst);
@@ -7635,6 +7864,10 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
             commit_vision_results(root_buf, &mut results)?;
             let _ = write_vision_index(root_buf, &desc_dir);
             let mut notes = vec![];
+            tally.sort(catch_up_sorting(app, root_buf, &is_cancelled));
+            if tally.sorted > 0 {
+                notes.push(format!("{} earlier ones sorted by type and topic", tally.sorted));
+            }
             if skipped_category > 0 {
                 notes.push(format!("{skipped_category} in omitted categories"));
             }
@@ -7644,7 +7877,7 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
             let message = if notes.is_empty() {
                 "No images needed description.".to_string()
             } else {
-                format!("Nothing to describe. Skipped: {}.", notes.join(", "))
+                format!("Nothing to describe: {}.", notes.join(", "))
             };
             return Ok(("completed", Some(message)));
         }
@@ -8012,6 +8245,9 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
         commit_vision_quarantine(root_buf, &mut quarantined)?;
         write_vision_index(root_buf, &desc_dir)?;
         pass_timings::record(app, VISION_TIMING, done, started.elapsed().saturating_sub(paused.get()));
+        if !cancelled && server_down.is_none() {
+            tally.sort(catch_up_sorting(app, root_buf, &is_cancelled));
+        }
 
         let described_ok = tally.described;
         if let Some(reason) = server_down {
@@ -8925,6 +9161,9 @@ mod pending_selection_tests {
             video_title: None,
             vision_desc_chars: None,
             rating: None,
+            kind: None,
+            level: None,
+            title: None,
         }
     }
 
@@ -8938,6 +9177,7 @@ mod pending_selection_tests {
             nsfw_score_threshold: DEFAULT_NSFW_THRESHOLD,
             suggestive_score_threshold: DEFAULT_SUGGESTIVE_THRESHOLD,
             ratings_in_use: false,
+            types: Vec::new(),
             source_folders: folders
                 .iter()
                 .map(|name| SourceFolderView {
@@ -10569,6 +10809,12 @@ pub fn run() {
             get_sorting_overview,
             use_sorting,
             get_sorted_titles,
+            get_labels,
+            set_label,
+            edit_types,
+            undo_type_edit,
+            try_type,
+            sort_waiting,
             set_ratings_in_use,
             ask_again_unanswered,
             refresh_search_index,
