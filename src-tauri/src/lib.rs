@@ -596,6 +596,8 @@ struct ImageView {
     kind: Option<String>,
     level: Option<String>,
     title: Option<String>,
+    // "low quality" or "previously pinned", whatever the category says.
+    mark: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2097,6 +2099,7 @@ fn scan_and_reconcile_cancellable(
             kind: labels.get(&image.hash).and_then(|label| label.kind.clone()),
             level: labels.get(&image.hash).and_then(|label| label.level.clone()),
             title: labels.get(&image.hash).and_then(|label| label.title.clone()),
+            mark: labels.get(&image.hash).and_then(|label| label.mark.clone()),
         });
     }
 
@@ -2327,7 +2330,12 @@ impl AnalysisScope {
     }
 
     fn category_included(&self, config: &LibraryConfig, image: &ImageView) -> bool {
-        !category_is_excluded(config, &image.hash, &self.excluded_categories)
+        !self.mark_excluded(image) && !category_is_excluded(config, &image.hash, &self.excluded_categories)
+    }
+
+    /// A mark counts like the older category of the same name, and has the same switch.
+    fn mark_excluded(&self, image: &ImageView) -> bool {
+        image.mark.as_deref().is_some_and(|mark| mark_is_excluded(mark, &self.excluded_categories))
     }
 
     fn includes(&self, config: &LibraryConfig, image: &ImageView) -> bool {
@@ -2558,7 +2566,7 @@ fn pending_vision<'a>(
             record.and_then(|record| record.category.as_deref()),
             Some(EXPLICIT_CATEGORY | NUDITY_CATEGORY | SUGGESTIVE_CATEGORY)
         );
-        if !own_output && !scope.category_included(config, image) {
+        if scope.mark_excluded(image) || (!own_output && !scope.category_included(config, image)) {
             skips.category += 1;
             continue;
         }
@@ -3132,7 +3140,8 @@ fn get_text_status(root: String, cache: tauri::State<'_, TextIndexCache>) -> Res
     let mut reachable_pending = 0usize;
     let mut blocked_folders: std::collections::BTreeSet<String> = Default::default();
 
-    for record in config.images.values() {
+    let marked = marked_images(&root);
+    for (hash, record) in &config.images {
         let category = record.category.clone().unwrap_or_default();
         if !categories.contains(&category) {
             continue;
@@ -3148,7 +3157,9 @@ fn get_text_status(root: String, cache: tauri::State<'_, TextIndexCache>) -> Res
             Some((parent, _)) => parent.split('/').next().unwrap_or(ROOT_SOURCE_FOLDER).to_string(),
             None => ROOT_SOURCE_FOLDER.to_string(),
         };
-        if excluded_categories.contains(category.as_str()) {
+        if excluded_categories.contains(category.as_str())
+            || marked.get(hash).is_some_and(|mark| mark_is_excluded(mark, &excluded_categories))
+        {
             continue;
         }
         if excluded_folders.contains(folder.as_str()) {
@@ -3769,6 +3780,18 @@ fn excluded_analysis_categories(config: &LibraryConfig) -> std::collections::Has
     config.excluded_analysis_categories.iter().cloned().collect()
 }
 
+fn mark_is_excluded(mark: &str, excluded: &std::collections::HashSet<String>) -> bool {
+    excluded.iter().any(|name| name.eq_ignore_ascii_case(mark))
+}
+
+/// The marks by image. Without them nothing is left out, which costs time and loses nothing.
+fn marked_images(root: &Path) -> HashMap<String, String> {
+    history::marked(root).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        HashMap::new()
+    })
+}
+
 /// True when `hash`'s current category is one the user excluded from analysis.
 fn category_is_excluded(
     config: &LibraryConfig,
@@ -4104,18 +4127,18 @@ fn use_sorting(root: String) -> Result<usize, String> {
 #[derive(Debug, Serialize)]
 struct LabelsView {
     types: Vec<sorting::Type>,
-    /// Image → type, level, title.
-    labels: HashMap<String, (Option<String>, Option<String>, Option<String>)>,
+    /// Image → type, level, title, mark.
+    labels: HashMap<String, (Option<String>, Option<String>, Option<String>, Option<String>)>,
 }
 
 /// The labels in force, for bringing the grid up to date without looking through the folders again.
 #[tauri::command(async)]
 fn get_labels(root: String) -> Result<LabelsView, String> {
     let (types, labels) = labels_in_force(&root_path(&root)?);
-    Ok(LabelsView { types, labels: labels.into_iter().map(|(hash, label)| (hash, (label.kind, label.level, label.title))).collect() })
+    Ok(LabelsView { types, labels: labels.into_iter().map(|(hash, label)| (hash, (label.kind, label.level, label.title, label.mark))).collect() })
 }
 
-/// Sets the type or the NSFW level of images by hand.
+/// Sets the type, the NSFW level or the mark of images by hand.
 #[tauri::command(async)]
 fn set_label(root: String, hashes: Vec<String>, field: String, value: String) -> Result<usize, String> {
     let root = root_path(&root)?;
@@ -4123,6 +4146,7 @@ fn set_label(root: String, hashes: Vec<String>, field: String, value: String) ->
     let known = match field.as_str() {
         "type" => sorting::types(&db)?.iter().any(|kind| kind.name == value),
         "level" => ["guest safe", "safe", "suggestive", "nudity", "explicit"].contains(&value.as_str()),
+        "mark" => ["low quality", "previously pinned"].contains(&value.as_str()),
         _ => false,
     };
     if !known {
@@ -5985,6 +6009,7 @@ fn library_view_from_records(root: &Path, config: &LibraryConfig) -> LibraryView
     let mut folder_counts: HashMap<String, usize> = HashMap::new();
     let mut images = Vec::with_capacity(config.images.len());
     let ratings = content_ratings(config);
+    let marked = marked_images(root);
     for (hash, record) in &config.images {
         if record.last_known_path.is_empty() {
             continue;
@@ -6021,6 +6046,7 @@ fn library_view_from_records(root: &Path, config: &LibraryConfig) -> LibraryView
             kind: None,
             level: None,
             title: None,
+            mark: marked.get(hash).cloned(),
         });
     }
 
@@ -9164,6 +9190,7 @@ mod pending_selection_tests {
             kind: None,
             level: None,
             title: None,
+            mark: None,
         }
     }
 
@@ -9264,6 +9291,27 @@ mod pending_selection_tests {
         assert_eq!(hashes(&pending_text_extraction(&view, &config, false)), vec!["kept"]);
         assert_eq!(hashes(&pending_chunk(&view, &config, false)), vec!["kept"]);
         assert!(analysis_has_included_folder(&view, &config));
+    }
+
+    /// The viewers set only the mark: the category still says Low Text, or Explicit.
+    #[test]
+    fn a_marked_image_drops_out_like_its_older_category() {
+        let mut config = LibraryConfig::default();
+        config.excluded_analysis_categories = vec!["Low quality".to_string()];
+        config.images.insert("explicit".to_string(), ImageRecord { category: Some(EXPLICIT_CATEGORY.to_string()), ..Default::default() });
+        let marked = |hash: &str, mark: &str| ImageView {
+            mark: Some(mark.to_string()),
+            ..image(hash, &format!("2026-01/{hash}.png"), "2026-01")
+        };
+        let view = library_view(
+            vec![image("kept", "2026-01/a.png", "2026-01"), marked("bad", "low quality"), marked("explicit", "low quality"), marked("pinned", "previously pinned")],
+            &["2026-01"],
+        );
+        assert_eq!(hashes(&pending_text(&view, &config, false)), vec!["kept", "pinned"]);
+        let (pending, skips) = pending_vision(&view, &config, None, false);
+        assert_eq!((pending.len(), skips.category), (2, 2));
+        config.excluded_analysis_categories.clear();
+        assert_eq!(pending_vision(&view, &config, None, false).0.len(), 4);
     }
 
     #[test]

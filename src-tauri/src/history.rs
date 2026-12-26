@@ -248,12 +248,22 @@ pub struct InForce {
     pub kind: Option<String>,
     pub level: Option<String>,
     pub title: Option<String>,
+    /// "low quality" or "previously pinned".
+    pub mark: Option<String>,
+}
+
+/// The images that carry a mark. Set in a viewer or here, or taken over from the older categories.
+pub fn marked(root: &Path) -> Result<HashMap<String, String>, String> {
+    let db = open(root)?;
+    let mut statement = db.prepare("SELECT hash, value FROM labels WHERE field = 'mark' AND value IS NOT NULL").map_err(failed)?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(failed)?;
+    rows.collect::<Result<_, _>>().map_err(failed)
 }
 
 pub fn in_force(root: &Path) -> Result<HashMap<String, InForce>, String> {
     let db = open(root)?;
     let mut statement =
-        db.prepare("SELECT hash, field, value FROM labels WHERE field IN ('type', 'level', 'title') AND value IS NOT NULL").map_err(failed)?;
+        db.prepare("SELECT hash, field, value FROM labels WHERE field IN ('type', 'level', 'title', 'mark') AND value IS NOT NULL").map_err(failed)?;
     let mut rows = statement.query([]).map_err(failed)?;
     let mut labels: HashMap<String, InForce> = HashMap::new();
     while let Some(row) = rows.next().map_err(failed)? {
@@ -262,6 +272,7 @@ pub fn in_force(root: &Path) -> Result<HashMap<String, InForce>, String> {
         match row.get_ref(1).map_err(failed)?.as_str().map_err(failed)? {
             "type" => label.kind = value,
             "level" => label.level = value,
+            "mark" => label.mark = value,
             _ => label.title = value,
         }
     }

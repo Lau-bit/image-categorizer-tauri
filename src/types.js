@@ -11,8 +11,9 @@ const imageTypes = (() => {
     ['explicit', 'Explicit'], ['unsure', 'Unsure'], ['not checked', 'Not fully checked'],
   ];
   const BY_HAND = LEVELS.slice(0, 5);
-  // Marks are the two older categories that say something neither a type nor a level does.
-  const MARKS = new Set(['Low quality', 'Previously pinned']);
+  // Say something neither a type nor a level does. Whether an analysis skips them is ticked at the older
+  // category of the same name.
+  const MARKS = [['low quality', 'Low quality'], ['previously pinned', 'Previously pinned']];
   const KPOP = 'K-pop';
   const UNSORTED = 'Unsorted';
   // Sorting reads stored text: about 330 images a minute.
@@ -75,9 +76,8 @@ const imageTypes = (() => {
     byId('type-list').replaceChildren(...types().map(kind => labelRow('type', kind.name, kind.name, byType.get(kind.name) || 0)));
     const byLevel = counts('level');
     byId('level-list').replaceChildren(...LEVELS.filter(([key]) => byLevel.get(key)).map(([key, name]) => labelRow('level', key, name, byLevel.get(key))));
-    const marks = [...els.categoryList.children].filter(row => MARKS.has(row.dataset.categoryName));
-    byId('mark-list').replaceChildren(...marks);
-    byId('mark-title').classList.toggle('hidden', !marks.length);
+    const byMark = counts('mark');
+    byId('mark-list').replaceChildren(...MARKS.map(([key, name]) => labelRow('mark', key, name, byMark.get(key) || 0)));
     byId('edit-types-button').disabled = state.analyzing;
   }
 
@@ -101,7 +101,7 @@ const imageTypes = (() => {
       for (const image of state.library.images) {
         if (wanted.has(image.hash)) image[field] = value;
       }
-      showToast(`${hashes.length === 1 ? 'Set' : `${formatCount(hashes.length)} images set`} to ${field === 'level' ? levelName(value) : value}`);
+      showToast(`${hashes.length === 1 ? 'Set' : `${formatCount(hashes.length)} images set`} to ${field === 'level' ? levelName(value) : MARKS.find(([key]) => key === value)?.[1] || value}`);
       // The K-pop rules learn a video's title from a frame that was filed there by hand.
       if (field === 'type' && types().find(kind => kind.name === value)?.key === KPOP) {
         await api.categorizeImages(root, hashes, KPOP);
@@ -138,7 +138,7 @@ const imageTypes = (() => {
     if (state.library !== library) return;
     library.types = found.types;
     for (const image of library.images) {
-      [image.type, image.level, image.title] = found.labels[image.hash] || [null, null, null];
+      [image.type, image.level, image.title, image.mark] = found.labels[image.hash] || [null, null, null, null];
     }
     if (state.currentView === 'label' && state.currentLabel.field === 'type' && !types().some(kind => kind.name === state.currentLabel.value)) selectAll();
   }
