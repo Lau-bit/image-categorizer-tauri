@@ -14,6 +14,21 @@ const imageTypes = (() => {
   // Say something neither a type nor a level does. Whether an analysis skips them is ticked at the older
   // category of the same name; blank images are always skipped.
   const MARKS = [['low quality', 'Low quality'], ['blank', 'Blank'], ['previously pinned', 'Previously pinned']];
+  // Found in the text of text-heavy images (private_info.rs). "none" is only ever set by hand.
+  const ANY = '*';
+  const MONEY = [
+    ['bank', 'Bank'], ['payment', 'Payments'], ['invoice', 'Invoices'], ['tax or salary', 'Tax & salary'],
+    ['trading', 'Trading'], ['benefit', 'Benefits'],
+  ];
+  const PRIVATE = [['credentials', 'Passwords & keys'], ['banking', 'Banking'], ['identity', 'Identity']];
+  const has = (image, field) => !!image[field] && image[field] !== 'none';
+  const privateBadge = image => (has(image, 'private') ? ` · 🔒 ${PRIVATE.find(([key]) => key === image.private)?.[1] || image.private}` : '');
+  const inFinds = () => state.currentView === 'label' && ['money', 'private'].includes(state.currentLabel.field);
+  const labelName = (field, value) => {
+    if (value === 'none') return field === 'money' ? 'Not my money' : 'Nothing risky';
+    const names = { level: LEVELS, mark: MARKS, money: MONEY, private: PRIVATE }[field] || [];
+    return names.find(([key]) => key === value)?.[1] || value;
+  };
   const KPOP = 'K-pop';
   const UNSORTED = 'Unsorted';
   // Sorting reads stored text: about 330 images a minute.
@@ -78,6 +93,18 @@ const imageTypes = (() => {
     byId('level-list').replaceChildren(...LEVELS.filter(([key]) => byLevel.get(key)).map(([key, name]) => labelRow('level', key, name, byLevel.get(key))));
     const byMark = counts('mark');
     byId('mark-list').replaceChildren(...MARKS.map(([key, name]) => labelRow('mark', key, name, byMark.get(key) || 0)));
+    const byMoney = counts('money');
+    const allMoney = MONEY.reduce((sum, [key]) => sum + (byMoney.get(key) || 0), 0);
+    byId('money-list').replaceChildren(
+      labelRow('money', ANY, 'All money pages', allMoney),
+      ...MONEY.map(([key, name]) => labelRow('money', key, name, byMoney.get(key) || 0)),
+    );
+    const byPrivate = counts('private');
+    const cleared = byPrivate.get('none');
+    byId('private-list').replaceChildren(
+      ...PRIVATE.map(([key, name]) => labelRow('private', key, name, byPrivate.get(key) || 0)),
+      ...(cleared ? [labelRow('private', 'none', labelName('private', 'none'), cleared)] : []),
+    );
     byId('edit-types-button').disabled = state.analyzing;
   }
 
@@ -101,7 +128,7 @@ const imageTypes = (() => {
       for (const image of state.library.images) {
         if (wanted.has(image.hash)) image[field] = value;
       }
-      showToast(`${hashes.length === 1 ? 'Set' : `${formatCount(hashes.length)} images set`} to ${field === 'level' ? levelName(value) : MARKS.find(([key]) => key === value)?.[1] || value}`);
+      showToast(`${hashes.length === 1 ? 'Set' : `${formatCount(hashes.length)} images set`} to ${labelName(field, value)}`);
       // The K-pop rules learn a video's title from a frame that was filed there by hand.
       if (field === 'type' && types().find(kind => kind.name === value)?.key === KPOP) {
         await api.categorizeImages(root, hashes, KPOP);
@@ -127,7 +154,16 @@ const imageTypes = (() => {
     if (!image.type) kinds.unshift(new Option('Not sorted yet', '', true, true));
     const levels = BY_HAND.map(([key, name]) => new Option(name, key, false, key === image.level));
     if (!BY_HAND.some(([key]) => key === image.level)) levels.unshift(new Option(levelName(image.level || 'not checked'), '', true, true));
-    select.replaceWith(picker('type', kinds, 'Type'), picker('level', levels, 'NSFW level'));
+    const pickers = [picker('type', kinds, 'Type'), picker('level', levels, 'NSFW level')];
+    // In the lists where a wrong answer shows up, and there on every card: the grid counts on equal heights.
+    if (inFinds()) {
+      for (const [field, list, title] of [['money', MONEY, 'Money page'], ['private', PRIVATE, 'Keep off servers']]) {
+        const options = [...list.map(([key]) => key), 'none'].map(key => new Option(labelName(field, key), key, false, key === image[field]));
+        if (!image[field]) options.unshift(new Option('–', '', true, true));
+        pickers.push(picker(field, options, title));
+      }
+    }
+    select.replaceWith(...pickers);
   }
 
   /** The labels alone, without looking through the folders again. */
@@ -138,7 +174,7 @@ const imageTypes = (() => {
     if (state.library !== library) return;
     library.types = found.types;
     for (const image of library.images) {
-      [image.type, image.level, image.title, image.mark] = found.labels[image.hash] || [null, null, null, null];
+      [image.type, image.level, image.title, image.mark, image.private, image.money] = found.labels[image.hash] || Array(6).fill(null);
     }
     if (state.currentView === 'label' && state.currentLabel.field === 'type' && !types().some(kind => kind.name === state.currentLabel.value)) selectAll();
   }
@@ -443,5 +479,5 @@ const imageTypes = (() => {
   byId('edit-types-button').addEventListener('click', () => void open());
   byId('types-close').addEventListener('click', close);
 
-  return { inUse, types, renderSidebar, select, setLabel, fillPickers, reload, open, close, levelName, dialog };
+  return { ANY, has, inFinds, privateBadge, inUse, types, renderSidebar, select, setLabel, fillPickers, reload, open, close, levelName, dialog };
 })();

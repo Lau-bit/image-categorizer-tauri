@@ -15,7 +15,10 @@
 //!   a concurrent GUI or a second agent cannot interleave a read-modify-write.
 //! - It never touches an original image. Nothing here opens an image file for writing.
 //!
-//! Every text-bearing output is redacted (see [`crate::redact`]) unless `--raw` is passed.
+//! Every text-bearing output is redacted (see [`crate::redact`]) unless `--raw` is passed. An image that
+//! shows banking, passwords or identity papers is left out of lists and its text held back (see
+//! [`crate::private_info`]) unless `--private` is passed. That is a default, not a lock: it keeps such pages from
+//! turning up where nobody asked for them.
 
 use std::collections::HashMap;
 use std::fs;
@@ -51,10 +54,18 @@ COMMANDS
   index                       build or rebuild the search index
   folders                     list source folders / change what is indexed
 
+PRIVATE IMAGES
+  Images that show banking, passwords or identity papers are left out of find and search,
+  which say how many. image and show answer [withheld: ...] for them.
+  --private           include them. For when the user asks about such things, never to be
+                      thorough, and not to bring them up unasked. Keys and account
+                      numbers stay redacted.
+
 COMMON OPTIONS
   --root <path>       library root (default: $ICAT_ROOT, else the app's last root)
   --json              machine-readable output
-  --raw               skip credential redaction (local reading only)
+  --raw               no redaction, private images included (local reading only: never when
+                      what you read goes to a server)
   --no-build          fail instead of building a missing or stale index
 
 FIND QUERY
@@ -127,6 +138,8 @@ EXAMPLES
   icat types --add "Shooters" --covers "a first-person shooter" --from "Gaming" --try
                                             what a new type would take; without --try it is added, and
                                             `icat sort` then moves the images
+  icat private                              look for passwords, banking and identity papers in the text (local model)
+  icat private --list                       which images have them, and which show the user's own money
   icat blank                                find images with nothing in them, mark them and list them
   icat faces                                measure the biggest face in every image (processor only)
 "#;
@@ -165,6 +178,7 @@ pub fn run() -> i32 {
         "types" => cmd_types(&args),
         "faces" => cmd_faces(&args),
         "blank" => cmd_blank(&args),
+        "private" => cmd_private(&args),
         other => Err(format!("unknown command `{other}`. Run `icat --help`.")),
     };
 
@@ -188,7 +202,7 @@ pub fn run() -> i32 {
 /// Anything not named here keeps the old heuristic, so an unknown flag still behaves sensibly.
 const SWITCHES: &[&str] = &[
     "json", "raw", "no-build", "all", "dupes", "full", "force", "group", "hashes", "vocabulary",
-    "all-categories", "help", "apply", "allow-milder", "newest", "status", "use", "undo", "try",
+    "all-categories", "help", "apply", "allow-milder", "newest", "status", "use", "undo", "try", "list", "private",
 ];
 
 struct Args {
@@ -479,6 +493,14 @@ fn write_limit(args: &Args) -> Result<usize, String> {
     }
 }
 
+fn words(list: &[String], raw: bool) -> Vec<String> {
+    if raw {
+        list.to_vec()
+    } else {
+        redact::plain_words(list)
+    }
+}
+
 fn maybe_redact(text: &str, raw: bool) -> String {
     if raw {
         text.to_string()
@@ -642,6 +664,61 @@ fn ensure_search_index(root: &Path, config: &crate::LibraryConfig, args: &Args) 
     Ok(())
 }
 
+/// Holds back what an image says when it shows something risky, unless `--private` or `--raw` asks for it.
+struct Privacy {
+    guard: crate::private_info::Guard,
+    include: bool,
+    raw: bool,
+}
+
+impl Privacy {
+    fn load(root: &Path, args: &Args) -> Result<Self, String> {
+        Ok(Self { guard: crate::private_info::Guard::load(root)?, include: args.raw() || args.is_set("private"), raw: args.raw() })
+    }
+
+    fn reason(&self, root: &Path, hash: &str) -> Option<String> {
+        if self.include {
+            return None;
+        }
+        self.guard.reason(root, hash)
+    }
+
+    /// Asked for or not, a password is not handed out: a screen known to show one is cleaned strictly.
+    fn clean(&self, hash: &str, text: String) -> String {
+        if !self.raw && self.guard.shows_credentials(hash) {
+            redact::redact_strictly(&text)
+        } else {
+            text
+        }
+    }
+}
+
+/// The line that says what a list left out.
+fn say_left_out(count: usize) {
+    if count > 0 {
+        println!("{count} private images left out (--private includes them, if the user asked about such things)");
+    }
+}
+
+fn withheld(reason: &str) -> String {
+    format!("[withheld: {reason}]")
+}
+
+/// Replaces everything in `entry` that repeats what the picture says.
+fn withhold(entry: &mut serde_json::Value, reason: &str) {
+    for key in ["title", "text", "description", "excerpt"] {
+        if entry.get(key).is_some() {
+            entry[key] = serde_json::json!(withheld(reason));
+        }
+    }
+    for key in ["tags", "keywords", "novelLines"] {
+        if entry.get(key).is_some() {
+            entry[key] = serde_json::json!([]);
+        }
+    }
+    entry["private"] = serde_json::json!(reason);
+}
+
 fn image_json(hash: &str, image: &crate::ImageRecord, record: Option<&records::Record>, rating: Option<records::Rating>, raw: bool) -> serde_json::Value {
     let at = image_time(image);
     serde_json::json!({
@@ -651,8 +728,8 @@ fn image_json(hash: &str, image: &crate::ImageRecord, record: Option<&records::R
         "category": image.category,
         "rating": rating.map(records::Rating::key),
         "title": record.map(|r| maybe_redact(&r.title, raw)),
-        "tags": record.map(|r| r.tags.clone()),
-        "app": record.map(|r| r.app_or_site.clone()),
+        "tags": record.map(|r| words(&r.tags, raw)),
+        "app": record.map(|r| maybe_redact(&r.app_or_site, raw)),
         "location": record.map(|r| r.location.clone()),
     })
 }
@@ -700,8 +777,19 @@ fn cmd_find(args: &Args) -> Result<(), String> {
         .collect();
 
     let matched = hits.len();
-    let mut page = hits;
-    page.truncate(limit);
+    let privacy = Privacy::load(&root, args)?;
+    let mut left_out = 0;
+    let mut page = Vec::new();
+    for hit in hits {
+        if page.len() >= limit {
+            break;
+        }
+        if privacy.reason(&root, &hit.0.hash).is_some() {
+            left_out += 1;
+        } else {
+            page.push(hit);
+        }
+    }
     if !args.is_set("full") {
         search::excerpts(&root, &search::Query::parse(&query), loose, page.iter_mut().map(|(hit, _)| hit))?;
     }
@@ -719,7 +807,19 @@ fn cmd_find(args: &Args) -> Result<(), String> {
         } else {
             hit.snippet.clone().unwrap_or_default()
         };
-        let body = maybe_redact(&body, raw);
+        let body = if raw || full {
+            maybe_redact(&body, raw)
+        } else {
+            let mut whole = fs::read_to_string(text_index::text_file_path(&text_dir_path(&root), &hit.hash)).unwrap_or_default();
+            if let Some(record) = known.get(&hit.hash) {
+                whole = format!("{}\n{}\n{}\n{}\n{whole}\n{}", record.title, record.app_or_site, record.location, record.description, record.tags.join(" "));
+            } else {
+                whole.push_str(&fs::read_to_string(descriptions.join(format!("{}.txt", hit.hash))).unwrap_or_default());
+            }
+            whole.push_str(&image.last_known_path);
+            redact::redact_part(&body, &whole)
+        };
+        let body = privacy.clean(&hit.hash, body);
         let chars = body.chars().count();
         if budget > 0 && used + chars > budget && !shown.is_empty() {
             break;
@@ -740,7 +840,7 @@ fn cmd_find(args: &Args) -> Result<(), String> {
             })
             .collect();
         let payload = serde_json::json!({
-            "query": query, "matched": matched, "shown": shown.len(), "someWordsOnly": loose,
+            "query": query, "matched": matched, "shown": shown.len(), "privateLeftOut": left_out, "someWordsOnly": loose,
             "redacted": !raw, "images": listed,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
@@ -750,6 +850,7 @@ fn cmd_find(args: &Args) -> Result<(), String> {
     if loose {
         println!("no image has every word — these have some of them");
     }
+    say_left_out(left_out);
     println!();
     for (position, (hit, image, body)) in shown.iter().enumerate() {
         println!(
@@ -766,7 +867,7 @@ fn cmd_find(args: &Args) -> Result<(), String> {
                 println!("     title: {}", maybe_redact(&record.title, raw));
             }
             if !record.tags.is_empty() {
-                println!("     tags: {}", record.tags.join(", "));
+                println!("     tags: {}", words(&record.tags, raw).join(", "));
             }
         }
         println!("     {body}\n");
@@ -798,6 +899,9 @@ fn cmd_image(args: &Args) -> Result<(), String> {
     let description = maybe_redact(&description.unwrap_or_default(), raw);
     let text = fs::read_to_string(text_index::text_file_path(&text_dir_path(&root), hash)).unwrap_or_default();
     let text = maybe_redact(&text, raw);
+    let privacy = Privacy::load(&root, args)?;
+    let private = privacy.reason(&root, hash);
+    let (text, description) = (privacy.clean(hash, text), privacy.clean(hash, description));
 
     if args.json() {
         let mut entry = image_json(hash, image, record.as_ref(), rating, raw);
@@ -805,6 +909,9 @@ fn cmd_image(args: &Args) -> Result<(), String> {
         entry["description"] = serde_json::json!(description);
         entry["text"] = serde_json::json!(text);
         entry["visible"] = serde_json::json!(record.as_ref().map(|record| &record.facts));
+        if let Some(reason) = &private {
+            withhold(&mut entry, reason);
+        }
         println!("{}", serde_json::to_string_pretty(&entry).unwrap_or_default());
         return Ok(());
     }
@@ -812,13 +919,17 @@ fn cmd_image(args: &Args) -> Result<(), String> {
     println!("{}", root.join(&image.last_known_path).display());
     println!("category: {}", image.category.as_deref().unwrap_or("Unclassified"));
     println!("rating: {}", rating.map_or("not rated yet", records::Rating::key));
+    if let Some(reason) = &private {
+        println!("private: {reason}\n\n{}", withheld(reason));
+        return Ok(());
+    }
     if let Some(record) = &record {
         for (label, value) in [("title", &record.title), ("app", &record.app_or_site), ("location", &record.location)] {
             if !value.is_empty() {
                 println!("{label}: {}", maybe_redact(value, raw));
             }
         }
-        println!("tags: {}", record.tags.join(", "));
+        println!("tags: {}", words(&record.tags, raw).join(", "));
     }
     println!("\n{}", if description.is_empty() { "(not described yet)" } else { &description });
     if !text.trim().is_empty() {
@@ -834,9 +945,26 @@ fn cmd_search(args: &Args) -> Result<(), String> {
     }
     let root = resolve_root(args)?;
     let index = load_or_build(&root, args)?;
-    let options = query_options(args, query.clone())?;
+    let mut options = query_options(args, query.clone())?;
     let texts = text_dir_path(&root);
-    let outcome = text_index::search(&index, &options, Some(&texts));
+    // Private hits are dropped after ranking, so everything is ranked and the list is filled from what is left.
+    let limit = if options.limit == 0 { usize::MAX } else { options.limit };
+    options.limit = 0;
+    let mut outcome = text_index::search(&index, &options, Some(&texts));
+    let privacy = Privacy::load(&root, args)?;
+    let (mut kept, mut left_out) = (0, 0);
+    outcome.hits.retain(|hit| {
+        if kept >= limit {
+            return false;
+        }
+        let private = privacy.reason(&root, &hit.hash).is_some();
+        if private {
+            left_out += 1;
+        } else {
+            kept += 1;
+        }
+        !private
+    });
 
     let budget = args.number("budget", 6000)?;
     let snippet_width = args.number("snippet", 300)?;
@@ -849,12 +977,9 @@ fn cmd_search(args: &Args) -> Result<(), String> {
 
     for (position, hit) in outcome.hits.iter().enumerate() {
         let text = fs::read_to_string(text_index::text_file_path(&texts, &hit.hash)).unwrap_or_default();
-        let body = if full {
-            text.clone()
-        } else {
-            text_index::snippet(&text, &collect_terms(&options.query), snippet_width)
-        };
-        let body = maybe_redact(&body, raw);
+        // The whole is cleaned before it is cut: an excerpt can lose the "password:" that a rule goes by.
+        let text = privacy.clean(&hit.hash, maybe_redact(&text, raw));
+        let body = if full { text } else { text_index::snippet(&text, &collect_terms(&options.query), snippet_width) };
         if budget > 0 && used + body.chars().count() > budget && shown > 0 {
             break;
         }
@@ -877,7 +1002,7 @@ fn cmd_search(args: &Args) -> Result<(), String> {
                     "score": hit.score,
                     "chars": hit.chars,
                     "rank": rank_name(hit.rank),
-                    "keywords": hit.terms,
+                    "keywords": words(&hit.terms, raw),
                     "exactDupes": hit.exact_dupes,
                     "nearDupes": hit.near_dupes,
                     "text": body,
@@ -889,6 +1014,7 @@ fn cmd_search(args: &Args) -> Result<(), String> {
             "matched": outcome.matched,
             "shown": shown,
             "droppedForBudget": dropped,
+            "privateLeftOut": left_out,
             "budget": budget,
             "charsUsed": used,
             "unknownTerms": outcome.unknown_terms,
@@ -918,6 +1044,7 @@ fn cmd_search(args: &Args) -> Result<(), String> {
             text_index::MIN_TOKEN_LEN
         );
     }
+    say_left_out(left_out);
     if !outcome.unknown_terms.is_empty() {
         println!("never on screen: {}", outcome.unknown_terms.join(", "));
     }
@@ -955,7 +1082,7 @@ fn cmd_search(args: &Args) -> Result<(), String> {
         );
         println!("     {}", hit.path);
         if !hit.terms.is_empty() {
-            println!("     kw: {}", hit.terms.join(", "));
+            println!("     kw: {}", words(&hit.terms, raw).join(", "));
         }
         println!("     {body}");
         println!();
@@ -983,6 +1110,13 @@ fn cmd_timeline(args: &Args) -> Result<(), String> {
     let width = args.number("bucket", text_index::DEFAULT_BUCKET_HOURS as usize)? as u32;
     let topics_file = topics::load(&root);
     let mut buckets = topics::timeline_with_topics(&index, &options, width, &topics_file);
+    if !args.raw() {
+        for bucket in buckets.iter_mut() {
+            for list in [&mut bucket.terms, &mut bucket.notable, &mut bucket.topics] {
+                *list = redact::plain_words(list);
+            }
+        }
+    }
     if !args.is_set("hashes") {
         for bucket in buckets.iter_mut() {
             bucket.hashes.clear();
@@ -1227,7 +1361,9 @@ fn cmd_show(args: &Args) -> Result<(), String> {
     let raw = args.raw();
     let text = fs::read_to_string(text_index::text_file_path(&texts, &doc.hash))
         .map_err(|error| format!("no extracted text for {}: {error}", doc.hash))?;
-    let body = maybe_redact(&text, raw);
+    let privacy = Privacy::load(&root, args)?;
+    let private = privacy.reason(&root, &doc.hash);
+    let body = private.as_deref().map_or_else(|| privacy.clean(&doc.hash, maybe_redact(&text, raw)), withheld);
 
     let members = index.group_members(doc_index);
     let mut deltas: Vec<(String, Vec<String>)> = Vec::new();
@@ -1237,20 +1373,23 @@ fn cmd_show(args: &Args) -> Result<(), String> {
                 .unwrap_or_default();
         for member in members.iter().skip(1) {
             let member_doc = &index.docs[*member];
+            if privacy.reason(&root, &member_doc.hash).is_some() {
+                continue;
+            }
             let member_text =
                 fs::read_to_string(text_index::text_file_path(&texts, &member_doc.hash)).unwrap_or_default();
             let novel = text_index::novel_lines(&representative, &member_text);
             if !novel.is_empty() {
                 deltas.push((
                     member_doc.hash.clone(),
-                    novel.into_iter().map(|line| maybe_redact(&line, raw)).collect(),
+                    novel.into_iter().map(|line| privacy.clean(&member_doc.hash, maybe_redact(&line, raw))).collect(),
                 ));
             }
         }
     }
 
     if args.json() {
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "hash": doc.hash,
             "path": doc.path,
             "at": text_index::format_datetime(doc.ts),
@@ -1258,7 +1397,7 @@ fn cmd_show(args: &Args) -> Result<(), String> {
             "folder": doc.folder,
             "chars": doc.chars,
             "rank": rank_name(doc.rank),
-            "keywords": doc.terms,
+            "keywords": words(&doc.terms, raw),
             "groupSize": members.len(),
             "redacted": !raw,
             "text": body,
@@ -1267,6 +1406,9 @@ fn cmd_show(args: &Args) -> Result<(), String> {
                 "lines": lines,
             })).collect::<Vec<_>>(),
         });
+        if let Some(reason) = &private {
+            withhold(&mut payload, reason);
+        }
         println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
         return Ok(());
     }
@@ -1622,6 +1764,40 @@ fn cmd_blank(args: &Args) -> Result<(), String> {
     }
     println!("{measured} new images looked at, {marked} newly marked blank, {} in all.", paths.len());
     Ok(())
+}
+
+/// `icat private`: looks through what is new, or lists what was found. Prints no text of any screen.
+fn cmd_private(args: &Args) -> Result<(), String> {
+    use crate::private_info;
+    let root = resolve_root(args)?;
+    let trouble = if args.is_set("list") {
+        None
+    } else {
+        let settings = load_cli_settings();
+        apply_idle_ttl(&settings);
+        let server = crate::sorting::Server { endpoint: vision_endpoint(&settings), model: vision_model(&settings), api_key: vision_api_key(&settings) };
+        let outcome = private_info::run(&root, &server, &|| false, &reporter("asked"))?;
+        println!(
+            "{} images looked through, {} judged by the model, {} still waiting, {} labels changed.",
+            outcome.looked, outcome.asked, outcome.waiting, outcome.changed
+        );
+        outcome.stopped
+    };
+    let config = load_library_config(&root);
+    for field in [private_info::FIELD, private_info::MONEY] {
+        let found = private_info::found(&root, field)?;
+        let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+        for (value, hash) in &found {
+            *counts.entry(value).or_insert(0) += 1;
+            if args.is_set("list") {
+                println!("{field}: {value}  {hash}  {}", config.images.get(hash).map_or("", |image| image.last_known_path.as_str()));
+            }
+        }
+        for (value, count) in counts {
+            println!("{count:>6}  {field}: {value}");
+        }
+    }
+    trouble.map_or(Ok(()), Err)
 }
 
 /// `icat history`: the overview, one image's past, or going back.

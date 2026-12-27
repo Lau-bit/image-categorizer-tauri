@@ -432,6 +432,8 @@ body.pointer-dragging .category-row > .category-rename-button {
 .label-row { grid-template-columns: minmax(0, 1fr); padding-left: 0; }
 .label-row:hover .count-pill,
 .label-row:has(:focus-visible) .count-pill { visibility: visible; }
+.image-card.with-finds .card-controls { flex-wrap: wrap; }
+.image-card.with-finds .category-select { flex: 1 1 calc(50% - 3px); }
 .older-categories > summary { cursor: pointer; list-style: none; }
 .older-categories > summary::-webkit-details-marker { display: none; }
 .older-categories:not(.is-older) > summary { pointer-events: none; }

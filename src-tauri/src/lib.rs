@@ -39,6 +39,7 @@ mod ocr;
 use ocr::{analyze_image_text, extract_image_text};
 
 mod blank;
+mod private_info;
 
 mod thumbnails;
 use thumbnails::{ensure_thumbnail, THUMBNAIL_DIR_NAME};
@@ -600,6 +601,8 @@ struct ImageView {
     title: Option<String>,
     // "low quality" or "previously pinned", whatever the category says.
     mark: Option<String>,
+    private: Option<String>,
+    money: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2113,6 +2116,8 @@ fn scan_and_reconcile_cancellable(
             level: labels.get(&image.hash).and_then(|label| label.level.clone()),
             title: labels.get(&image.hash).and_then(|label| label.title.clone()),
             mark: labels.get(&image.hash).and_then(|label| label.mark.clone()),
+            private: labels.get(&image.hash).and_then(|label| label.private.clone()),
+            money: labels.get(&image.hash).and_then(|label| label.money.clone()),
         });
     }
 
@@ -4141,18 +4146,18 @@ fn use_sorting(root: String) -> Result<usize, String> {
 #[derive(Debug, Serialize)]
 struct LabelsView {
     types: Vec<sorting::Type>,
-    /// Image → type, level, title, mark.
-    labels: HashMap<String, (Option<String>, Option<String>, Option<String>, Option<String>)>,
+    /// Image → type, level, title, mark, private, money.
+    labels: HashMap<String, [Option<String>; 6]>,
 }
 
 /// The labels in force, for bringing the grid up to date without looking through the folders again.
 #[tauri::command(async)]
 fn get_labels(root: String) -> Result<LabelsView, String> {
     let (types, labels) = labels_in_force(&root_path(&root)?);
-    Ok(LabelsView { types, labels: labels.into_iter().map(|(hash, label)| (hash, (label.kind, label.level, label.title, label.mark))).collect() })
+    Ok(LabelsView { types, labels: labels.into_iter().map(|(hash, label)| (hash, [label.kind, label.level, label.title, label.mark, label.private, label.money])).collect() })
 }
 
-/// Sets the type, the NSFW level or the mark of images by hand.
+/// Sets one label of images by hand.
 #[tauri::command(async)]
 fn set_label(root: String, hashes: Vec<String>, field: String, value: String) -> Result<usize, String> {
     let root = root_path(&root)?;
@@ -4161,6 +4166,8 @@ fn set_label(root: String, hashes: Vec<String>, field: String, value: String) ->
         "type" => sorting::types(&db)?.iter().any(|kind| kind.name == value),
         "level" => ["guest safe", "safe", "suggestive", "nudity", "explicit"].contains(&value.as_str()),
         "mark" => ["low quality", blank::MARK, "previously pinned"].contains(&value.as_str()),
+        private_info::FIELD => private_info::VALUES.contains(&value.as_str()),
+        private_info::MONEY => value == private_info::NOTHING || private_info::PAGES.contains(&value.as_str()),
         _ => false,
     };
     if !known {
@@ -6061,6 +6068,8 @@ fn library_view_from_records(root: &Path, config: &LibraryConfig) -> LibraryView
             level: None,
             title: None,
             mark: marked.get(hash).cloned(),
+            private: None,
+            money: None,
         });
     }
 
@@ -7846,7 +7855,23 @@ fn catch_up_sorting(app: &AppHandle, root: &Path, stop: &(dyn Fn() -> bool + Syn
         let _sidecar_lock = SidecarLock::acquire(root);
         sorting::use_answers(root)?;
     }
+    if !stop() && trouble.is_none() {
+        trouble = check_private(app, root, stop).unwrap_or_else(Some);
+    }
     trouble.map_or(Ok(sorted), Err)
+}
+
+/// Looks for passwords, banking and identity papers in the text of images that are new or have more to read.
+/// Returns what stopped it, if anything did.
+fn check_private(app: &AppHandle, root: &Path, stop: &(dyn Fn() -> bool + Sync)) -> Result<Option<String>, String> {
+    let settings = load_app_settings(app);
+    apply_idle_ttl(&settings);
+    let server = sorting::Server { endpoint: vision_endpoint(&settings), model: vision_model(&settings), api_key: vision_api_key(&settings) };
+    let report = |processed: usize, total: usize| {
+        let _ = app.emit("vision-analysis-progress", TextAnalysisProgress { processed, total, current_name: "looking for banking and passwords".to_string() });
+    };
+    let outcome = model_lease::with_claim(app, &server.model, || private_info::run(root, &server, stop, &report))?;
+    Ok(outcome.stopped.filter(|_| !stop()))
 }
 
 fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunScope) -> VisionTally {
@@ -9205,6 +9230,8 @@ mod pending_selection_tests {
             level: None,
             title: None,
             mark: None,
+            private: None,
+            money: None,
         }
     }
 

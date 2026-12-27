@@ -943,7 +943,7 @@ function visibleImages() {
     images = images.filter(image => !(imageTypes.inUse() ? image.type : image.category));
   } else if (state.currentView === 'label') {
     const { field, value } = state.currentLabel;
-    images = images.filter(image => image[field] === value);
+    images = images.filter(image => (value === imageTypes.ANY ? imageTypes.has(image, field) : image[field] === value));
   } else if (state.currentView === 'category') {
     images = images.filter(image => image.category === state.currentCategory);
   } else if (state.currentView === 'imageSet') {
@@ -1352,6 +1352,7 @@ function buildImageCard(image) {
   card.className = 'image-card';
   card.classList.toggle('is-nsfw', isNsfw(image));
   card.classList.toggle('by-type', imageTypes.inUse());
+  card.classList.toggle('with-finds', imageTypes.inUse() && imageTypes.inFinds());
   card.dataset.hash = image.hash;
   card.dataset.path = image.path;
   card.dataset.name = image.name;
@@ -1399,7 +1400,7 @@ function buildImageCard(image) {
     : '';
   const meta = card.querySelector('.file-meta');
   meta.textContent =
-    `${formatDate(image.modifiedMs)} · ${formatBytes(image.size)}${folderText}${nsfwBadge}${badge}`;
+    `${formatDate(image.modifiedMs)} · ${formatBytes(image.size)}${folderText}${nsfwBadge}${imageTypes.privateBadge(image)}${badge}`;
   meta.title = meta.textContent;
   const summaryLines = analysisSummary(image);
   const summary = card.querySelector('.analysis-summary');
@@ -1435,6 +1436,12 @@ const TILE_SHRINK_LIMIT = 0.85;
 const VIRTUAL_BUFFER_ROWS = 3;
 
 function estimatedCardHeight() {
+  // Cards in the Money and Keep off servers lists are a row of pickers taller.
+  const finds = imageTypes.inUse() && imageTypes.inFinds();
+  if (state.cardHeightInFinds !== finds) {
+    state.cardHeightInFinds = finds;
+    state.cardHeight = null;
+  }
   return state.cardHeight || tileSize() + 92;
 }
 
@@ -3963,7 +3970,7 @@ function categoryDropTargetFromPoint(x, y) {
   if (categoryRow?.dataset.labelField) {
     const { labelField: field, labelValue: value } = categoryRow.dataset;
     // Whether an image was fully checked is not something to say by hand.
-    return ['unsure', 'not checked'].includes(value) ? null : { element: categoryRow, label: { field, value } };
+    return ['unsure', 'not checked', imageTypes.ANY].includes(value) ? null : { element: categoryRow, label: { field, value } };
   }
   if (categoryRow?.dataset.categoryName) {
     return { element: categoryRow, category: categoryRow.dataset.categoryName };

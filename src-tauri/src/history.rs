@@ -250,6 +250,9 @@ pub struct InForce {
     pub title: Option<String>,
     /// "low quality", "blank" or "previously pinned".
     pub mark: Option<String>,
+    /// What could be used against the user, and the kind of page of their own money (`private_info`).
+    pub private: Option<String>,
+    pub money: Option<String>,
 }
 
 /// The images that carry a mark. Set in a viewer or here, or taken over from the older categories.
@@ -263,7 +266,7 @@ pub fn marked(root: &Path) -> Result<HashMap<String, String>, String> {
 pub fn in_force(root: &Path) -> Result<HashMap<String, InForce>, String> {
     let db = open(root)?;
     let mut statement =
-        db.prepare("SELECT hash, field, value FROM labels WHERE field IN ('type', 'level', 'title', 'mark') AND value IS NOT NULL").map_err(failed)?;
+        db.prepare("SELECT hash, field, value FROM labels WHERE field IN ('type', 'level', 'title', 'mark', 'private', 'money') AND value IS NOT NULL").map_err(failed)?;
     let mut rows = statement.query([]).map_err(failed)?;
     let mut labels: HashMap<String, InForce> = HashMap::new();
     while let Some(row) = rows.next().map_err(failed)? {
@@ -273,6 +276,8 @@ pub fn in_force(root: &Path) -> Result<HashMap<String, InForce>, String> {
             "type" => label.kind = value,
             "level" => label.level = value,
             "mark" => label.mark = value,
+            "private" => label.private = value,
+            "money" => label.money = value,
             _ => label.title = value,
         }
     }

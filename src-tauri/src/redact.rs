@@ -45,23 +45,38 @@ fn rules() -> &'static Vec<Rule> {
 
         // Provider-shaped keys. `sk-` covers the LM Studio and OpenAI-style tokens this machine
         // actually holds; the app's own `visionApiKey` is exactly this shape.
-        push("key", r"\bsk-[A-Za-z0-9_\-]{6,}(?::[A-Za-z0-9_\-]{6,})?", 0);
+        // The same list is in high-text-viewer/lib/redact.mjs: change them together.
+        push("key", r"\b(?:sk|pk|rk)[-_][A-Za-z0-9_\-]{6,}(?::[A-Za-z0-9_\-]{6,})?", 0);
         push("key", r"\bAKIA[0-9A-Z]{16}\b", 0);
-        push("key", r"\bghp_[A-Za-z0-9]{20,}\b", 0);
-        push("key", r"\bxox[baprs]-[A-Za-z0-9\-]{10,}", 0);
+        push("key", r"\bgh[pousr]_[A-Za-z0-9]{16,}|\bgithub_pat_[A-Za-z0-9_]{16,}|\bglpat-[A-Za-z0-9_\-]{16,}", 0);
+        push("key", r"\bxox[baprs]-[A-Za-z0-9\-]{10,}|\bAIza[A-Za-z0-9_\-]{20,}|\b(?:hf|npm|gsk)_[A-Za-z0-9]{16,}|\bxai-[A-Za-z0-9]{16,}", 0);
+        push("key", r"\b\d{8,10}:[A-Za-z0-9_\-]{30,}", 0);
 
-        // `secret = value`, in whatever punctuation the surrounding UI used. Only the value goes.
+        // `secret = value`, in whatever punctuation the surrounding UI used. Only the value goes. The name may
+        // be part of a longer one (OPENAI_API_KEY) and either side may be quoted, as in JSON.
         push(
             "assignment",
-            r"(?i)\b(api[_\- ]?key|apikey|access[_\- ]?token|auth[_\- ]?token|client[_\- ]?secret|secret|password|passwd|pwd|token)\b\s*[:=]\s*([^\s,;{}\[\]\x22']{4,})",
+            r#"(?i)\b[\w\-]*?(api[_\- ]?key|(?:access|secret|private|signing|encryption)[_\- ]?key|secret|password|passwd|passphrase|passcode|pwd|token|salasana(?:si)?)["'”’`]?\s*[:=]\s*["'“”‘’`]?([^\s,;{}\[\]"'“”‘’`]{4,})"#,
             2,
         );
+        push("key", r"(?i)(?:key|token|secret|avain)\b[^\w]{0,6}([0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12})", 1);
+        push("url", r"(?i)[?&#](?:key|sig|signature|code|auth|session|sid)=([^&\s]{8,})", 1);
+        push("url", r"://[^\s/:@]+:([^\s/@]{3,})@", 1);
+
+        // Codes that let someone in while they last. A bare "code" only with six digits, so that error codes stay.
+        push(
+            "code",
+            r"(?i)\b(?:(?:verification|security|login|log-in|sign-in|one-time|confirmation|authentication|backup)\s+code|otp|pin|passcode|(?:vahvistus|turva|kirjautumis|kertakäyttö|pin-?)\s?koodi(?:si)?|tunnusluku(?:si)?)\b[^\w\n]{0,6}(?:(?:is|on)\b)?[^\w]{0,6}(\d{3}[ \-]\d{3}|\d{4,8})\b",
+            1,
+        );
+        push("code", r"(?i)\b(?:code|koodi|koodisi)\b[^\w\n]{0,6}(?:(?:is|on)\b)?[^\w]{0,6}(\d{3}[ \-]?\d{3})\b", 1);
+        push("code", r"(?i)\b(\d{3}[ \-]?\d{3})\s+(?:is your|on )[^\n]{0,30}(?:code|koodi)", 1);
 
         push("token", r"(?i)\bbearer\s+([A-Za-z0-9._\-]{16,})", 1);
 
         // A JWT is three base64url segments; matched on its own because the generic long-run rule
         // below would only catch part of it.
-        push("token", r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b", 0);
+        push("token", r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]{8,})?\b", 0);
 
         push("private-key", r"-----BEGIN[A-Z ]*PRIVATE KEY-----", 0);
 
@@ -112,12 +127,75 @@ pub fn redact(text: &str) -> (String, RedactionReport) {
         }
     }
 
+    // Account and card numbers and personal identity codes, told by their check digits.
+    let mut numbers = crate::private_info::numbers(&out);
+    numbers.sort_by_key(|(_, range)| std::cmp::Reverse(range.start));
+    let mut before = usize::MAX;
+    for (kind, range) in numbers {
+        if range.end <= before {
+            before = range.start;
+            out.replace_range(range, &format!("[redacted:{kind}]"));
+            report.replacements += 1;
+        }
+    }
+
     (out, report)
 }
 
 /// Convenience for the common case where only the text is wanted.
 pub fn redact_text(text: &str) -> String {
     redact(text).0
+}
+
+/// An excerpt can lose the "password:" before a value. So the whole is cleaned first, and a word that is gone
+/// from it goes from the excerpt too.
+pub fn redact_part(part: &str, whole: &str) -> String {
+    let clean = redact_text(whole);
+    let part = redact_text(part);
+    let known = |word: &str| word.contains("[redacted:") || clean.contains(word.trim_matches('…'));
+    let mut out = String::with_capacity(part.len());
+    for piece in part.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end();
+        if word.is_empty() || known(word) {
+            out.push_str(piece);
+        } else {
+            out.push_str("[redacted]");
+            out.push_str(&piece[word.len()..]);
+        }
+    }
+    out
+}
+
+/// For a screen that is known to show credentials: whatever looks like one goes, label or not. Too blunt for the
+/// rest of the library, where it would take product names and dates.
+pub fn redact_strictly(text: &str) -> String {
+    static CODE: OnceLock<Regex> = OnceLock::new();
+    let code = CODE.get_or_init(|| Regex::new(r"\b\d{3}[ \-]\d{3}\b|\b\d{4,}\b").expect("a pattern of this file"));
+    let looks_made = |word: &str| {
+        let has = |kind: fn(&char) -> bool| word.chars().any(|letter| kind(&letter));
+        let (lower, upper, digit) = (has(|c| c.is_lowercase()), has(|c| c.is_uppercase()), has(char::is_ascii_digit));
+        word.chars().count() >= 8 && digit && (lower || upper) && !word.contains("[redacted:")
+    };
+    let clean = redact_text(text);
+    let clean = code.replace_all(&clean, "[redacted:code]");
+    clean
+        .split_inclusive(char::is_whitespace)
+        .map(|piece| {
+            let word = piece.trim_end();
+            if looks_made(word) { format!("[redacted]{}", &piece[word.len()..]) } else { piece.to_string() }
+        })
+        .collect()
+}
+
+/// Words that stood on a screen, without the ones that may be a piece of a credential: a word taken out of its
+/// line has nothing around it that a rule could go by, and a random string is just what ranks as a keyword.
+pub fn plain_words(words: &[String]) -> Vec<String> {
+    let suspicious = |word: &str| {
+        let digits = word.chars().filter(char::is_ascii_digit).count();
+        let letters = word.chars().filter(|letter| letter.is_alphabetic()).count();
+        (letters == 0 && digits >= 6) || (word.chars().count() >= 10 && digits >= 2 && letters >= 2) || word.chars().count() >= 32
+    };
+    words.iter().filter(|word| !word.split_whitespace().any(suspicious)).map(|word| redact_text(word)).collect()
 }
 
 #[cfg(test)]
@@ -171,6 +249,56 @@ mod tests {
         let out = redact_text("mail from someone@example.com about the build");
         assert!(!out.contains("someone@example.com"), "{out}");
         assert!(out.contains("about the build"));
+    }
+
+    #[test]
+    fn removes_account_and_identity_numbers() {
+        let out = redact_text("tili FI21 1234 5600 0007 85, kortti 4111 1111 1111 1111, 131052-308T ok");
+        assert_eq!(out, "tili [redacted:banking], kortti [redacted:banking], [redacted:identity] ok");
+    }
+
+    #[test]
+    fn removes_credentials_however_the_screen_wrote_them() {
+        // Made up. Kept in step with high-text-viewer/test/redact.test.mjs.
+        for text in [
+            "OPENAI_API_KEY=Example0Value9",
+            "\"password\": \"Example0Value9\"",
+            "apiKey: 'Example0Value9'",
+            "Salasana: Example0Value9",
+            "https://user:Example0Value9@host/x",
+            "https://host/x?key=Example0Value9&a=1",
+            "sk_live_Example0Value9",
+            "Password:\nExample0Value9",
+        ] {
+            assert!(!redact_text(text).contains("Example0Value9"), "{text} -> {}", redact_text(text));
+        }
+        assert_eq!(redact_text("License key 01234567-1111-2222-3333-444455556666"), "License key [redacted:key]");
+        assert_eq!(redact_text("session 01234567-1111-2222-3333-444455556666"), "session 01234567-1111-2222-3333-444455556666");
+        for text in ["Your code is 481 516", "Enter code: 481516", "vahvistuskoodi 481516", "Security code\n481516", "481516 is your Example code", "PIN 4815"] {
+            let out = redact_text(text);
+            assert!(out.contains("[redacted:code]") && !out.contains("4815"), "{text} -> {out}");
+        }
+        for text in ["os error 5", "exit code 143", "error code 10054", "max_tokens: 3000", "code city 2026", "port 5702", "the token was rejected", "pinned 4815 images"] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
+    #[test]
+    fn an_excerpt_cannot_lose_the_label_and_keep_the_value() {
+        let whole = "Server settings\nPassword: Correcthorse\nPort 5702 is open";
+        assert_eq!(redact_part("…Correcthorse\nPort 5702 is…", whole), "[redacted]\nPort 5702 is…");
+        assert_eq!(redact_part("Port 5702", whole), "Port 5702");
+    }
+
+    #[test]
+    fn a_screen_known_to_show_credentials_loses_everything_that_looks_like_one() {
+        assert_eq!(redact_strictly("Sign in\nX_ab9cdEfGH\n481516 or 481 516 for Example"), "Sign in\n[redacted]\n[redacted:code] or [redacted:code] for Example");
+    }
+
+    #[test]
+    fn keywords_lose_what_may_be_a_piece_of_a_key() {
+        let words = ["webview2", "481516", "a8f3kd02mslq", "tauri", "gpt-5.6"].map(String::from);
+        assert_eq!(plain_words(&words), ["webview2", "tauri", "gpt-5.6"]);
     }
 
     #[test]
