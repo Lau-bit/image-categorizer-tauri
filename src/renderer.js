@@ -805,7 +805,7 @@ function syncAutoRefreshControls() {
   els.autoRefreshVisionInput.checked = autoRefresh.runVision;
   els.autoRefreshVisionMinutesInput.value = String(autoRefresh.visionMinutes ?? 30);
   els.autoRefreshTitlesInput.checked = autoRefresh.runTitles;
-  els.autoRefreshTitlesMinutesInput.value = String(autoRefresh.titlesMinutes ?? 30);
+  els.autoRefreshTitlesMinutesInput.value = String(autoRefresh.titlesMinutes ?? 60);
   els.autoRefreshGpuWaitInput.checked = autoRefresh.gpuWait;
   els.autoRefreshLowPriorityInput.checked = autoRefresh.lowPriority;
   els.autoRefreshToastInput.checked = autoRefresh.toast;
@@ -857,7 +857,7 @@ async function saveAutoRefreshSettings() {
     // no-limit value and must only ever come from someone actually typing it.
     visionMinutes: normalizeVisionMinutes(els.autoRefreshVisionMinutesInput.value),
     runTitles: els.autoRefreshTitlesInput.checked,
-    titlesMinutes: normalizeLimitMinutes(els.autoRefreshTitlesMinutesInput.value, state.autoRefresh?.titlesMinutes ?? 30),
+    titlesMinutes: normalizeLimitMinutes(els.autoRefreshTitlesMinutesInput.value, state.autoRefresh?.titlesMinutes ?? 60),
     gpuWait: els.autoRefreshGpuWaitInput.checked,
     lowPriority: els.autoRefreshLowPriorityInput.checked,
     toast: els.autoRefreshToastInput.checked,

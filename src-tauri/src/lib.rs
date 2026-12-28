@@ -222,8 +222,9 @@ const DEFAULT_VISION_LIMIT_MINUTES: u32 = 30;
 /// The backlog that motivated it was 22,571 frames, about 5 minutes of reading at the measured
 /// 14 ms a frame — but the pass opens with a full scan of the root and the run fires whenever the
 /// machine wakes after 04:00, i.e. often while someone is sitting at it. A bound keeps a backlog of
-/// any size (a new library, a re-read after an OCR change) from becoming an afternoon of load.
-const DEFAULT_TITLE_LIMIT_MINUTES: u32 = 30;
+/// any size (a new library, a re-read after an OCR change) from becoming an afternoon of load. An
+/// hour since 2026-12-28, the standard length of one run in every app here.
+const DEFAULT_TITLE_LIMIT_MINUTES: u32 = 60;
 
 /// Upper bound on the configured limit — a day. Past this the setting is indistinguishable from the
 /// unlimited option it already has (`0`), and a typo'd four-digit number should not silently mean
