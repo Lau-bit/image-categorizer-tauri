@@ -41,6 +41,7 @@ window.categorizerAPI = {
   setDarkMode: darkMode => invoke('set_dark_mode', { darkMode }),
   setBlurHoverReveal: reveal => invoke('set_blur_hover_reveal', { reveal }),
   setBlurNsfw: blurNsfw => invoke('set_blur_nsfw', { blurNsfw }),
+  setBlurUnchecked: blur => invoke('set_blur_unchecked', { blur }),
 
   // Automatic daily refresh (headless, Task-Scheduler-driven)
   getAutoRefreshSettings: () => invoke('get_auto_refresh_settings'),
@@ -200,6 +201,8 @@ window.categorizerAPI = {
   applyRulesNow: root => invoke('apply_rules_now', { root }),
   getRatingOverview: root => invoke('get_rating_overview', { root }),
   getHistoryOverview: root => invoke('get_history_overview', { root }),
+  // The whole description, text and labels of one image; the library view only has their lengths.
+  getImageDetails: (root, hash) => invoke('get_image_details', { root, hash }),
   getImageHistory: (root, hash) => invoke('get_image_history', { root, hash }),
   goBack: (root, at, { allowMilder = false, apply = false } = {}) => invoke('go_back', { root, at, allowMilder, apply }),
   returnToNewestLabels: root => invoke('return_to_newest_labels', { root }),

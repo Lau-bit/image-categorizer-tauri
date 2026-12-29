@@ -244,6 +244,8 @@ struct AppSettings {
     /// Hovering a blurred thumbnail reveals it. Off until it is switched on; holding B always works.
     #[serde(default)]
     blur_hover_reveal: bool,
+    /// Whether the blur also covers images nobody has rated yet, in All Images. `None` = it does.
+    blur_unchecked: Option<bool>,
     #[serde(default)]
     known_roots: Vec<String>,
     #[serde(default)]
@@ -455,6 +457,7 @@ struct AppSettingsView {
     dark_mode: bool,
     blur_nsfw: bool,
     blur_hover_reveal: bool,
+    blur_unchecked: bool,
     known_roots: Vec<KnownRootView>,
 }
 
@@ -807,6 +810,7 @@ fn app_settings_view(app: &AppHandle) -> AppSettingsView {
         dark_mode: settings.dark_mode.unwrap_or(true),
         blur_nsfw: settings.blur_nsfw,
         blur_hover_reveal: settings.blur_hover_reveal,
+        blur_unchecked: settings.blur_unchecked.unwrap_or(true),
         known_roots,
     }
 }
@@ -2265,6 +2269,14 @@ fn set_dark_mode(app: AppHandle, dark_mode: bool) -> Result<AppSettingsView, Str
 fn set_blur_hover_reveal(app: AppHandle, reveal: bool) -> Result<AppSettingsView, String> {
     let mut settings = load_app_settings(&app);
     settings.blur_hover_reveal = reveal;
+    save_app_settings(&app, &settings)?;
+    Ok(app_settings_view(&app))
+}
+
+#[tauri::command]
+fn set_blur_unchecked(app: AppHandle, blur: bool) -> Result<AppSettingsView, String> {
+    let mut settings = load_app_settings(&app);
+    settings.blur_unchecked = Some(blur);
     save_app_settings(&app, &settings)?;
     Ok(app_settings_view(&app))
 }
@@ -4110,6 +4122,50 @@ fn return_to_newest(root: &Path) -> Result<usize, String> {
 #[tauri::command(async)]
 fn get_history_overview(root: String) -> Result<history::Overview, String> {
     history::overview(&root_path(&root)?)
+}
+
+/// Everything the analyses wrote about one image, whole. The library view carries only how long the
+/// description and the extracted text are: 70,000 of each would not fit in it.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageDetails {
+    description: String,
+    window_title: String,
+    app_or_site: String,
+    location: String,
+    tags: Vec<String>,
+    /// What the content rating is worked out from. `None` when there is no record.
+    facts: Option<records::Facts>,
+    /// The text read off the image.
+    text: String,
+    /// Type, topic, place, people and the rest, by field.
+    labels: HashMap<String, String>,
+}
+
+#[tauri::command(async)]
+fn get_image_details(root: String, hash: String) -> Result<ImageDetails, String> {
+    image_details(&root_path(&root)?, &hash)
+}
+
+fn image_details(root: &Path, hash: &str) -> Result<ImageDetails, String> {
+    let mut details = ImageDetails {
+        text: fs::read_to_string(text_index::text_file_path(&text_dir_path(root), hash)).unwrap_or_default(),
+        labels: history::labels_of(root, hash)?,
+        ..Default::default()
+    };
+    if let Some(record) = records::by_hash(root, [hash]).remove(hash) {
+        details.description = record.description;
+        details.window_title = record.title;
+        details.app_or_site = record.app_or_site;
+        details.location = record.location;
+        details.tags = record.tags;
+        details.facts = Some(record.facts);
+    } else {
+        // Described before there were records: one text file, with the title and place in it.
+        let file = root.join(VISION_DESC_DIR_NAME).join(format!("{hash}.txt"));
+        details.description = fs::read_to_string(file).unwrap_or_default();
+    }
+    Ok(details)
 }
 
 #[tauri::command(async)]
@@ -10895,6 +10951,7 @@ pub fn run() {
             get_rating_overview,
             get_history_overview,
             get_image_history,
+            get_image_details,
             go_back,
             return_to_newest_labels,
             accept_lower_levels,
@@ -10985,6 +11042,7 @@ pub fn run() {
             float_window::resize_float,
             set_blur_hover_reveal,
             set_blur_nsfw,
+            set_blur_unchecked,
             set_dark_mode,
             set_folder_analysis_included,
             set_category_analysis_included,
@@ -11661,6 +11719,29 @@ mod history_tests {
         let runs = history::overview(&root).unwrap().runs;
         assert_eq!(runs.len(), 1);
         assert_eq!((runs[0].model.as_str(), runs[0].items, runs[0].ended_at.is_some()), ("one", 2, true));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_details_of_an_image_are_whole() {
+        let root = scratch("details");
+        let long = "A road through a forest. ".repeat(200).trim().to_string();
+        let record = records::Record { description: long.clone(), title: "Maps".into(), tags: vec!["road".into()], ..Default::default() };
+        records::save(&records::open(&root).unwrap(), "a", &records::Reply::Record(Box::new(record)), None, "one", &now_iso()).unwrap();
+        history::set_by_person(&mut history::open(&root).unwrap(), "topic", "driving", &["a".to_string()]).unwrap();
+        let text_file = text_index::text_file_path(&text_dir_path(&root), "a");
+        fs::create_dir_all(text_file.parent().unwrap()).unwrap();
+        fs::write(&text_file, "word ".repeat(5000)).unwrap();
+
+        let found = image_details(&root, "a").unwrap();
+        assert_eq!((found.description, found.window_title.as_str(), found.tags), (long, "Maps", vec!["road".to_string()]));
+        assert_eq!((found.text.len(), found.labels["topic"].as_str()), (25_000, "driving"));
+
+        // One nobody has looked at has nothing, and one from before the records has its text file.
+        assert_eq!(image_details(&root, "b").unwrap().description, "");
+        fs::create_dir_all(root.join(VISION_DESC_DIR_NAME)).unwrap();
+        fs::write(root.join(VISION_DESC_DIR_NAME).join("c.txt"), "An older description.").unwrap();
+        assert_eq!(image_details(&root, "c").unwrap().description, "An older description.");
         let _ = fs::remove_dir_all(&root);
     }
 

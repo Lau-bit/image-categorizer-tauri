@@ -6,6 +6,8 @@
     <title>Image Categorizer</title>
     <link rel="stylesheet" href="styles.css">
     <script src="api.js" defer></script>
+    <!-- Shared: written in app-styles/src, never edited here. -->
+    <script src="numbers.js" data-prefix="icat" defer></script>
     <script src="renderer.js" defer></script>
     <script src="viewer.js" defer></script>
     <script src="types.js" defer></script>
@@ -201,7 +203,7 @@
               <span id="status-message" class="status-message"></span>
               <button id="status-dismiss" class="status-dismiss" type="button" title="Dismiss this message" aria-label="Dismiss status message" hidden>&#10005;</button>
             </span>
-            <button id="blur-nsfw-button" class="button compact secondary toggle-button" type="button" aria-pressed="false" title="Blur thumbnails in an NSFW folder, or that came out Suggestive, Nudity or Explicit. Hold B to see them all. Other images not analyzed yet are not blurred.">Blur NSFW</button>
+            <button id="blur-nsfw-button" class="button compact secondary toggle-button" type="button" aria-pressed="false" title="Blur thumbnails in an NSFW folder, or that came out Suggestive, Nudity or Explicit. In All Images also the ones not rated yet, unless that is switched off in Settings. Hold B to see them all.">Blur NSFW</button>
           </div>
           <div class="top-actions">
             <input id="search-input" class="search-input" type="search" placeholder="Search images — what they show, titles, text"
@@ -1004,6 +1006,16 @@
         </label>
 
         <label class="check-row">
+          <input id="blur-unchecked-input" type="checkbox">
+          <span>In All Images, Blur NSFW also covers images not rated yet</span>
+        </label>
+
+        <label class="check-row">
+          <input id="roll-numbers-input" type="checkbox">
+          <span>Counts roll to a new value</span>
+        </label>
+
+        <label class="check-row">
           <input id="dark-mode-input" type="checkbox">
           <span>Dark mode</span>
         </label>
@@ -1047,11 +1059,13 @@
       <div class="viewer-bar">
         <span class="viewer-name" id="viewer-name"></span>
         <span class="viewer-count" id="viewer-count"></span>
+        <button class="button compact secondary toggle-button" id="viewer-read" type="button" aria-pressed="false" title="Everything the analyses wrote about this image">Analysis</button>
         <button class="button compact secondary" id="viewer-float" type="button" title="Keep this image in its own window on top. Dragging it out of the app does the same.">Float</button>
         <button class="button compact secondary" id="viewer-close" type="button" title="Close (Esc)">Close</button>
       </div>
       <button class="viewer-step previous" id="viewer-previous" type="button" title="Previous (&#8592;)" aria-label="Previous image">&#8249;</button>
       <button class="viewer-step next" id="viewer-next" type="button" title="Next (&#8594;)" aria-label="Next image">&#8250;</button>
+      <aside class="viewer-analysis" id="viewer-analysis" aria-label="Analysis" tabindex="-1"></aside>
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite">

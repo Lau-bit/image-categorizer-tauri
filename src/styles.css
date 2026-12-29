@@ -1251,12 +1251,14 @@ body.pointer-dragging {
 }
 
 body.blur-nsfw:not(.reveal-held) .is-nsfw .thumb-image,
+body.blur-unchecked:not(.reveal-held) .is-unchecked .thumb-image,
 body.blur-nsfw:not(.reveal-held) .geo-worklist-shot.is-nsfw img {
   filter: blur(14px);
 }
 
 /* Its own setting, off by default: moving the mouse across the grid must not reveal things. */
 body.blur-nsfw.blur-hover-reveal:not(.reveal-held) .is-nsfw:hover .thumb-image,
+body.blur-unchecked.blur-hover-reveal:not(.reveal-held) .is-unchecked:hover .thumb-image,
 body.blur-nsfw.blur-hover-reveal:not(.reveal-held) .geo-worklist-shot.is-nsfw:hover img {
   filter: none;
 }
@@ -1296,9 +1298,35 @@ body.blur-nsfw.blur-hover-reveal:not(.reveal-held) .geo-worklist-shot.is-nsfw:ho
   font-size: 11px;
 }
 
+.analysis-box {
+  position: relative;
+}
+
+/* Over the end of the box, which is where the text is cut off. */
+.read-all-button {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  padding: 1px 0 1px 14px;
+  border: 0;
+  background: linear-gradient(to right, transparent, var(--panel) 12px);
+  color: var(--muted-strong);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+.read-all-button:hover,
+.read-all-button:focus-visible {
+  color: var(--text);
+  text-decoration: underline;
+}
+
 .analysis-summary {
   height: 66px;
-  padding: 6px 0 0;
+  /* The last line scrolls clear of the button over it. */
+  padding: 6px 0 16px;
   border-top: 1px solid var(--border);
   color: var(--muted);
   overflow-y: auto;
@@ -1490,9 +1518,57 @@ body.dialog-open .dialog-scrim {
   opacity: 0.85;
 }
 
-body.blur-nsfw:not(.reveal-held) .viewer-image.is-nsfw {
+body.blur-nsfw:not(.reveal-held) .viewer-image.is-nsfw,
+body.blur-unchecked:not(.reveal-held) .viewer-image.is-unchecked {
   filter: blur(40px);
 }
+
+body.blur-nsfw:not(.reveal-held) .viewer-analysis.is-nsfw > *,
+body.blur-unchecked:not(.reveal-held) .viewer-analysis.is-unchecked > * {
+  filter: blur(6px);
+}
+
+/* What the analyses wrote, beside the picture rather than over it. */
+.viewer-analysis {
+  display: none;
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: var(--viewer-analysis-width);
+  padding: 14px 18px 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-left: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  user-select: text;
+  cursor: text;
+}
+
+.image-viewer.is-reading {
+  --viewer-analysis-width: clamp(280px, 42%, 520px);
+  padding-right: calc(var(--viewer-analysis-width) + 52px);
+}
+
+.image-viewer.is-reading .viewer-analysis { display: block; }
+.image-viewer.is-reading .viewer-bar { right: var(--viewer-analysis-width); }
+.image-viewer.is-reading .viewer-step.next { right: calc(var(--viewer-analysis-width) + 6px); }
+
+.viewer-analysis h2 { margin: 0 0 12px; font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; }
+.viewer-analysis h3 { margin: 16px 0 4px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.viewer-analysis p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.viewer-analysis-note { color: var(--muted); }
+
+.viewer-analysis-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 12px;
+  margin: 16px 0 0;
+}
+
+.viewer-analysis-facts dt { color: var(--muted); }
+.viewer-analysis-facts dd { margin: 0; overflow-wrap: anywhere; }
 
 .viewer-bar {
   position: absolute;
@@ -4310,6 +4386,7 @@ body.light-mode .pipe-kind.is-llm { color: #6d3fb0; }
 
 /* The generated title says what a blurred picture shows, so it goes with the picture. */
 body.blur-nsfw:not(.reveal-held) .is-nsfw .file-title.is-generated,
+body.blur-unchecked:not(.reveal-held) .is-unchecked .file-title.is-generated,
 body.blur-nsfw:not(.reveal-held) .is-nsfw .sorted-line { filter: blur(6px); }
 .file-title.is-generated { white-space: normal; }
 /* Two lines for every title, long or short: the grid counts on all cards being equally tall. */

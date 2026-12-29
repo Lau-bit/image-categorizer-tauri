@@ -297,6 +297,8 @@ const els = {
   darkModeInput: document.getElementById('dark-mode-input'),
   blurNsfwButton: document.getElementById('blur-nsfw-button'),
   blurHoverInput: document.getElementById('blur-hover-input'),
+  blurUncheckedInput: document.getElementById('blur-unchecked-input'),
+  rollNumbersInput: document.getElementById('roll-numbers-input'),
   windowDefaultsStatus: document.getElementById('window-defaults-status'),
   saveWindowDefaultsButton: document.getElementById('save-window-defaults-button'),
   clearWindowDefaultsButton: document.getElementById('clear-window-defaults-button'),
@@ -455,11 +457,20 @@ function applyUiSettings() {
   const settings = state.settings;
   if (!settings) return;
   document.body.classList.toggle('light-mode', !settings.darkMode);
-  // One class on the body, so switching the blur never rebuilds the grid.
-  document.body.classList.toggle('blur-nsfw', !!settings.blurNsfw);
+  syncBlur();
   els.blurNsfwButton.setAttribute('aria-pressed', String(!!settings.blurNsfw));
   document.body.classList.toggle('blur-hover-reveal', !!settings.blurHoverReveal);
   els.blurHoverInput.checked = !!settings.blurHoverReveal;
+  els.blurUncheckedInput.checked = !!settings.blurUnchecked;
+  els.rollNumbersInput.checked = numbers.on;
+}
+
+// Classes on the body, so switching the blur never rebuilds the grid. The second one covers images nobody
+// has rated yet, and only in All Images: that is the one list nothing has filtered.
+function syncBlur() {
+  const blur = !!state.settings?.blurNsfw;
+  document.body.classList.toggle('blur-nsfw', blur);
+  document.body.classList.toggle('blur-unchecked', blur && !!state.settings.blurUnchecked && state.currentView === 'all');
 }
 
 function syncSettingsDialog() {
@@ -1025,9 +1036,12 @@ function countLabel(value) {
   return `${(count / 1000000).toFixed(count < 10000000 ? 1 : 0)}M`;
 }
 
-function setCountPill(element, value) {
+// `key` names the count of a row that is made anew on every render, so that the number rolls on from
+// the one last shown. A count that is not in yet reads 0, but nothing ever rolls from that 0.
+function setCountPill(element, value, key = element) {
   const count = Number(value) || 0;
-  element.textContent = countLabel(count);
+  const known = Boolean(state.library) && value != null;
+  numbers.set(element, known ? count : null, { key, format: known ? countLabel : () => countLabel(count) });
   element.title = count.toLocaleString();
 }
 
@@ -1048,14 +1062,14 @@ function renderSidebar() {
   els.unclassifiedTab.classList.toggle('active', state.currentView === 'unclassified');
   // An opened set still belongs to Geo, so the tab stays lit while browsing one.
   els.geoTab.classList.toggle('active', state.currentView === 'geo' || state.currentView === 'geoSet');
-  setCountPill(els.geoCount, state.geoSummary?.stats?.taggedTotal || 0);
+  setCountPill(els.geoCount, state.geoSummary?.stats?.taggedTotal);
   els.textTab.classList.toggle('active', state.currentView === 'text');
-  setCountPill(els.textCount, state.textStatus?.docs || 0);
+  setCountPill(els.textCount, state.textStatus?.docs);
   els.automationTab.classList.toggle('active', state.currentView === 'automation');
   els.analysisTab.classList.toggle('active', state.currentView === 'analysis');
   // The pill is what the next scheduled run would process, so a schedule with nothing to do reads
   // as a calm 0 rather than as an unknown. `is-clear` is what stops that 0 looking like a fault.
-  setCountPill(els.automationCount, state.autoQueue?.scheduledPending || 0);
+  setCountPill(els.automationCount, state.autoQueue?.scheduledPending);
   els.automationCount.classList.toggle('is-clear', (state.autoQueue?.scheduledPending || 0) === 0);
 
   els.categoryList.innerHTML = '';
@@ -1100,7 +1114,7 @@ function renderSidebar() {
       button.innerHTML = '<span class="category-name"></span><span class="count-pill"></span>';
       button.querySelector('.category-name').textContent = category.name;
       button.title = category.name;
-      setCountPill(button.querySelector('.count-pill'), categoryCounts.get(category.name) || 0);
+      setCountPill(button.querySelector('.count-pill'), categoryCounts.get(category.name) || 0, `category:${category.name}`);
       button.addEventListener('click', () => selectCategory(category.name));
 
       // Icons, not the words "Rename"/"Delete": those two labels cost 109px of a 232px row, which
@@ -1166,7 +1180,7 @@ function renderSidebar() {
       checkbox.addEventListener('change', () => setFolderAnalysisIncluded(folder.name, checkbox.checked));
       row.querySelector('.category-name').textContent = folder.name;
       row.querySelector('.category-name').title = folder.name;
-      setCountPill(row.querySelector('.count-pill'), folder.imageCount);
+      setCountPill(row.querySelector('.count-pill'), folder.imageCount, `folder:${folder.name}`);
       els.sourceFolderList.append(row);
     }
   }
@@ -1298,7 +1312,7 @@ function inNsfwFolder(relativePath) {
 
 // Whether the blur covers this image: one in an NSFW folder, or one that has been looked at and came out
 // Suggestive or stronger. A category set by hand counts first, then the content rating; the category NudeNet gave
-// it stands in where there is no rating, or no usable one. Not analyzed yet is never blurred.
+// it stands in where there is no rating, or no usable one. Not analyzed yet is `isUnchecked`.
 // "Guest safe" is a category made by hand to mean exactly that, so it outranks a model's rating.
 function isNsfw(image) {
   if (inNsfwFolder(image.relativePath)) return true;
@@ -1310,6 +1324,20 @@ function isNsfw(image) {
     return NSFW_RATINGS.has(image.rating);
   }
   return inCategory;
+}
+
+// Whether nothing has settled what this image shows: not rated yet, or rated without a usable answer. The
+// quick check counts for nothing here, because what it finds is a small part of what there is.
+function isUnchecked(image) {
+  if (isNsfw(image) || image.category === 'Guest safe' || image.mark === 'blank') return false;
+  const settled = level => !!level && !['unsure', 'refused', 'not checked'].includes(level);
+  return !settled(image.rating) && !(imageTypes.inUse() && settled(image.level));
+}
+
+/** Marks what the blur may cover: a card, or the opened picture. `false` clears it. */
+function markForBlur(element, image) {
+  element.classList.toggle('is-nsfw', !!image && isNsfw(image));
+  element.classList.toggle('is-unchecked', !!image && isUnchecked(image));
 }
 
 async function toggleBlurNsfw() {
@@ -1347,10 +1375,19 @@ async function saveBlurHoverReveal() {
   applyUiSettings();
 }
 
+async function saveBlurUnchecked() {
+  try {
+    state.settings = await window.categorizerAPI.setBlurUnchecked(els.blurUncheckedInput.checked);
+  } catch (error) {
+    showToast(errorText(error));
+  }
+  applyUiSettings();
+}
+
 function buildImageCard(image) {
   const card = document.createElement('article');
   card.className = 'image-card';
-  card.classList.toggle('is-nsfw', isNsfw(image));
+  markForBlur(card, image);
   card.classList.toggle('by-type', imageTypes.inUse());
   card.classList.toggle('with-finds', imageTypes.inUse() && imageTypes.inFinds());
   card.dataset.hash = image.hash;
@@ -1363,7 +1400,10 @@ function buildImageCard(image) {
     <div class="card-main">
       <div class="file-title"></div>
       <div class="file-meta"></div>
-      <div class="analysis-summary"></div>
+      <div class="analysis-box">
+        <div class="analysis-summary"></div>
+        <button class="read-all-button" type="button" title="Read everything the analyses wrote: the description, the text on screen and the labels">Read all</button>
+      </div>
       <div class="card-controls">
         <select class="category-select"></select>
       </div>
@@ -1377,11 +1417,13 @@ function buildImageCard(image) {
   card.querySelector('.thumb-image').src = window.categorizerAPI.getFileUrl(image.thumbnailPath || image.path);
   card.querySelector('.file-title').textContent = image.title || image.name;
   card.querySelector('.file-title').classList.toggle('is-generated', !!image.title);
-  card.querySelector('.file-title').title = image.name;
+  // The title is cut at two lines, so the whole of it is here.
+  card.querySelector('.file-title').title = [image.title, image.name].filter(Boolean).join('\n');
   const sorted = state.currentView === 'imageSet' && state.imageSet.sorted?.[image.hash];
   if (sorted) {
     const title = card.querySelector('.file-title');
     title.textContent = sorted.title;
+    title.title = `${sorted.title}\n${image.name}`;
     title.classList.add('is-generated');
     const line = document.createElement('div');
     line.className = 'file-meta sorted-line';
@@ -1417,6 +1459,7 @@ function buildImageCard(image) {
   }
 
   card.querySelector('.open-button').addEventListener('click', () => openImage(image.path));
+  card.querySelector('.read-all-button').addEventListener('click', () => imageViewer.read(state.virtualImages, image));
   card.querySelector('.reveal-button').addEventListener('click', () => revealImage(image.path));
   card.addEventListener('pointerdown', event => startPointerDrag(event, card));
   // On the card, because the picture itself takes no pointer events (it is the drag handle).
@@ -1549,14 +1592,15 @@ async function runSearch() {
 }
 
 function renderSearchNote() {
-  const notes = [];
+  const parts = [];
+  const note = (...pieces) => parts.push(...(parts.length ? [' · '] : []), ...pieces);
   if (state.found && state.search.trim()) {
-    notes.push(`${formatCount(visibleImages().length)} found`);
-    if (state.found.loose) notes.push('none has every word');
+    note([visibleImages().length, count => `${formatCount(count)} found`]);
+    if (state.found.loose) note('none has every word');
   }
-  if (state.indexing?.total) notes.push(`indexing ${formatCount(state.indexing.done)} of ${formatCount(state.indexing.total)}`);
-  els.searchNote.textContent = notes.join(' · ');
-  els.searchNote.classList.toggle('hidden', !notes.length);
+  if (state.indexing?.total) note(`indexing ${formatCount(state.indexing.done)} of ${formatCount(state.indexing.total)}`);
+  numbers.line(els.searchNote, 'search', parts);
+  els.searchNote.classList.toggle('hidden', !parts.length);
 }
 
 function renderImages() {
@@ -1594,6 +1638,7 @@ function renderImages() {
 }
 
 function render() {
+  syncBlur();
   renderSettings();
   renderSidebar();
   renderHeader();
@@ -3747,7 +3792,7 @@ function renderAnalysisPending() {
   }
 
   const total = newImageCount(types);
-  element.textContent = total ? `${formatCount(total)} new` : 'nothing new';
+  numbers.set(element, total, { format: count => (count ? `${formatCount(count)} new` : 'nothing new') });
   element.classList.toggle('is-clear', total === 0);
 
   // The tooltip carries what won't fit on the chip: the per-pass split, and where Describe's
@@ -4417,6 +4462,8 @@ function installEvents() {
     els.pipeRatingCard.scrollIntoView({ block: 'start' });
   });
   els.blurHoverInput.addEventListener('change', saveBlurHoverReveal);
+  els.blurUncheckedInput.addEventListener('change', saveBlurUnchecked);
+  els.rollNumbersInput.addEventListener('change', () => { numbers.on = els.rollNumbersInput.checked; });
   installHoldToReveal();
   els.ocrWordThresholdInput.addEventListener('input', syncTextThresholdLabels);
   els.ocrWordThresholdInput.addEventListener('change', saveTextThresholds);
@@ -4799,9 +4846,11 @@ function dashElement(tag, className, text) {
   return node;
 }
 
-function dashTile(value, label, sub, { tone = '' } = {}) {
+function dashTile(value, format, label, sub, { tone = '' } = {}) {
   const tile = dashElement('div', `dash-tile${tone ? ` ${tone}` : ''}`);
-  tile.append(dashElement('div', 'dash-tile-value', value));
+  const figure = dashElement('div', 'dash-tile-value');
+  numbers.set(figure, value, { key: `tile:${label}`, format });
+  tile.append(figure);
   tile.append(dashElement('div', 'dash-tile-label', label));
   if (sub) {
     const subLine = dashElement('div', 'dash-tile-sub', sub);
@@ -4961,31 +5010,37 @@ function dashCaption(text) {
 function renderDashboardTiles(stats) {
   const container = els.dashTiles;
   container.innerHTML = '';
-  const share = (count) => (stats.total ? `${Math.round((count / stats.total) * 100)}%` : '—');
+  const share = (count) => (stats.total ? Math.round((count / stats.total) * 100) : null);
+  const percent = (value) => (value == null ? '—' : `${value}%`);
 
-  container.append(dashTile(formatCount(stats.total), 'Images', formatBytes(stats.bytes)));
+  container.append(dashTile(stats.total, formatCount, 'Images', formatBytes(stats.bytes)));
   container.append(dashTile(
     share(stats.total - stats.unclassified),
+    percent,
     'Categorized',
     `${formatCount(stats.unclassified)} still unclassified`,
   ));
   container.append(dashTile(
-    formatCount(stats.byClassifier.manual || 0),
+    stats.byClassifier.manual || 0,
+    formatCount,
     'Sorted by hand',
     stats.total ? `${((stats.byClassifier.manual || 0) / stats.total * 100).toFixed(1)}% of the library` : '',
   ));
   container.append(dashTile(
     share(stats.done.described),
+    percent,
     'Described',
     `${formatCount(stats.done.described)} images · ${countLabel(stats.descChars)} characters`,
   ));
   container.append(dashTile(
-    countLabel(stats.text.chars),
+    stats.text.chars,
+    countLabel,
     'Characters of text read',
     `from ${formatCount(stats.done.extract)} images`,
   ));
   container.append(dashTile(
-    formatCount(stats.video.titles.size),
+    stats.video.titles.size,
+    formatCount,
     'Videos recognised',
     `${formatCount(stats.video.frames)} frames · ${formatCount(stats.total - stats.video.frames)} stills`,
   ));

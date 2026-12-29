@@ -64,7 +64,7 @@ const imageTypes = (() => {
     item.type = 'button';
     item.classList.toggle('active', state.currentView === 'label' && state.currentLabel.field === field && state.currentLabel.value === value);
     const pill = make('span', 'count-pill');
-    setCountPill(pill, count);
+    setCountPill(pill, count, `label:${field}:${value}`);
     item.append(make('span', 'category-name', name), pill);
     item.addEventListener('click', () => select({ field, value, name }));
     row.append(item);

@@ -5,10 +5,15 @@ const imageViewer = (() => {
   const byId = id => document.getElementById(id);
   const box = byId('image-viewer');
   const picture = byId('viewer-image');
+  const analysis = byId('viewer-analysis');
   const api = window.categorizerAPI;
   let images = [];
   let index = -1;
   let drag = null;
+  // The analysis beside the picture. `keepReading` is the button's own state, which the next image opened
+  // starts with; "Read all" on a card shows it for that visit only.
+  let reading = false;
+  let keepReading = false;
 
   const isOpen = () => !box.classList.contains('hidden');
   const current = () => images[index];
@@ -19,19 +24,79 @@ const imageViewer = (() => {
     settle();
     picture.style.visibility = 'hidden';
     picture.dataset.fallback = image.thumbnailPath || '';
-    // Opening one is asking to see it. Stepping onto the next is not, so there the blur still counts.
-    picture.classList.toggle('is-nsfw', steppedTo && isNsfw(image));
+    // Opening one is asking to see it. Stepping onto the next is not, so there the blur still counts, on
+    // the text as well: it says what the picture shows.
+    markForBlur(picture, steppedTo && image);
+    markForBlur(analysis, steppedTo && image);
     picture.src = api.getFileUrl(image.path);
     byId('viewer-name').textContent = image.name;
     byId('viewer-count').textContent = images.length > 1 ? `${index + 1} of ${images.length}` : '';
     byId('viewer-previous').disabled = index === 0;
     byId('viewer-next').disabled = index === images.length - 1;
+    void write(image);
   }
 
-  function open(list, image) {
+  function open(list, image, toRead = false) {
     images = list.includes(image) ? list : [image];
     box.classList.remove('hidden');
+    setReading(toRead || keepReading);
     show(images.indexOf(image), false);
+    // Reading about it is not asking to see it: a picture the blur covers stays covered.
+    if (toRead) markForBlur(picture, image);
+  }
+
+  const read = (list, image) => open(list, image, true);
+
+  function setReading(on) {
+    reading = on;
+    box.classList.toggle('is-reading', on);
+    byId('viewer-read').setAttribute('aria-pressed', String(on));
+  }
+
+  function toggleReading() {
+    keepReading = !reading;
+    setReading(keepReading);
+    markForBlur(analysis, null);
+    if (reading) void write(current());
+  }
+
+  const words = value => (value || '').replaceAll('_', ' ');
+
+  /** Fills the analysis, whole. */
+  async function write(image) {
+    if (!reading) return;
+    analysis.scrollTop = 0;
+    analysis.replaceChildren(pipeElement('p', 'viewer-analysis-note', 'Loading…'));
+    let found;
+    try {
+      found = await api.getImageDetails(state.library.root, image.hash);
+    } catch (error) {
+      if (current() === image) analysis.replaceChildren(pipeElement('p', 'viewer-analysis-note', errorText(error)));
+      return;
+    }
+    if (current() !== image || !reading) return;   // stepped on, or closed, since
+    const { labels, facts } = found;
+    const list = pipeElement('dl', 'viewer-analysis-facts');
+    const line = (name, value) => { if (value) list.append(pipeElement('dt', '', name), pipeElement('dd', '', value)); };
+    line('Rating', RATING_LABELS[image.rating] || 'Not rated yet');
+    line('Type', image.type);
+    line('Topic', labels.topic);
+    line('Place', labels.place || found.location);
+    line('People', PEOPLE_LABELS[labels.people]);
+    line('App or site', found.appOrSite);
+    line('Window title', found.windowTitle);
+    line('Video', image.videoTitle);
+    line('Tags', found.tags.join(', '));
+    line('Bare', facts?.bare_parts.map(words).join(', '));
+    line('File', image.relativePath);
+    const section = (title, text) => [pipeElement('h3', '', title), pipeElement('p', '', text)];
+    analysis.replaceChildren(
+      pipeElement('h2', '', image.title || image.name),
+      ...section('Description', found.description.trim() || 'Not described yet.'),
+      list,
+      ...section('Text on screen', found.text.trim() || (image.ocrTextChars == null ? 'Not extracted yet.' : 'No text found.')),
+      ...section('Checks', analysisSummary(image).join('\n')),
+    );
   }
 
   function close() {
@@ -109,6 +174,7 @@ const imageViewer = (() => {
   picture.addEventListener('pointercancel', release);
 
   box.addEventListener('click', event => { if (event.target === box) close(); });
+  byId('viewer-read').addEventListener('click', toggleReading);
   byId('viewer-close').addEventListener('click', close);
   byId('viewer-float').addEventListener('click', () => void float(null));
   byId('viewer-previous').addEventListener('click', () => step(-1));
@@ -129,5 +195,5 @@ const imageViewer = (() => {
     event.stopPropagation();
   }, true);
 
-  return { open, close, isOpen };
+  return { open, read, close, isOpen };
 })();

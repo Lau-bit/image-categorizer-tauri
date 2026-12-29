@@ -284,6 +284,14 @@ pub fn in_force(root: &Path) -> Result<HashMap<String, InForce>, String> {
     Ok(labels)
 }
 
+/// Every label one image has now, by field.
+pub fn labels_of(root: &Path, hash: &str) -> Result<HashMap<String, String>, String> {
+    let db = open(root)?;
+    let mut statement = db.prepare("SELECT field, value FROM labels WHERE hash = ?1 AND value IS NOT NULL").map_err(failed)?;
+    let rows = statement.query_map([hash], |row| Ok((row.get(0)?, row.get(1)?))).map_err(failed)?;
+    rows.collect::<Result<_, _>>().map_err(failed)
+}
+
 /// Sets a label by a person's hand on these images. Returns how many changed.
 pub fn set_by_person(db: &mut Connection, field: &str, value: &str, hashes: &[String]) -> Result<usize, String> {
     let at = crate::now_iso();
