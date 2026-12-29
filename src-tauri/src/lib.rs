@@ -2210,8 +2210,10 @@ fn launch_path(path: &Path) -> Result<(), String> {
     // which is precisely how images reach this app.
     #[cfg(target_os = "windows")]
     let mut command = {
+        // Quoted by hand: `arg` leaves a path without a space bare, and Explorer splits its
+        // command line on a comma and opens Documents instead.
         let mut command = Command::new(windows_dir().join("explorer.exe"));
-        command.arg(path);
+        command.raw_arg(format!("\"{}\"", path.display()).replace('/', "\\"));
         command
     };
 
