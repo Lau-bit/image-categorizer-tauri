@@ -1,4 +1,5 @@
-// One floating image (`float_window.rs` opens it). Drag to move, wheel or corner to resize, Esc to close.
+// One floating image (`float_window.rs` opens it). Drag to move, wheel or corner to resize, double-click or
+// Esc to close.
 const { invoke, convertFileSrc } = window.__TAURI__.core;
 const thisWindow = window.__TAURI__.window.getCurrentWindow();
 const shown = window.__FLOAT__ || {};
@@ -46,16 +47,21 @@ grip.addEventListener('pointermove', event => {
 
 // The window move starts only once the pointer has moved, so a plain click stays a click.
 let pressed = null;
+// Clicks in a row, without a drag among them.
+let clicks = 0;
 document.addEventListener('pointerdown', event => {
   pressed = event.button === 0 && event.target === image ? { x: event.clientX, y: event.clientY } : null;
 });
 document.addEventListener('pointermove', event => {
   if (!pressed || Math.hypot(event.clientX - pressed.x, event.clientY - pressed.y) < 4) return;
   pressed = null;
+  clicks = 0;
   void thisWindow.startDragging();
 });
 document.addEventListener('pointerup', () => { pressed = null; });
 
+image.addEventListener('click', () => { clicks += 1; });
+image.addEventListener('dblclick', () => { if (clicks >= 2) void thisWindow.close(); });
 document.getElementById('close').addEventListener('click', () => void thisWindow.close());
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape') void thisWindow.close();

@@ -1263,12 +1263,11 @@ function analysisSummary(image) {
     const status = image.nsfwScore >= threshold ? 'Explicit'
       : Math.max(image.nsfwScore, suggestive) >= suggestiveThreshold ? 'Suggestive'
       : 'Below both thresholds';
-    const labels = Array.isArray(image.nsfwLabels) && image.nsfwLabels.length
-      ? image.nsfwLabels.join(' · ')
-      : 'No NudeNet labels recorded';
     lines.push(`NudeNet: ${status} (explicit ${percent(image.nsfwScore)} of ${percent(threshold)}; `
       + `suggestive ${percent(suggestive)} of ${percent(suggestiveThreshold)})`);
-    lines.push(labels);
+    // "No NudeNet class reached…" is stored like a label, and says nothing the line above does not.
+    const seen = (image.nsfwLabels || []).filter(label => !label.startsWith('No NudeNet'));
+    if (seen.length) lines.push(`Seen by it: ${seen.join(' · ')}`);
   } else {
     lines.push('NudeNet: not analyzed');
   }
@@ -1384,96 +1383,8 @@ async function saveBlurUnchecked() {
   applyUiSettings();
 }
 
-function buildImageCard(image) {
-  const card = document.createElement('article');
-  card.className = 'image-card';
-  markForBlur(card, image);
-  card.classList.toggle('by-type', imageTypes.inUse());
-  card.classList.toggle('with-finds', imageTypes.inUse() && imageTypes.inFinds());
-  card.dataset.hash = image.hash;
-  card.dataset.path = image.path;
-  card.dataset.name = image.name;
-  card.innerHTML = `
-    <div class="thumbnail">
-      <img class="thumb-image" alt="" loading="lazy">
-    </div>
-    <div class="card-main">
-      <div class="file-title"></div>
-      <div class="file-meta"></div>
-      <div class="analysis-box">
-        <div class="analysis-summary"></div>
-        <button class="read-all-button" type="button" title="Read everything the analyses wrote: the description, the text on screen and the labels">Read all</button>
-      </div>
-      <div class="card-controls">
-        <select class="category-select"></select>
-      </div>
-      <div class="card-actions">
-        <button class="button compact ghost open-button" type="button">Open</button>
-        <button class="button compact ghost reveal-button" type="button">Show</button>
-      </div>
-    </div>
-  `;
-
-  card.querySelector('.thumb-image').src = window.categorizerAPI.getFileUrl(image.thumbnailPath || image.path);
-  card.querySelector('.file-title').textContent = image.title || image.name;
-  card.querySelector('.file-title').classList.toggle('is-generated', !!image.title);
-  // The title is cut at two lines, so the whole of it is here.
-  card.querySelector('.file-title').title = [image.title, image.name].filter(Boolean).join('\n');
-  const sorted = state.currentView === 'imageSet' && state.imageSet.sorted?.[image.hash];
-  if (sorted) {
-    const title = card.querySelector('.file-title');
-    title.textContent = sorted.title;
-    title.title = `${sorted.title}\n${image.name}`;
-    title.classList.add('is-generated');
-    const line = document.createElement('div');
-    line.className = 'file-meta sorted-line';
-    line.textContent = [sorted.type, sorted.topic, sorted.place, PEOPLE_LABELS[sorted.people]].filter(Boolean).join(' · ');
-    title.after(line);
-  }
-  const folderText = image.sourceFolder ? ` · ${image.sourceFolder}` : '';
-  const classifiedBy = image.classifiedBy;
-  const badge = classifiedBy === 'manual' ? ' · manual'
-    : (classifiedBy === 'auto' || classifiedBy?.startsWith('auto-')) ? ' · auto'
-    : '';
-  // The rating once there is one: NudeNet's percentage beside it would be a second opinion that no
-  // longer decides anything.
-  const nsfwBadge = image.rating ? ` · ${image.rating === 'refused' ? '⚠ possible refusal' : RATING_LABELS[image.rating]}`
-    : image.nsfwScore != null ? ` · ${Math.round(image.nsfwScore * 100)}% explicit`
-    : '';
-  const meta = card.querySelector('.file-meta');
-  meta.textContent =
-    `${formatDate(image.modifiedMs)} · ${formatBytes(image.size)}${folderText}${nsfwBadge}${imageTypes.privateBadge(image)}${badge}`;
-  meta.title = meta.textContent;
-  const summaryLines = analysisSummary(image);
-  const summary = card.querySelector('.analysis-summary');
-  summary.textContent = summaryLines.join('\n');
-  summary.title = summaryLines.join('\n');
-
-  const select = card.querySelector('.category-select');
-  if (imageTypes.inUse()) {
-    imageTypes.fillPickers(select, image);
-  } else {
-    fillCategorySelect(select, image.category);
-    select.disabled = state.analyzing;
-    select.addEventListener('change', () => assignCategory(image.hash, select.value || null));
-  }
-
-  card.querySelector('.open-button').addEventListener('click', () => openImage(image.path));
-  card.querySelector('.read-all-button').addEventListener('click', () => imageViewer.read(state.virtualImages, image));
-  card.querySelector('.reveal-button').addEventListener('click', () => revealImage(image.path));
-  card.addEventListener('pointerdown', event => startPointerDrag(event, card));
-  // On the card, because the picture itself takes no pointer events (it is the drag handle).
-  card.addEventListener('click', event => {
-    if (state.cardWasDragged) return;
-    const picture = card.querySelector('.thumbnail').getBoundingClientRect();
-    if (event.clientY <= picture.bottom) imageViewer.open(state.virtualImages, image);
-  });
-
-  return card;
-}
-
 // Same number as `gap` on `.image-grid`.
-const GRID_ROW_GAP = 12;
+const GRID_ROW_GAP = 10;
 // How far under the chosen tile size a card may shrink to get one more column into the row.
 const TILE_SHRINK_LIMIT = 0.85;
 const VIRTUAL_BUFFER_ROWS = 3;
@@ -1490,7 +1401,7 @@ function estimatedCardHeight() {
 
 function computeGridColumns() {
   const gridWidth = els.imageGrid.clientWidth || els.mainDropTarget.clientWidth;
-  const tile = tileSize();
+  const tile = tileSize() * cards.wide;
   // The tile size is a target, not a width: cards share the row evenly, so nothing is left over at
   // its end. One more column is taken when that costs each card only a little of its size.
   const fitting = Math.max(1, Math.floor((gridWidth + GRID_ROW_GAP) / (tile + GRID_ROW_GAP)));
@@ -1529,13 +1440,14 @@ function renderVirtualWindow(images, window_) {
   els.imageGrid.innerHTML = '';
 
   for (const image of images.slice(window_.startIndex, window_.endIndex)) {
-    els.imageGrid.append(buildImageCard(image));
+    els.imageGrid.append(cards.build(image));
   }
 
   if (!state.cardHeight) {
     const firstCard = els.imageGrid.querySelector('.image-card');
     if (firstCard) state.cardHeight = firstCard.getBoundingClientRect().height;
   }
+  void cards.fill();
 }
 
 function onGridScroll() {

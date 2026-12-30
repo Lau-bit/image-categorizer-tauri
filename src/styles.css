@@ -433,7 +433,7 @@ body.pointer-dragging .category-row > .category-rename-button {
 .label-row:hover .count-pill,
 .label-row:has(:focus-visible) .count-pill { visibility: visible; }
 .image-card.with-finds .card-controls { flex-wrap: wrap; }
-.image-card.with-finds .category-select { flex: 1 1 calc(50% - 3px); }
+.image-card.with-finds .category-select { flex: 1 1 calc(50% - 1px); }
 .older-categories > summary { cursor: pointer; list-style: none; }
 .older-categories > summary::-webkit-details-marker { display: none; }
 .older-categories:not(.is-older) > summary { pointer-events: none; }
@@ -1182,11 +1182,12 @@ h1 {
   display: grid;
   /* The count comes from computeGridColumns() in renderer.js. */
   grid-template-columns: repeat(var(--grid-columns, 4), minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px;
   align-content: start;
 }
 
 .image-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -1273,126 +1274,189 @@ body.blur-nsfw.blur-hover-reveal:not(.reveal-held) .geo-worklist-shot.is-nsfw:ho
   background: var(--accent-soft);
 }
 
+/* What it is called and what it shows get the room (cards.js); everything under that is one quiet line or two. */
 .card-main {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 9px 10px 8px;
-  cursor: default;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px 7px;
 }
 
-.file-title {
+/* One run of text: the title takes the lines it needs, whole, and the description has the rest. Always the
+   same number of lines, because the grid counts on all cards being equally tall. */
+.card-text {
+  --lines: 7;
+  display: -webkit-box;
+  height: calc(var(--lines) * 16px);
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text);
-  font-weight: 600;
-  font-size: 12.5px;
-}
-
-.file-meta {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.analysis-box {
-  position: relative;
-}
-
-/* Over the end of the box, which is where the text is cut off. */
-.read-all-button {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  padding: 1px 0 1px 14px;
-  border: 0;
-  background: linear-gradient(to right, transparent, var(--panel) 12px);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--lines);
   color: var(--muted-strong);
-  font: inherit;
-  font-size: 11px;
-  line-height: 1.35;
+  font-size: 12px;
+  line-height: 16px;
+  overflow-wrap: anywhere;
+  user-select: none;
   cursor: pointer;
 }
 
-.read-all-button:hover,
-.read-all-button:focus-visible {
+.file-title {
   color: var(--text);
-  text-decoration: underline;
+  font-size: 12.5px;
+  font-weight: 600;
 }
 
-.analysis-summary {
-  height: 66px;
-  /* The last line scrolls clear of the button over it. */
-  padding: 6px 0 16px;
-  border-top: 1px solid var(--border);
+/* Between the title and what follows it, without a line of its own when there is no more. */
+.file-title::after,
+.sorted-line::after {
+  content: '\a';
+  white-space: pre;
+}
+
+/* A filename says little: one line of it. */
+.file-title:not(.is-generated) {
+  display: inline-block;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: top;
+}
+
+.sorted-line,
+.card-description.is-missing {
   color: var(--muted);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  white-space: pre-line;
-  overflow-wrap: anywhere;
+}
+
+.card-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.file-meta {
+  display: flex;
+  gap: 8px;
+  overflow: hidden;
+  color: var(--muted);
   font-size: 11px;
-  line-height: 1.35;
-  cursor: text;
-  /* `auto` undoes the inherited colour, which would otherwise switch the styling below off and bring
-     back a full scrollbar with arrows. */
-  scrollbar-color: auto;
+  line-height: 16px;
+  white-space: nowrap;
 }
 
-.analysis-summary::-webkit-scrollbar {
-  width: 5px;
+.meta-lock,
+.meta-size {
+  flex: none;
 }
 
-/* Every card has one, so it shows only on the card being pointed at. */
-.analysis-summary::-webkit-scrollbar-thumb {
-  border-radius: 999px;
-  background: transparent;
+.meta-when,
+.meta-labels {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.image-card:hover .analysis-summary::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
+.meta-labels {
+  margin-left: auto;
 }
 
+/* The pickers read as text until they are pointed at. */
 .card-controls {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
+  margin: 0 -5px;
 }
 
 .category-select {
-  flex: 1;
+  flex: 0 1 auto;
+  /* As wide as what is picked, not as the longest thing that could be. */
+  field-sizing: content;
   min-width: 0;
-  height: 28px;
-  padding: 0 5px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--panel-soft);
-  color: var(--text);
-  font-size: 11.5px;
-}
-
-.card-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.card-actions .button {
-  flex: 1 1 0;
-  min-width: 0;
-  min-height: 26px;
-  padding: 0 6px;
+  height: 20px;
+  padding: 0 1px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
   color: var(--muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  cursor: pointer;
 }
 
-.image-card:hover .card-actions .button {
+/* The level is short and matters more, so the type gives way first. */
+.category-select + .category-select {
+  flex-shrink: 0.15;
+}
+
+.image-card:hover .category-select {
   color: var(--muted-strong);
 }
 
-.card-actions .button:hover {
+.category-select:hover,
+.category-select:focus-visible {
+  border-color: var(--border-strong);
+  background: var(--panel-raised);
   color: var(--text);
+}
+
+/* Over the picture's corner while the card is pointed at, so they cost no room. */
+.card-quick {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(14, 14, 14, 0.78);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.image-card:hover .card-quick,
+.card-quick:focus-within {
+  opacity: 1;
+}
+
+.image-card.dragging .card-quick {
+  opacity: 0;
+}
+
+.card-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #d8d8d8;
+  cursor: pointer;
+}
+
+.card-icon:hover,
+.card-icon:focus-visible {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+}
+
+.card-icon svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Off the screen, only for as long as a copy takes. */
+.copy-field {
+  position: fixed;
+  top: -100px;
 }
 
 .empty-state {
@@ -1515,7 +1579,16 @@ body.dialog-open .dialog-scrim {
 
 .viewer-image.dragging {
   cursor: grabbing;
+}
+
+/* On its way out of the app; a zoomed one is only being moved around. */
+.image-viewer:not(.is-zoomed) .viewer-image.dragging {
   opacity: 0.85;
+}
+
+/* A zoomed image lies under the bar. */
+.image-viewer.is-zoomed .viewer-bar {
+  background: rgba(0, 0, 0, 0.72);
 }
 
 body.blur-nsfw:not(.reveal-held) .viewer-image.is-nsfw,
@@ -4384,21 +4457,108 @@ body.light-mode .pipe-kind.is-llm { color: #6d3fb0; }
   white-space: nowrap;
 }
 
-/* The generated title says what a blurred picture shows, so it goes with the picture. */
-body.blur-nsfw:not(.reveal-held) .is-nsfw .file-title.is-generated,
-body.blur-unchecked:not(.reveal-held) .is-unchecked .file-title.is-generated,
-body.blur-nsfw:not(.reveal-held) .is-nsfw .sorted-line { filter: blur(6px); }
-.file-title.is-generated { white-space: normal; }
-/* Two lines for every title, long or short: the grid counts on all cards being equally tall. */
-.image-card.by-type .file-title {
-  display: -webkit-box;
-  min-height: 2.6em;
-  line-height: 1.3;
-  white-space: normal;
+/* The words say what a blurred picture shows, so they go with the picture. */
+body.blur-nsfw:not(.reveal-held) .is-nsfw .card-text,
+body.blur-unchecked:not(.reveal-held) .is-unchecked .card-text,
+body.blur-nsfw:not(.reveal-held) .tip-reading.is-nsfw > *,
+body.blur-unchecked:not(.reveal-held) .tip-reading.is-unchecked > * { filter: blur(6px); }
+
+/* ==============================
+   Tooltips (tips.js)
+   ============================== */
+.tip {
+  position: fixed;
+  z-index: 10000;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: min(560px, calc(100vh - 16px));
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--panel-raised);
+  color: var(--text);
+  box-shadow: 0 10px 28px var(--shadow), 0 2px 6px var(--shadow);
+  font-size: 12px;
+  line-height: 1.45;
   overflow-wrap: anywhere;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  pointer-events: none;
 }
+
+.tip[hidden] { display: none; }
+.tip.is-rich { max-width: min(340px, calc(100vw - 16px)); }
+
+.tip.can-enter {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  user-select: text;
+  pointer-events: auto;
+}
+
+.tip-body {
+  display: grid;
+  gap: 4px;
+  padding: 7px 10px 8px;
+}
+
+.tip.is-rich .tip-body { gap: 8px; padding: 10px 12px; }
+.tip-reading { display: grid; gap: 7px; }
+.tip p { margin: 0; }
+.tip-more, .tip-hint { color: var(--tip-quiet, var(--muted-strong)); }
+.tip-title { font-size: 13px; font-weight: 600; line-height: 1.35; }
+.tip-description { white-space: pre-line; }
+
+.tip-table {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 12px;
+  margin: 0;
+}
+
+.tip-table:not(:first-child) { margin-top: 3px; }
+.tip-table dt { color: var(--tip-quiet, var(--muted)); }
+.tip-table dd { margin: 0; }
+.tip-table dt.is-typed { color: inherit; font-family: "Cascadia Mono", Consolas, monospace; font-size: 11.5px; }
+.tip-table dt.is-typed + dd { color: var(--tip-quiet, var(--muted-strong)); }
+
+.tip-keys { white-space: nowrap; }
+
+.tip kbd {
+  display: inline-block;
+  min-width: 18px;
+  margin: 0 1px;
+  padding: 0 5px;
+  border: 1px solid var(--tip-line, var(--border-strong));
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  font: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.tip-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+
+.tip-tags span {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--tip-chip, var(--control-hover));
+  color: var(--tip-quiet, var(--muted-strong));
+  font-size: 11px;
+}
+
+.tip-actions { display: flex; gap: 6px; }
+
+.tip-actions button {
+  padding: 3px 10px;
+  border-radius: 6px;
+  background: var(--tip-chip, var(--control-hover));
+  color: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.tip-actions button:hover { background: var(--accent); color: #fff; }
 
 .rating-chips {
   display: flex;

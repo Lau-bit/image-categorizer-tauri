@@ -203,6 +203,7 @@ window.categorizerAPI = {
   getHistoryOverview: root => invoke('get_history_overview', { root }),
   // The whole description, text and labels of one image; the library view only has their lengths.
   getImageDetails: (root, hash) => invoke('get_image_details', { root, hash }),
+  getCardTexts: (root, hashes) => invoke('get_card_texts', { root, hashes }),
   getImageHistory: (root, hash) => invoke('get_image_history', { root, hash }),
   goBack: (root, at, { allowMilder = false, apply = false } = {}) => invoke('go_back', { root, at, allowMilder, apply }),
   returnToNewestLabels: root => invoke('return_to_newest_labels', { root }),

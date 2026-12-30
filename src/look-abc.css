@@ -1,0 +1,195 @@
+/* The ABC tests of the image cards and the tooltips (look-abc.js). What wins moves to styles.css; the rest goes. */
+
+.abc-strips { position: fixed; inset: auto 0 0 0; z-index: 20; }
+.abc-strips .abc-test { position: static; }
+
+body[data-cards="foot"] .meta-labels,
+body[data-cards="side"] .meta-labels { display: none; }
+body[data-cards="foot"] .meta-when,
+body[data-cards="side"] .meta-when { flex: none; }
+
+/* --- Cards: B, one line under the text. The pickers come in at its end while the card is pointed at. --- */
+body[data-cards="line"] .meta-size,
+body[data-cards="line"] .meta-time { display: none; }
+body[data-cards="line"] .meta-when { flex: none; }
+body[data-cards="line"] .image-card:not(.with-finds) .card-foot { flex-direction: row; align-items: center; height: 20px; }
+body[data-cards="line"] .image-card:not(.with-finds) .file-meta { flex: 1 0 38px; }
+body[data-cards="line"] .image-card:not(.with-finds) .card-controls { flex: 0 1 auto; min-width: 0; max-width: 0; margin: 0 -5px 0 0; overflow: hidden; }
+body[data-cards="line"] .image-card:not(.with-finds):is(:hover, :has(select:focus-visible)) .card-controls { max-width: none; }
+body[data-cards="line"] .image-card:not(.with-finds):is(:hover, :has(select:focus-visible)) .meta-labels { display: none; }
+
+/* --- Cards: C, the picture beside the text --- */
+body[data-cards="side"] .image-card { flex-direction: row; }
+body[data-cards="side"] .thumbnail { flex: 0 0 44%; aspect-ratio: auto; align-self: stretch; }
+body[data-cards="side"] .thumb-image { position: absolute; inset: 0; }
+body[data-cards="side"] .card-main { flex: 1 1 0; }
+body[data-cards="side"] .card-text { --lines: 8; }
+body[data-cards="side"] .card-quick { right: auto; left: 6px; }
+
+/* --- Cards: D, as before --- */
+body[data-cards="before"] .file-title::after { content: none; }
+body[data-cards="before"] .meta-labels { display: none; }
+
+body[data-cards="before"] .card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px 8px;
+  cursor: default;
+}
+
+body[data-cards="before"] .file-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 600;
+  font-size: 12.5px;
+}
+
+body[data-cards="before"] .file-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+body[data-cards="before"] .analysis-box {
+  position: relative;
+}
+
+body[data-cards="before"] /* Over the end of the box,
+body[data-cards="before"] which is where the text is cut off. */
+.read-all-button {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  padding: 1px 0 1px 14px;
+  border: 0;
+  background: linear-gradient(to right, transparent, var(--panel) 12px);
+  color: var(--muted-strong);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+body[data-cards="before"] .read-all-button:hover,
+body[data-cards="before"] .read-all-button:focus-visible {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+body[data-cards="before"] .analysis-summary {
+  height: 66px;
+  /* The last line scrolls clear of the button over it. */
+  padding: 6px 0 16px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  line-height: 1.35;
+  cursor: text;
+  /* `auto` undoes the inherited colour, which would otherwise switch the styling below off and bring
+     back a full scrollbar with arrows. */
+  scrollbar-color: auto;
+}
+
+body[data-cards="before"] .analysis-summary::-webkit-scrollbar {
+  width: 5px;
+}
+
+body[data-cards="before"] /* Every card has one,
+body[data-cards="before"] so it shows only on the card being pointed at. */
+.analysis-summary::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: transparent;
+}
+
+body[data-cards="before"] .image-card:hover .analysis-summary::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+}
+
+body[data-cards="before"] .card-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+body[data-cards="before"] .category-select {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font-size: 11.5px;
+}
+
+body[data-cards="before"] .card-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+body[data-cards="before"] .card-actions .button {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 26px;
+  padding: 0 6px;
+  color: var(--muted);
+}
+
+body[data-cards="before"] .image-card:hover .card-actions .button {
+  color: var(--muted-strong);
+}
+
+body[data-cards="before"] .card-actions .button:hover {
+  color: var(--text);
+}
+
+body[data-cards="before"] .file-title { display: block; }
+body[data-cards="before"] .file-title.is-generated { white-space: normal; }
+body[data-cards="before"] .file-meta { display: block; line-height: inherit; }
+body[data-cards="before"] .card-controls { margin: 0; }
+body[data-cards="before"] .image-card.by-type .file-title {
+  display: -webkit-box;
+  min-height: 2.6em;
+  line-height: 1.3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+body[data-cards="before"].blur-nsfw:not(.reveal-held) .is-nsfw .file-title.is-generated,
+body[data-cards="before"].blur-unchecked:not(.reveal-held) .is-unchecked .file-title.is-generated { filter: blur(6px); }
+
+/* --- Tooltips: B, glass --- */
+.tip[data-look="glass"] {
+  --tip-chip: rgba(255, 255, 255, 0.12);
+  --tip-line: rgba(255, 255, 255, 0.26);
+  border-color: rgba(255, 255, 255, 0.16);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--panel) 66%, transparent);
+  backdrop-filter: blur(22px) saturate(1.5);
+}
+body.light-mode .tip[data-look="glass"] { --tip-chip: rgba(0, 0, 0, 0.08); --tip-line: rgba(0, 0, 0, 0.2); border-color: rgba(0, 0, 0, 0.12); }
+
+/* --- Tooltips: C, the other way round from the app: light on dark, dark on light --- */
+.tip[data-look="slim"] {
+  --tip-quiet: color-mix(in srgb, var(--bg) 72%, var(--text));
+  --tip-line: color-mix(in srgb, var(--bg) 35%, var(--text));
+  --tip-chip: color-mix(in srgb, var(--bg) 11%, var(--text));
+  border: 0;
+  border-radius: 6px;
+  background: var(--text);
+  color: var(--bg);
+}
+.tip[data-look="slim"] .tip-body { padding: 5px 9px 6px; }
+.tip[data-look="slim"].is-rich .tip-body { padding: 9px 11px; }

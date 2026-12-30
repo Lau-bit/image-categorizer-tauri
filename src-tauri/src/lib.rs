@@ -4161,11 +4161,49 @@ fn image_details(root: &Path, hash: &str) -> Result<ImageDetails, String> {
         details.tags = record.tags;
         details.facts = Some(record.facts);
     } else {
-        // Described before there were records: one text file, with the title and place in it.
-        let file = root.join(VISION_DESC_DIR_NAME).join(format!("{hash}.txt"));
-        details.description = fs::read_to_string(file).unwrap_or_default();
+        details.description = older_description(root, hash);
     }
     Ok(details)
+}
+
+/// Described before there were records: one text file, with the title and place in it.
+fn older_description(root: &Path, hash: &str) -> String {
+    fs::read_to_string(root.join(VISION_DESC_DIR_NAME).join(format!("{hash}.txt"))).unwrap_or_default()
+}
+
+/// What a card in the grid shows in words, and its tooltip whole.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CardText {
+    description: String,
+    app_or_site: String,
+    location: String,
+    tags: Vec<String>,
+}
+
+/// The words for the cards on screen: a few dozen at a time, for the reason `ImageDetails` gives.
+#[tauri::command(async)]
+fn get_card_texts(root: String, hashes: Vec<String>) -> Result<HashMap<String, CardText>, String> {
+    Ok(card_texts(&root_path(&root)?, hashes))
+}
+
+fn card_texts(root: &Path, hashes: Vec<String>) -> HashMap<String, CardText> {
+    let mut records = records::by_hash(root, hashes.iter().map(String::as_str));
+    hashes
+        .into_iter()
+        .map(|hash| {
+            let text = match records.remove(&hash) {
+                Some(record) => CardText {
+                    description: record.description,
+                    app_or_site: record.app_or_site,
+                    location: record.location,
+                    tags: record.tags,
+                },
+                None => CardText { description: older_description(root, &hash), ..Default::default() },
+            };
+            (hash, text)
+        })
+        .collect()
 }
 
 #[tauri::command(async)]
@@ -10952,6 +10990,7 @@ pub fn run() {
             get_history_overview,
             get_image_history,
             get_image_details,
+            get_card_texts,
             go_back,
             return_to_newest_labels,
             accept_lower_levels,
@@ -11726,6 +11765,7 @@ mod history_tests {
     fn the_details_of_an_image_are_whole() {
         let root = scratch("details");
         let long = "A road through a forest. ".repeat(200).trim().to_string();
+        let long_len = long.len();
         let record = records::Record { description: long.clone(), title: "Maps".into(), tags: vec!["road".into()], ..Default::default() };
         records::save(&records::open(&root).unwrap(), "a", &records::Reply::Record(Box::new(record)), None, "one", &now_iso()).unwrap();
         history::set_by_person(&mut history::open(&root).unwrap(), "topic", "driving", &["a".to_string()]).unwrap();
@@ -11742,6 +11782,11 @@ mod history_tests {
         fs::create_dir_all(root.join(VISION_DESC_DIR_NAME)).unwrap();
         fs::write(root.join(VISION_DESC_DIR_NAME).join("c.txt"), "An older description.").unwrap();
         assert_eq!(image_details(&root, "c").unwrap().description, "An older description.");
+
+        // The cards on screen get the same words, all in one go.
+        let cards = card_texts(&root, ["a", "b", "c"].map(String::from).to_vec());
+        assert_eq!((cards["a"].description.len(), cards["a"].tags.len()), (long_len, 1));
+        assert_eq!((cards["b"].description.as_str(), cards["c"].description.as_str()), ("", "An older description."));
         let _ = fs::remove_dir_all(&root);
     }
 
