@@ -255,19 +255,20 @@ fn images_of(root: &Path, db: &Connection, rows: &[Row], keys: &[String]) -> Res
 /// Makes a change, and brings the labels up to date with it where they are in use. Returns what it did.
 pub fn apply(root: &Path, edit: &Edit) -> Result<String, String> {
     let mut db = sorting::open(root)?;
-    let before = rows(&db)?;
+    // Before the transaction: it opens the store once more, which would wait for this one.
+    let to_ask = match edit {
+        Edit::Add { from, .. } => images_of(root, &db, &rows(&db)?, from)?,
+        _ => Vec::new(),
+    };
+    let transaction = history::write(&mut db)?;
+    let before = rows(&transaction)?;
     let mut now = before.clone();
     let mut undo = Undo {
         types: before.clone(),
-        type_names: pairs(&db, "SELECT name, becomes FROM type_names")?,
-        topic_names: pairs(&db, "SELECT name, becomes FROM topic_names")?,
+        type_names: pairs(&transaction, "SELECT name, becomes FROM type_names")?,
+        topic_names: pairs(&transaction, "SELECT name, becomes FROM topic_names")?,
         ..Undo::default()
     };
-    let to_ask = match edit {
-        Edit::Add { from, .. } => images_of(root, &db, &before, from)?,
-        _ => Vec::new(),
-    };
-    let transaction = db.transaction().map_err(failed)?;
     let says = match edit {
         Edit::Rename { key, name, covers } => {
             let at = position(&now, key)?;
@@ -350,17 +351,18 @@ pub fn apply(root: &Path, edit: &Edit) -> Result<String, String> {
 /// Takes back the newest change that still holds. Returns what it was.
 pub fn undo(root: &Path) -> Result<String, String> {
     let mut db = sorting::open(root)?;
-    let last: Option<(i64, String, String)> = db
+    let transaction = history::write(&mut db)?;
+    let last: Option<(i64, String, String)> = transaction
         .query_row("SELECT id, says, undo FROM type_edits WHERE undone_at IS NULL ORDER BY id DESC LIMIT 1", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()
         .map_err(failed)?;
     let (id, says, undo) = last.ok_or("There is nothing to undo.")?;
     let undo: Undo = serde_json::from_str(&undo).map_err(failed)?;
-    let now = rows(&db)?;
+    let now = rows(&transaction)?;
     let mut back = undo.types.clone();
     // A viewer that has seen the list as it is now finds a name it does not know: it follows the name the
     // images are under at the moment.
-    let merged: HashMap<String, String> = merged(&db)?;
+    let merged: HashMap<String, String> = merged(&transaction)?;
     for row in &mut back {
         let key = merged.get(&row.kind.key).unwrap_or(&row.kind.key);
         if let Some(name) = now.iter().find(|other| other.kind.key == *key).map(|other| &other.kind.name) {
@@ -369,7 +371,6 @@ pub fn undo(root: &Path) -> Result<String, String> {
             }
         }
     }
-    let transaction = db.transaction().map_err(failed)?;
     write_rows(&transaction, &back)?;
     write_pairs(&transaction, "type_names", &undo.type_names)?;
     write_pairs(&transaction, "topic_names", &undo.topic_names)?;
@@ -387,6 +388,12 @@ pub fn undo(root: &Path) -> Result<String, String> {
             if listed_now(&current) || merged_into {
                 relabel(&transaction, hash, &current, name, by)?;
             }
+        }
+    }
+    // The ones above had the type when it was renamed. Whatever got the new name by hand since then follows too.
+    for (renamed, before) in now.iter().filter_map(|row| Some((row, back.iter().find(|other| other.kind.key == row.kind.key)?))) {
+        if renamed.kind.name != before.kind.name {
+            relabel_by_hand(&transaction, &renamed.kind.name, &before.kind.name)?;
         }
     }
     if let Some(key) = &undo.added {
@@ -559,6 +566,17 @@ mod tests {
         undo(&library.0).unwrap();
         assert_eq!((library.labels(), library.names()), (["Gaming", "Gaming", "Maps", "Maps"].map(String::from), names));
         assert!(undo(&library.0).is_err());
+    }
+
+    #[test]
+    fn a_label_set_by_hand_after_a_rename_follows_when_it_is_undone() {
+        let library = Library::new("rename-then-hand");
+        apply(&library.0, &rename("Maps", "Atlas")).unwrap();
+        history::set_by_person(&mut sorting::open(&library.0).unwrap(), "type", "Atlas", &["a".to_string()]).unwrap();
+        undo(&library.0).unwrap();
+        assert_eq!(library.labels(), ["Maps", "Gaming", "Maps", "Maps"]);
+        let by: String = sorting::open(&library.0).unwrap().query_row("SELECT decided_by FROM labels WHERE hash = 'a' AND field = 'type'", [], |row| row.get(0)).unwrap();
+        assert_eq!(by, "hand");
     }
 
     #[test]

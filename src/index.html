@@ -871,10 +871,11 @@
           <input id="source-pattern-regex" class="dialog-input" autocomplete="off" placeholder="Regex matched against folder name, e.g. ^\\d{4}-\\d{2}$">
         </label>
 
-        <label class="settings-stack">
+        <!-- Not a <label>: a click on a name in it would press the first Remove. -->
+        <div class="settings-stack">
           <span class="settings-label">Manual Source Folders</span>
           <div class="manual-folder-list" id="manual-folder-list"></div>
-        </label>
+        </div>
 
         <div class="settings-stack">
           <span class="settings-label">Text Analysis Thresholds</span>

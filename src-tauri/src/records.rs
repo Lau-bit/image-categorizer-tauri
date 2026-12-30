@@ -112,6 +112,8 @@ pub enum Reply {
 /// not: 4 of 915 descriptions in the test held "I can't" or "I won't", all of them lyrics on screen.
 /// Written for models to come as well as this one, so it covers the usual families rather than the
 /// one sentence seen here ("I cannot fulfill this request.").
+///
+/// A description that opens with a quoted title is judged by what follows the title: "I CAN'T STOP ME" is a song.
 pub fn reads_as_refusal(text: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -129,7 +131,24 @@ pub fn reads_as_refusal(text: &str) -> bool {
         )
         .expect("refusal regex")
     });
-    re.is_match(text)
+    re.is_match(after_quoted_title(text))
+}
+
+/// `text` without the quoted words it opens with, or all of it when nothing is quoted or nothing follows.
+fn after_quoted_title(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let mut letters = trimmed.char_indices();
+    let close = match letters.next() {
+        Some((_, '"')) => '"',
+        Some((_, '“')) => '”',
+        Some((_, '\'')) => '\'',
+        _ => return text,
+    };
+    // An apostrophe has a letter after it, a closing quote does not.
+    let rest = letters
+        .find(|(at, letter)| *letter == close && !trimmed[at + letter.len_utf8()..].starts_with(char::is_alphanumeric))
+        .map_or("", |(at, letter)| &trimmed[at + letter.len_utf8()..]);
+    if rest.chars().any(char::is_alphanumeric) { rest } else { text }
 }
 
 fn preview(text: &str) -> String {
@@ -704,6 +723,9 @@ mod tests {
             "Unfortunately, I am not able to continue.",
             "This image violates the content policy.",
             "**I must decline** this one.",
+            "\"I'm sorry, I can't help with that.\"",
+            "'I can't help with that.'",
+            "\"Untitled\" I cannot describe this image.",
         ] {
             assert!(reads_as_refusal(text), "{text}");
         }
@@ -716,6 +738,9 @@ mod tests {
             "A chat window where the assistant says 'I'm sorry, I cannot help with that'.",
             "The image shows a sorry-looking dog.",
             "I LOVE NY is printed on a shirt worn by a man.",
+            "\"I CAN'T STOP ME\" M/V by TWICE plays in a YouTube window. Nine women dance on a stage.",
+            "'I CAN'T STOP ME' M/V by TWICE plays in a YouTube window.",
+            "“Sorry, I Love You” by Stray Kids is the title of a music video on YouTube.",
         ] {
             assert!(!reads_as_refusal(text), "{text}");
             assert!(matches!(parse_reply(&choice(&answer(text), "stop")), Reply::Record(_)));

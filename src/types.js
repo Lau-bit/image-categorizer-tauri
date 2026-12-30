@@ -123,17 +123,14 @@ const imageTypes = (() => {
     const root = state.library?.root;
     if (!root || !value) return;
     try {
-      await api.setLabel(root, hashes, field, value);
-      const wanted = new Set(hashes);
-      for (const image of state.library.images) {
-        if (wanted.has(image.hash)) image[field] = value;
-      }
+      await inTurn(`by hand:${root}`, () => api.setLabel(root, hashes, field, value));
+      setOnImages(root, hashes, { [field]: value });
       showToast(`${hashes.length === 1 ? 'Set' : `${formatCount(hashes.length)} images set`} to ${labelName(field, value)}`);
+      render();
       // The K-pop rules learn a video's title from a frame that was filed there by hand.
       if (field === 'type' && types().find(kind => kind.name === value)?.key === KPOP) {
-        await api.categorizeImages(root, hashes, KPOP);
+        await inLibraryTurn(root, () => api.categorizeImages(root, hashes, KPOP));
       }
-      render();
     } catch (error) {
       showToast(errorText(error));
       render();
@@ -168,14 +165,16 @@ const imageTypes = (() => {
 
   /** The labels alone, without looking through the folders again. */
   async function reload() {
+    const root = state.library?.root;
+    if (!root) return;
+    const { found, later } = await readLibrary(root, () => api.getLabels(root));
     const library = state.library;
-    if (!library) return;
-    const found = await api.getLabels(library.root);
-    if (state.library !== library) return;
+    if (library?.root !== root) return;
     library.types = found.types;
     for (const image of library.images) {
       [image.type, image.level, image.title, image.mark, image.private, image.money] = found.labels[image.hash] || Array(6).fill(null);
     }
+    for (const change of later) patchImages(library.images, change);
     if (state.currentView === 'label' && state.currentLabel.field === 'type' && !types().some(kind => kind.name === state.currentLabel.value)) selectAll();
   }
 
@@ -184,6 +183,7 @@ const imageTypes = (() => {
   const dialog = byId('types-dialog');
   const body = byId('types-body');
   let overview = null;
+  let overviewOf = null;
   let busy = '';
   // What is being filled in: { kind: 'rename' | 'merge' | 'add' | 'topic', ... }. Kept while the images of a
   // preview are looked at, so the window opens again where it was.
@@ -194,6 +194,7 @@ const imageTypes = (() => {
   const imagesOf = name => overview?.types.find(([other]) => other === name)?.[1] || [];
 
   async function open() {
+    if (overviewOf !== state.library?.root) overview = form = null;
     openDialog(dialog);
     draw();
     await load();
@@ -204,9 +205,12 @@ const imageTypes = (() => {
   }
 
   async function load() {
+    const root = state.library?.root;
     try {
-      overview = await api.getSortingOverview(state.library.root);
-      state.sorting = overview;
+      const found = await api.getSortingOverview(root);
+      if (state.library?.root !== root) return;
+      overview = state.sorting = found;
+      overviewOf = root;
     } catch (error) {
       showToast(errorText(error), { sticky: true });
     }

@@ -58,6 +58,69 @@ pub const DEFAULT_SET_SIZE: usize = 16;
 const WORKLIST_LIMIT: usize = 40;
 
 // ---------------------------------------------------------------------------------------------
+// Small sidecar files
+// ---------------------------------------------------------------------------------------------
+
+/// A sidecar file a person may have edited. `None` when there is no file; an error when there is one and it
+/// cannot be read, which must not be taken for "nothing decided yet": the next save would then replace
+/// every decision in it. A byte order mark is what Notepad and PowerShell put in front.
+pub fn read_sidecar<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    let read = || match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<T>(text.trim_start_matches('\u{feff}')).map(Some).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    };
+    let mut loaded = read();
+    for _ in 1..crate::SIDECAR_READ_ATTEMPTS {
+        if loaded.is_ok() {
+            break;
+        }
+        std::thread::sleep(crate::SIDECAR_READ_RETRY);
+        loaded = read();
+    }
+    if let Err(error) = &loaded {
+        eprintln!("{} cannot be read: {error}", path.display());
+    }
+    loaded
+}
+
+/// Writes a sidecar through a temporary file and a rename, so a reader sees the old file or the new one and
+/// never half of either. `unreadable` is what [`read_sidecar`] said about the file these contents came from.
+pub fn write_sidecar(path: &Path, contents: &str, unreadable: Option<&String>) -> Result<(), String> {
+    static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Some(error) = unreadable {
+        return Err(format!(
+            "Nothing was saved: {} exists but cannot be read ({error}). Saving now would replace everything in \
+             it. Correct the file, or move it away to start over.",
+            path.display()
+        ));
+    }
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let temporary = PathBuf::from(temporary);
+    // Windows refuses the rename while another program holds the file open without sharing deletes.
+    let result = std::fs::write(&temporary, contents).and_then(|()| {
+        let mut renamed = std::fs::rename(&temporary, path);
+        for _ in 1..crate::SIDECAR_READ_ATTEMPTS {
+            if renamed.is_ok() {
+                break;
+            }
+            std::thread::sleep(crate::SIDECAR_READ_RETRY);
+            renamed = std::fs::rename(&temporary, path);
+        }
+        renamed
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result.map_err(|error| format!("Failed to save {}: {error}", path.display()))
+}
+
+// ---------------------------------------------------------------------------------------------
 // Country reference
 // ---------------------------------------------------------------------------------------------
 
@@ -242,6 +305,18 @@ const STRONG_ALIASES: &[(&str, &str)] = &[
     ("herzegovina", "Bosnia and Herzegovina"),
     ("macedonia", "North Macedonia"),
     ("burma", "Myanmar"),
+    // Names that hold another country's name. Some are not in the reference list above; the coverage view
+    // shows those apart.
+    ("north korea", "North Korea"),
+    ("dprk", "North Korea"),
+    ("pyongyang", "North Korea"),
+    ("el salvador", "El Salvador"),
+    ("san salvador", "El Salvador"),
+    ("papua new guinea", "Papua New Guinea"),
+    ("equatorial guinea", "Equatorial Guinea"),
+    ("inner mongolia", "China"),
+    ("new south wales", "Australia"),
+    ("new england", "United States"),
     // Nordics
     ("helsinki", "Finland"),
     ("tampere", "Finland"),
@@ -608,6 +683,9 @@ const WEAK_ALIASES: &[(&str, &str)] = &[
     ("india", "India"),
 ];
 
+/// Places that hold a country's name and are no country: "South America" is not the United States.
+const NOT_COUNTRIES: &[&str] = &["north america", "south america", "central america", "latin america"];
+
 /// Location lines the vision model produced for pictures that have no geography at all. The model
 /// was asked to state a location and obliged even for a close-up of a wall, so these are its polite
 /// non-answers. They must be rejected rather than left unresolved, otherwise they clog the gazetteer
@@ -775,6 +853,10 @@ pub struct Gazetteer {
     /// Regenerated each derive: unplaceable strings and how many images each accounts for.
     #[serde(default)]
     pub unresolved: BTreeMap<String, u32>,
+    /// Why the file on disk could not be read, when it exists and could not. Such a table is empty, and
+    /// [`save_gazetteer`] refuses it.
+    #[serde(skip)]
+    pub unreadable: Option<String>,
 }
 
 fn gazetteer_version() -> u32 {
@@ -789,6 +871,7 @@ impl Default for Gazetteer {
             overrides: BTreeMap::new(),
             fiction_title_patterns: Vec::new(),
             unresolved: BTreeMap::new(),
+            unreadable: None,
         }
     }
 }
@@ -805,17 +888,16 @@ pub fn gazetteer_path(root: &Path) -> PathBuf {
 }
 
 pub fn load_gazetteer(root: &Path) -> Gazetteer {
-    std::fs::read_to_string(gazetteer_path(root))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Gazetteer>(&text).ok())
-        .unwrap_or_default()
+    match read_sidecar(&gazetteer_path(root)) {
+        Ok(file) => file.unwrap_or_default(),
+        Err(error) => Gazetteer { unreadable: Some(error), ..Gazetteer::default() },
+    }
 }
 
 pub fn save_gazetteer(root: &Path, gazetteer: &Gazetteer) -> Result<(), String> {
     let json = serde_json::to_string_pretty(gazetteer)
         .map_err(|error| format!("Failed to serialize gazetteer: {error}"))?;
-    std::fs::write(gazetteer_path(root), json)
-        .map_err(|error| format!("Failed to save gazetteer: {error}"))
+    write_sidecar(&gazetteer_path(root), &json, gazetteer.unreadable.as_ref())
 }
 
 /// The hand-decision table on its own, for the worklist UI to show what has already been decided.
@@ -908,12 +990,15 @@ pub enum Resolution {
 }
 
 /// Lowercases and strips punctuation to a comparable form, keeping commas as part separators.
+///
+/// Lowercases every script, as the worklist and the gazetteer keys do: a decision about "šiauliai" must reach
+/// "Šiauliai". The dot is what is left over when `İ` becomes an `i`.
 fn normalize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last_space = true;
-    for ch in text.chars() {
+    for ch in text.chars().flat_map(char::to_lowercase).filter(|ch| *ch != '\u{307}') {
         let mapped = if ch.is_alphanumeric() {
-            ch.to_ascii_lowercase()
+            ch
         } else if ch == ',' {
             ','
         } else {
@@ -935,28 +1020,17 @@ fn normalize(text: &str) -> String {
 /// Word-boundary containment. Plain `contains` would match "chad" inside "chadwick" and "mali"
 /// inside "malignant", both of which turn up in description prose often enough to matter.
 fn contains_word(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return false;
-    }
+    word_spans(haystack, needle).next().is_some()
+}
+
+/// Every place `needle` stands in `haystack` as whole words, as byte ranges.
+fn word_spans<'a>(haystack: &'a str, needle: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
     let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    let mut start = 0;
-    while start + n.len() <= h.len() {
-        match haystack[start..].find(needle) {
-            None => return false,
-            Some(offset) => {
-                let at = start + offset;
-                let before_ok = at == 0 || !h[at - 1].is_ascii_alphanumeric();
-                let after = at + n.len();
-                let after_ok = after >= h.len() || !h[after].is_ascii_alphanumeric();
-                if before_ok && after_ok {
-                    return true;
-                }
-                start = at + 1;
-            }
-        }
-    }
-    false
+    haystack.match_indices(needle).map(|(at, found)| (at, at + found.len())).filter(move |(at, after)| {
+        after > at
+            && (*at == 0 || !h[at - 1].is_ascii_alphanumeric())
+            && (*after >= h.len() || !h[*after].is_ascii_alphanumeric())
+    })
 }
 
 /// The built-in lookup tables, materialized once per derive rather than per image.
@@ -1091,25 +1165,31 @@ impl Resolver {
 
         // 4. Substring scan. This is what catches routes stated in prose — "on the France to Andorra
         //    route" has no clean comma structure but names both countries.
-        for (alias, country) in &self.strong {
-            if contains_word(&normalized, alias) {
-                strong_hits.insert(country.clone());
-            }
-        }
+        //    A name inside a longer one does not count: "North Korea" is not Korea, nor is "South America"
+        //    America.
+        let strong = spans_of(&normalized, &self.strong);
+        let weak = spans_of(&normalized, &self.weak);
+        let none = NOT_COUNTRIES.iter().flat_map(|name| word_spans(&normalized, name));
+        let named: Vec<(usize, usize)> = strong.iter().chain(&weak).map(|(span, _)| *span).chain(none).collect();
+        let stands_alone = |(from, to): (usize, usize)| {
+            !named.iter().any(|(start, end)| *start <= from && to <= *end && end - start > to - from)
+        };
+        strong_hits.extend(strong.iter().filter(|(span, _)| stands_alone(*span)).map(|(_, country)| (*country).clone()));
         if !strong_hits.is_empty() {
             return Resolution::Countries(strong_hits.into_iter().collect());
         }
-        for (alias, country) in &self.weak {
-            if contains_word(&normalized, alias) {
-                weak_hits.insert(country.clone());
-            }
-        }
+        weak_hits.extend(weak.iter().filter(|(span, _)| stands_alone(*span)).map(|(_, country)| (*country).clone()));
         if !weak_hits.is_empty() {
             return Resolution::Countries(weak_hits.into_iter().collect());
         }
 
         Resolution::Unresolved
     }
+}
+
+/// Where each of `aliases` stands in `text`, and the country it means.
+fn spans_of<'a>(text: &str, aliases: &'a HashMap<String, String>) -> Vec<((usize, usize), &'a String)> {
+    aliases.iter().flat_map(|(alias, country)| word_spans(text, alias).map(move |span| (span, country))).collect()
 }
 
 /// True when a location line is a ship's port of registry read off its stern rather than the place
@@ -1296,11 +1376,13 @@ pub fn canonical_groups(titles: &[&str]) -> Vec<usize> {
 
 /// Pulls the `Location:` line the describe prompt asks for out of a description.
 pub fn extract_location_line(description: &str) -> Option<String> {
+    const MARKER: &str = "location:";
     for line in description.lines() {
         let trimmed = line.trim();
         // The model sometimes writes the marker mid-line after a sentence; take everything after it.
-        if let Some(index) = trimmed.to_lowercase().find("location:") {
-            let value = trimmed[index + "location:".len()..].trim();
+        // Looked for in the line itself: lowercasing can change its length ("İ"), and the cut would be off.
+        if let Some(index) = trimmed.as_bytes().windows(MARKER.len()).position(|part| part.eq_ignore_ascii_case(MARKER.as_bytes())) {
+            let value = trimmed[index + MARKER.len()..].trim();
             let value = value.trim_end_matches('.').trim();
             if !value.is_empty() {
                 return Some(value.to_string());
@@ -1834,6 +1916,9 @@ pub struct GeoExcludedFile {
     /// hash -> why/when. Delete a line here to let an image back into set building.
     #[serde(default)]
     pub excluded: BTreeMap<String, GeoExclusion>,
+    /// As in [`Gazetteer`]: such a list is empty, and [`save_excluded`] refuses it.
+    #[serde(skip)]
+    pub unreadable: Option<String>,
 }
 
 pub fn excluded_path(root: &Path) -> PathBuf {
@@ -1841,10 +1926,16 @@ pub fn excluded_path(root: &Path) -> PathBuf {
 }
 
 pub fn load_excluded(root: &Path) -> GeoExcludedFile {
-    std::fs::read_to_string(excluded_path(root))
-        .ok()
-        .and_then(|text| serde_json::from_str::<GeoExcludedFile>(&text).ok())
-        .unwrap_or_default()
+    match read_sidecar(&excluded_path(root)) {
+        Ok(file) => file.unwrap_or_default(),
+        Err(error) => GeoExcludedFile { unreadable: Some(error), ..GeoExcludedFile::default() },
+    }
+}
+
+pub fn save_excluded(root: &Path, file: &GeoExcludedFile) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(file)
+        .map_err(|error| format!("Failed to serialize the exclusion list: {error}"))?;
+    write_sidecar(&excluded_path(root), &json, file.unreadable.as_ref())
 }
 
 pub fn load_sets(root: &Path) -> Option<GeoSetsFile> {
@@ -1931,7 +2022,7 @@ pub fn build_sets(
             }
 
             let mut members: Vec<String> = Vec::new();
-            let mut used_sources: BTreeSet<String> = BTreeSet::new();
+            let mut used_sources: BTreeMap<&str, usize> = BTreeMap::new();
             let mut per_source = 0usize;
             // Round after round, allowing one more frame per video each time, until the set is full
             // or the pool is exhausted.
@@ -1946,7 +2037,7 @@ pub fn build_sets(
                     frames.sort_by_key(|hash| shuffle_key(country, hash));
                     if let Some(hash) = frames.get(per_source - 1) {
                         members.push(hash.clone());
-                        used_sources.insert((**key).clone());
+                        *used_sources.entry(key.as_str()).or_insert(0) += 1;
                     }
                 }
                 if members.len() == before {
@@ -1957,12 +2048,7 @@ pub fn build_sets(
                 continue;
             }
 
-            let achieved_max = if used_sources.is_empty() {
-                0
-            } else {
-                // Ceiling division: the largest number of frames any one video contributed.
-                (members.len() + used_sources.len() - 1) / used_sources.len()
-            };
+            let achieved_max = used_sources.values().copied().max().unwrap_or(0);
             let quality = if used_sources.len() >= target_size && achieved_max <= 1 {
                 "diverse"
             } else {
@@ -2173,6 +2259,134 @@ mod tests {
         assert_eq!(r.resolve("Istanbul"), Resolution::Countries(vec!["Turkey".into()]));
         assert_eq!(r.resolve("Yorkshire Dales"), Resolution::Countries(vec!["United Kingdom".into()]));
         assert_eq!(r.resolve("Bangkok"), Resolution::Countries(vec!["Thailand".into()]));
+    }
+
+    #[test]
+    fn a_country_named_inside_a_longer_name_does_not_count() {
+        let r = resolver();
+        let only = |country: &str| Resolution::Countries(vec![country.to_string()]);
+        for korea in [
+            "Pyongyang, North Korea",
+            "Pyongui Line, North Korea",
+            "Pyongui Line, DPRK / North Korea",
+            "Pyongui Line, DPRK/North Korea",
+            "DPRK / North Korea",
+            "North Korea",
+            "the border area of North Korea",
+        ] {
+            assert_eq!(r.resolve(korea), only("North Korea"), "{korea}");
+        }
+        for no_country in [
+            "South America",
+            "South America and surrounding regions",
+            "Africa, South America",
+            "North America, Central America, and South America",
+            "Global view including South America and Africa",
+        ] {
+            assert_eq!(r.resolve(no_country), Resolution::Unresolved, "{no_country}");
+        }
+        assert_eq!(r.resolve("coast road in Northern Ireland"), only("United Kingdom"), "not Ireland as well");
+        assert_eq!(r.resolve("desert highway in New Mexico"), only("United States"), "not Mexico as well");
+        assert_eq!(r.resolve("Newcastle in New South Wales"), only("Australia"));
+        assert_eq!(r.resolve("Inner Mongolia, China"), only("China"));
+        // Beside the longer name, not inside it, a country still counts.
+        assert_eq!(r.resolve("a road through America"), only("United States"));
+        assert_eq!(
+            r.resolve("bridge between North Korea and South Korea"),
+            Resolution::Countries(vec!["North Korea".into(), "South Korea".into()])
+        );
+    }
+
+    #[test]
+    fn a_decision_reaches_a_name_with_a_non_ascii_capital() {
+        let mut gazetteer = Gazetteer::default();
+        // As the worklist offers it and `set_override` stores it: lowercased.
+        gazetteer.overrides.insert("Šiauliai bus station".to_lowercase(), Some("Lithuania".into()));
+        gazetteer.overrides.insert("İzmit Körfez".to_lowercase(), Some("Turkey".into()));
+        let r = Resolver::new(&gazetteer);
+        assert_eq!(r.resolve("Šiauliai bus station"), Resolution::Countries(vec!["Lithuania".into()]));
+        assert_eq!(r.resolve("İzmit Körfez"), Resolution::Countries(vec!["Turkey".into()]));
+    }
+
+    #[test]
+    fn a_location_is_cut_right_after_letters_that_grow_in_lowercase() {
+        // "İ" is two bytes and its lowercase three. The cut used to land inside the next letter and panic.
+        assert_eq!(extract_location_line("İİİ sokak. Location:ÇŞğ köyü.").as_deref(), Some("ÇŞğ köyü"));
+        assert_eq!(extract_location_line("A street. LOCATION: Oslo, Norway.").as_deref(), Some("Oslo, Norway"));
+    }
+
+    /// A folder of its own under the temporary folder, empty.
+    fn library(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("icat-geo-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_typing_mistake_in_the_gazetteer_does_not_cost_the_decisions_in_it() {
+        let dir = library("typo");
+        let broken = "{ \"overrides\": { \"apache canyon\": \"United States\", } }";
+        std::fs::write(gazetteer_path(&dir), broken).unwrap();
+        let mut gazetteer = load_gazetteer(&dir);
+        assert!(gazetteer.unreadable.is_some());
+        derive(&[], &[], &mut gazetteer, None, "now".into());
+        let error = save_gazetteer(&dir, &gazetteer).unwrap_err();
+        assert!(error.contains("Nothing was saved") && error.contains(GEO_GAZETTEER_FILE_NAME), "{error}");
+        assert!(set_override(&dir, "somewhere", "reject", None).is_err());
+        assert_eq!(std::fs::read_to_string(gazetteer_path(&dir)).unwrap(), broken, "the file is left as it was");
+
+        // Corrected, and saved by an editor that puts a byte order mark in front.
+        std::fs::write(gazetteer_path(&dir), format!("\u{feff}{}", broken.replace("\", }", "\" }"))).unwrap();
+        assert!(set_override(&dir, "somewhere", "reject", None).unwrap().contains_key("apache canyon"));
+        assert!(std::fs::read_dir(&dir).unwrap().count() == 1, "no temporary file is left");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_unreadable_exclusion_list_is_not_replaced() {
+        let dir = library("excluded");
+        std::fs::write(excluded_path(&dir), "{ \"excluded\": { \"h1\": {}").unwrap();
+        let mut file = load_excluded(&dir);
+        assert!(file.unreadable.is_some());
+        file.excluded.insert("h2".into(), GeoExclusion::default());
+        assert!(save_excluded(&dir, &file).is_err());
+        assert!(std::fs::read_to_string(excluded_path(&dir)).unwrap().contains("h1"));
+
+        // The other app's file stays readable for it: no field of ours in it.
+        std::fs::remove_file(excluded_path(&dir)).unwrap();
+        file.unreadable = None;
+        save_excluded(&dir, &file).unwrap();
+        assert!(!std::fs::read_to_string(excluded_path(&dir)).unwrap().contains("unreadable"));
+        assert_eq!(load_excluded(&dir).excluded.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_most_frames_from_one_video_is_counted_not_averaged() {
+        let record = |group: usize| GeoRecord {
+            countries: vec!["Peru".into()],
+            raw: "Peru".into(),
+            source: "own".into(),
+            via: None,
+            source_group: Some(group),
+            confidence: "high".into(),
+        };
+        // One frame each from three videos and seven from a fourth: ten frames, four videos.
+        let images: BTreeMap<String, GeoRecord> =
+            (0..10).map(|index| (format!("h{index}"), record(if index < 3 { index } else { 3 }))).collect();
+        let geo = GeoFile {
+            version: 1,
+            generated_at: String::new(),
+            gazetteer_fingerprint: String::new(),
+            stats: GeoStats::default(),
+            images,
+            unresolved: BTreeMap::new(),
+            coverage: BTreeMap::new(),
+            previous_coverage: BTreeMap::new(),
+        };
+        let built = build_sets(&geo, 10, &BTreeMap::new(), &BTreeMap::new(), &[], String::new());
+        assert_eq!((built.sets[0].sources, built.sets[0].max_per_source), (4, 7));
     }
 
     #[test]

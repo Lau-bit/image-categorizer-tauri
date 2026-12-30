@@ -64,6 +64,7 @@ const state = {
   textUnknownTerms: [],
   textSelectedHash: null,
   textDetail: null,
+  textDetailError: null,
   textBusy: false,
   textQueryToken: 0,
   // Topic layer. `topicRun` is non-null only while a run is in flight; the last line it wrote stays
@@ -81,6 +82,8 @@ const state = {
   // read behind it is the expensive half.
   geoWorklistOpen: new Set(),
   geoWorklistImages: new Map(),
+  // What is typed in the worklist's Country boxes, which are made anew on every redraw.
+  geoWorklistTyped: new Map(),
   geoSetImages: null,
   geoSetTitle: null,
   geoBusy: false,
@@ -112,7 +115,11 @@ const state = {
   // Browser-style view history. Entries are view DESCRIPTORS plus the scroll offsets they were
   // left at — never snapshots of the images, so going Back re-resolves the view against the
   // current library instead of resurrecting a deleted image or a rebuilt set.
-  nav: { entries: [], index: -1, restoring: false },
+  // `turn` counts the views asked for: an answer that comes after another one was asked for is dropped.
+  // `shown` is the entry on screen while Back or Forward is still fetching the one it goes to.
+  nav: { entries: [], index: -1, restoring: false, shown: null, turn: 0 },
+  // The grid shows another list, so it starts at the top the next time it is drawn.
+  gridToTop: false,
 };
 
 const els = {
@@ -398,6 +405,11 @@ function clearStatus() {
   setStatus('');
 }
 
+/** Clears this message, unless another has taken its place. */
+function clearStatusOf(message) {
+  if (els.statusMessage.textContent === message) clearStatus();
+}
+
 // The small topbar spinner signals background activity for both a library scan and an
 // analysis pass, so it's driven off both flags rather than tied to one caller.
 function updateActivityIndicator() {
@@ -410,6 +422,83 @@ function setLoading(active, label) {
   if (active && label) els.loadingLabel.textContent = label;
   updateActivityIndicator();
 }
+
+// ==============================
+// Reading the library
+//
+// The backend carries commands out side by side, so answers may overtake each other. Everything that
+// answers with a whole library goes through `takeLibrary`: one at a time for each root folder, never for a
+// folder that is no longer the open one, and with what was set by hand meanwhile put back on top.
+// ==============================
+
+const turns = new Map();
+
+/** Runs these one after another for each `key`. */
+function inTurn(key, run) {
+  const turn = (turns.get(key) || Promise.resolve()).then(run);
+  turns.set(key, turn.catch(() => {}));
+  return turn;
+}
+
+// What was set by hand while a library was being read, which its answer may be too old to have.
+const setByHand = [];
+let librariesRead = 0;
+
+/**
+ * For everything that writes the library file. A scan reads it first and saves it last, and whoever waits
+ * for its lock goes ahead without it after 15 seconds: a category saved then is overwritten by the scan.
+ */
+const inLibraryTurn = (root, run) => inTurn(`library:${root}`, run);
+
+function readLibrary(root, read) {
+  return inLibraryTurn(root, async () => {
+    const before = setByHand.length;
+    librariesRead += 1;
+    try {
+      return { found: await read(), later: setByHand.slice(before) };
+    } finally {
+      librariesRead -= 1;
+      if (!librariesRead) setByHand.length = 0;
+    }
+  });
+}
+
+function patchImages(images, { hashes, values }) {
+  for (const image of images) {
+    if (hashes.has(image.hash)) Object.assign(image, values);
+  }
+}
+
+/** Shows a change that is saved already, without reading the library again. */
+function setOnImages(root, hashes, values) {
+  const change = { root, hashes: new Set(hashes), values };
+  if (librariesRead) setByHand.push(change);
+  if (state.library?.root === root) patchImages(state.library.images, change);
+}
+
+function showLibrary({ found, later }) {
+  state.library = found;
+  for (const change of later) {
+    if (change.root === found.root) patchImages(found.images, change);
+  }
+  if (state.geoSetImages) state.geoSetImages = asInLibrary(state.geoSetImages);
+}
+
+/** The same images as the library has them, so that a change to one shows wherever it is listed. */
+function asInLibrary(images) {
+  const byHash = new Map((state.library?.images || []).map(image => [image.hash, image]));
+  return images.map(image => byHash.get(image.hash) || image);
+}
+
+/** False when the answer was dropped because another root folder was opened meanwhile. */
+async function takeLibrary(root, read) {
+  const answer = await readLibrary(root, read);
+  if (state.library && state.library.root !== answer.found.root) return false;
+  showLibrary(answer);
+  return true;
+}
+
+const openRoot = () => state.library?.root || state.settings?.lastRoot;
 
 function errorText(error) {
   return error?.message || String(error);
@@ -435,14 +524,22 @@ function formatBytes(bytes) {
   return `${value >= 10 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
 }
 
-function formatDate(ms) {
+function formatDate(ms, { year = false } = {}) {
   if (!ms) return 'Unknown date';
   return new Intl.DateTimeFormat(undefined, {
+    ...(year && { year: 'numeric' }),
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
   }).format(new Date(ms));
+}
+
+/** With the years when leaving them out would mislead. */
+function formatSpan(from, to) {
+  const thisYear = new Date().getFullYear();
+  const year = [from, to].some(ms => new Date(ms).getFullYear() !== thisYear);
+  return `${formatDate(from, { year })} → ${formatDate(to, { year })}`;
 }
 
 function imageCountLabel(count) {
@@ -595,14 +692,20 @@ async function loadVisionAndChunkSettings() {
   // Fetch the model list in the background so an unreachable endpoint never delays the dialog.
   refreshVisionModels();
   refreshVisionIdleStatus();
+  await loadChunkPlan();
+}
+
+async function loadChunkPlan() {
+  const root = state.library?.root;
+  let plan = null;
   try {
-    state.chunkPlan = state.library?.root
-      ? await window.categorizerAPI.getChunkPlan(state.library.root)
-      : null;
+    if (root) plan = await window.categorizerAPI.getChunkPlan(root);
   } catch {
-    state.chunkPlan = null;
+    // non-fatal
   }
-  els.chunkPlanStatus.textContent = formatChunkPlanStatus(state.chunkPlan);
+  if (state.library?.root !== root) return;
+  state.chunkPlan = plan;
+  els.chunkPlanStatus.textContent = formatChunkPlanStatus(plan);
 }
 
 async function saveVisionSettings() {
@@ -677,9 +780,11 @@ async function refreshVisionModels() {
   const select = els.visionModelSelect;
   if (!select) return;
   const current = els.visionModelInput.value.trim();
+  const token = refreshVisionModels.token = (refreshVisionModels.token || 0) + 1;
   els.visionModelStatus.textContent = 'Loading model list…';
   try {
     const models = await window.categorizerAPI.listVisionModels();
+    if (token !== refreshVisionModels.token) return;
     select.replaceChildren(new Option('— pick a model —', ''));
     for (const id of models) select.add(new Option(id, id));
     // Only select a saved model the server actually offers. Assigning an unknown value doesn't
@@ -689,6 +794,7 @@ async function refreshVisionModels() {
       ? `${models.length} model${models.length === 1 ? '' : 's'} available.`
       : 'Server reachable but no models listed — download or enable one in LM Studio.';
   } catch (error) {
+    if (token !== refreshVisionModels.token) return;
     select.replaceChildren(new Option('— couldn’t reach endpoint —', ''));
     els.visionModelStatus.textContent = errorText(error);
   }
@@ -1339,10 +1445,18 @@ function markForBlur(element, image) {
   element.classList.toggle('is-unchecked', !!image && isUnchecked(image));
 }
 
+// Tile size and dark mode show at once but are saved when Settings closes, so until then its two controls
+// know better than any answer of the backend.
+function takeSettings(settings) {
+  state.settings = els.settingsDialog.open
+    ? { ...settings, tileSize: Number(els.tileSizeInput.value), darkMode: els.darkModeInput.checked }
+    : settings;
+}
+
 async function toggleBlurNsfw() {
   if (!state.settings) return;
   try {
-    state.settings = await window.categorizerAPI.setBlurNsfw(!state.settings.blurNsfw);
+    takeSettings(await window.categorizerAPI.setBlurNsfw(!state.settings.blurNsfw));
     applyUiSettings();
   } catch (error) {
     showToast(errorText(error));
@@ -1367,7 +1481,7 @@ function installHoldToReveal() {
 
 async function saveBlurHoverReveal() {
   try {
-    state.settings = await window.categorizerAPI.setBlurHoverReveal(els.blurHoverInput.checked);
+    takeSettings(await window.categorizerAPI.setBlurHoverReveal(els.blurHoverInput.checked));
   } catch (error) {
     showToast(errorText(error));
   }
@@ -1376,7 +1490,7 @@ async function saveBlurHoverReveal() {
 
 async function saveBlurUnchecked() {
   try {
-    state.settings = await window.categorizerAPI.setBlurUnchecked(els.blurUncheckedInput.checked);
+    takeSettings(await window.categorizerAPI.setBlurUnchecked(els.blurUncheckedInput.checked));
   } catch (error) {
     showToast(errorText(error));
   }
@@ -1420,7 +1534,8 @@ function computeVirtualWindow(totalImages) {
   const viewportHeight = els.mainDropTarget.clientHeight;
   const bufferPx = rowHeight * VIRTUAL_BUFFER_ROWS;
 
-  const startRow = Math.max(0, Math.floor((scrollTop - bufferPx) / rowHeight));
+  // Not past the last row: a list that got shorter is still scrolled to where the longer one was.
+  const startRow = Math.max(0, Math.min(totalRows - 1, Math.floor((scrollTop - bufferPx) / rowHeight)));
   const endRow = Math.min(totalRows, Math.ceil((scrollTop + viewportHeight + bufferPx) / rowHeight));
 
   return {
@@ -1489,7 +1604,8 @@ async function runSearch() {
     // (`onSearchIndexProgress`) runs this search again.
     state.indexing = await window.categorizerAPI.refreshSearchIndex(root) ? (state.indexing || {}) : null;
     const found = await window.categorizerAPI.searchImages(root, query);
-    if (state.search.trim().toLowerCase() !== query) return;   // typed on since
+    // Typed on since, or another library was opened.
+    if (state.search.trim().toLowerCase() !== query || state.library?.root !== root) return;
     state.found = {
       query,
       loose: found.loose,
@@ -1507,7 +1623,7 @@ function renderSearchNote() {
   const parts = [];
   const note = (...pieces) => parts.push(...(parts.length ? [' · '] : []), ...pieces);
   if (state.found && state.search.trim()) {
-    note([visibleImages().length, count => `${formatCount(count)} found`]);
+    note([state.virtualImages?.length || 0, count => `${formatCount(count)} found`]);
     if (state.found.loose) note('none has every word');
   }
   if (state.indexing?.total) note(`indexing ${formatCount(state.indexing.done)} of ${formatCount(state.indexing.total)}`);
@@ -1516,6 +1632,11 @@ function renderSearchNote() {
 }
 
 function renderImages() {
+  // A hidden grid cannot be scrolled, so it waits until it is on screen.
+  if (state.gridToTop && els.mainDropTarget.clientHeight) {
+    els.mainDropTarget.scrollTop = 0;
+    state.gridToTop = false;
+  }
   const images = visibleImages();
   // Only take over the whole content area with the spinner when there's nothing to show yet.
   // A rescan that already has images keeps the grid visible (topbar spinner covers it), so the
@@ -1539,8 +1660,8 @@ function renderImages() {
       button.addEventListener('click', changeRootFolder);
       els.emptyState.append('No root folder chosen yet. ', button);
     } else {
-      els.emptyState.textContent = state.search
-        ? 'No images match that search.'
+      els.emptyState.textContent = state.search ? 'No images match that search.'
+        : state.currentView !== 'all' && state.library.images.length ? 'No images in this list.'
         : 'No images found yet. Add a monthly folder or a manual source folder, then Rescan.';
     }
     return;
@@ -1582,24 +1703,35 @@ function render() {
   else if (autoActive) renderAutoPanel();
   else if (dashActive) renderDashboard();
   else if (pipeActive) renderPipeline();
-  else renderImages();
+  else {
+    renderImages();
+    renderSearchNote();
+  }
 }
 
 async function loadSettings() {
-  state.settings = await window.categorizerAPI.getSettings();
+  takeSettings(await window.categorizerAPI.getSettings());
 }
 
 async function refreshLibrary() {
-  if (!state.settings?.lastRoot) {
-    state.library = null;
-    return;
-  }
+  const root = openRoot();
+  if (!root) return;
   try {
-    state.library = await window.categorizerAPI.scanLibrary(state.settings.lastRoot);
+    await takeLibrary(root, () => window.categorizerAPI.scanLibrary(root));
   } catch (error) {
+    if (openRoot() !== root) return;
     showToast(errorText(error));
     state.library = null;
   }
+}
+
+// What else belongs to the library that is open, once that is read.
+function readBesideLibrary() {
+  // Geo is a read of three small sidecars, so the sidebar tally can be filled in without making
+  // the scan wait on it.
+  void loadGeoSummaryOnly();
+  // So the first search finds the index ready rather than starting it.
+  void window.categorizerAPI.refreshSearchIndex(state.library.root).catch(() => {});
 }
 
 async function refreshAll() {
@@ -1640,11 +1772,7 @@ async function refreshAll() {
     pushNavEntry(navEntry('all'));
   }
   render();
-  // Geo is a read of three small sidecars, so the sidebar tally can be filled in without making
-  // the scan wait on it.
-  if (state.library) void loadGeoSummaryOnly();
-  // So the first search finds the index ready rather than starting it.
-  if (state.library) void window.categorizerAPI.refreshSearchIndex(state.library.root).catch(() => {});
+  if (state.library) readBesideLibrary();
   // A rescan rewrote the very records the scheduled queue is counted from, so its numbers are now
   // one scan out of date — including the moment a Rescan is what clears the last of the backlog.
   void loadAutoRefreshQueue();
@@ -1761,8 +1889,21 @@ function captureNavScroll() {
   };
 }
 
+/** Another view is asked for, so one still on its way to the screen is not wanted any more. */
+function startView() {
+  const { nav } = state;
+  if (nav.restoring) {
+    const shown = nav.entries.indexOf(nav.shown);
+    if (shown >= 0) nav.index = shown;
+    nav.restoring = false;
+    renderNavButtons();
+  }
+  nav.turn += 1;
+  return nav.turn;
+}
+
 function pushNavEntry(entry) {
-  if (state.nav.restoring) return;
+  startView();
   captureNavScroll();
   const current = currentNavEntry();
   if (current && navKey(current) === navKey(entry)) {
@@ -1774,6 +1915,7 @@ function pushNavEntry(entry) {
   }
   state.nav.entries.length = state.nav.index + 1;   // a new branch drops the forward tail
   state.nav.entries.push(entry);
+  state.gridToTop = true;
   if (state.nav.entries.length > NAV_HISTORY_LIMIT) state.nav.entries.shift();
   state.nav.index = state.nav.entries.length - 1;
   renderNavButtons();
@@ -1782,6 +1924,8 @@ function pushNavEntry(entry) {
 // Switching root folder means a different library entirely — every entry describes a place in the
 // old one, so the trail starts over rather than pointing at categories that may not exist here.
 function resetNavHistory(view = 'all') {
+  startView();
+  state.gridToTop = true;
   state.nav.entries = [navEntry(view)];
   state.nav.index = 0;
   renderNavButtons();
@@ -1831,10 +1975,11 @@ function restoreNavScroll(entry) {
 }
 
 async function applyNavEntry(entry) {
-  const root = state.library?.root || state.settings?.lastRoot;
+  const root = openRoot();
+  const { turn } = state.nav;
   // Held across the whole restore, not just the render: re-reading a set's members takes a
   // second or two on a large library, and a second press landing in the middle of that would
-  // move the index out from under the navigation already in flight.
+  // move the index out from under the navigation already in flight. Picking a view ends it.
   state.nav.restoring = true;
   try {
     if (entry.view === 'category' && !(state.library?.categories || []).some(c => c.name === entry.category)) {
@@ -1851,14 +1996,15 @@ async function applyNavEntry(entry) {
     if (entry.view === 'geoSet') {
       // Members come off disk on every open, so this is visibly not instant — say what is
       // happening, exactly as opening the set from the list does.
-      setStatus(`Opening ${entry.geoSetTitle || 'set'}…`, true);
+      const opening = `Opening ${entry.geoSetTitle || 'set'}…`;
+      setStatus(opening, true);
       try {
-        images = root ? await window.categorizerAPI.getGeoSetImages(root, entry.geoSetId) : null;
+        images = root ? await inLibraryTurn(root, () => window.categorizerAPI.getGeoSetImages(root, entry.geoSetId)) : null;
       } catch {
         images = null;
-      } finally {
-        setStatus('');
       }
+      clearStatusOf(opening);
+      if (turn !== state.nav.turn) return;
       if (!images) {
         // Sets are rebuilt with fresh ids, so a set from before a rebuild is gone for good:
         // replace the entry with the coverage view it was opened from, rather than leaving a
@@ -1876,9 +2022,10 @@ async function applyNavEntry(entry) {
     if (entry.view === 'imageSet') state.imageSet = entry.imageSet;
     if (entry.view === 'label') state.currentLabel = entry.label;
     if (entry.view === 'geoSet') {
-      state.geoSetImages = images;
+      state.geoSetImages = asInLibrary(images);
       state.geoSetTitle = entry.geoSetTitle;
     }
+    state.nav.shown = currentNavEntry();
     render();
     restoreNavScroll(entry);
     if (entry.view === 'analysis') void loadPipeline();
@@ -1886,10 +2033,10 @@ async function applyNavEntry(entry) {
       // The panel paints from cache first and again when the sidecars land — the second paint
       // rebuilds the set list from scratch, taking its scroll offset back to 0 with it.
       await loadGeoData();
-      restoreNavScroll(entry);
+      if (turn === state.nav.turn) restoreNavScroll(entry);
     }
   } finally {
-    state.nav.restoring = false;
+    if (turn === state.nav.turn) state.nav.restoring = false;
   }
 }
 
@@ -1899,6 +2046,8 @@ async function navigateBy(delta) {
   if (target < 0 || target >= state.nav.entries.length) return;
   cancelPointerDrag();
   captureNavScroll();
+  state.nav.shown = currentNavEntry();
+  state.nav.turn += 1;
   state.nav.index = target;
   renderNavButtons();
   await applyNavEntry(state.nav.entries[state.nav.index]);
@@ -1958,7 +2107,9 @@ async function loadGeoSummaryOnly() {
   const root = state.library?.root;
   if (!root) return;
   try {
-    state.geoSummary = await window.categorizerAPI.getGeoSummary(root);
+    const summary = await window.categorizerAPI.getGeoSummary(root);
+    if (openRoot() !== root) return;
+    state.geoSummary = summary;
     renderSidebar();
   } catch {
     // A library with no geo sidecar yet is the normal case, not an error worth surfacing.
@@ -1969,8 +2120,10 @@ async function loadGeoSummaryOnly() {
 // whether it worked, so a caller that wants to report the outcome does not announce a success the
 // catch block just swallowed.
 async function loadGeoData() {
-  const root = state.library?.root || state.settings?.lastRoot;
+  const root = openRoot();
   if (!root) return false;
+  const token = (state.geoToken = (state.geoToken || 0) + 1);
+  const decided = state.geoOverrides;
   let ok = true;
   try {
     const [summary, coverage, sets, kinds, overrides, status] = await Promise.all([
@@ -1981,14 +2134,17 @@ async function loadGeoData() {
       window.categorizerAPI.getGeoOverrides(root),
       window.categorizerAPI.getGeoStatus(root),
     ]);
+    if (token !== state.geoToken || openRoot() !== root) return false;
     state.geoSummary = summary;
     state.geoCoverage = coverage;
     state.geoSets = sets;
     state.kindSummary = kinds;
-    state.geoOverrides = overrides;
+    // Unless one was decided meanwhile, which this answer may be too old to know.
+    if (state.geoOverrides === decided) state.geoOverrides = overrides;
     state.geoStatus = status;
     state.geoCheckedAt = Date.now();
   } catch (error) {
+    if (token !== state.geoToken || openRoot() !== root) return false;
     ok = false;
     showToast(errorText(error));
   }
@@ -2042,11 +2198,14 @@ async function checkGeoFreshness() {
   } catch {
     return; // a library that has gone away is not worth a toast on every focus
   }
+  if (openRoot() !== root) return;
   const changed = state.geoStatus && status.fingerprint !== state.geoStatus.fingerprint;
   state.geoStatus = status;
   state.geoCheckedAt = Date.now();
   if (!changed) {
-    renderGeo();
+    // Only what can differ: a redraw of the whole panel takes the focus out of a box being typed in.
+    els.geoGenerated.textContent = geoStampLine();
+    renderGeoFreshness();
     return;
   }
   // Read-only panel, so reloading under the user is safe — but it must be visible that it happened,
@@ -2077,7 +2236,10 @@ async function installKindListeners() {
     state.kindProgress = payload;
     // Feed the running chip too, so "which part is happening now" carries its own count.
     if (state.kindWaiter) state.kindWaiter.step.detail = `${payload.processed} / ${payload.total}`;
-    if (state.currentView === 'geo') renderGeo();
+    if (state.currentView === 'geo') {
+      renderGeoPipeline();
+      renderGeoKinds();
+    }
     setStatus(`Classifying scenes — ${payload.processed}/${payload.total}`, true);
   });
   await window.categorizerAPI.onKindFinished(payload => {
@@ -2121,8 +2283,9 @@ const GEO_PIPELINE_STEPS = [
       // describes a list that is about to stop existing.
       state.geoWorklistOpen.clear();
       state.geoWorklistImages.clear();
-      state.geoSummary = await window.categorizerAPI.deriveGeo(root);
-      const stats = state.geoSummary.stats;
+      const summary = await window.categorizerAPI.deriveGeo(root);
+      if (openRoot() === root) state.geoSummary = summary;
+      const { stats } = summary;
       step.detail = `${stats.taggedTotal} images · ${stats.countriesSeen} countries`;
     },
   },
@@ -2166,10 +2329,12 @@ const GEO_PIPELINE_STEPS = [
     async run(root, step) {
       const targetSize = Math.max(4, Math.min(64, Number(els.geoSetSize.value) || 16));
       const built = await window.categorizerAPI.buildGeoSets(root, targetSize);
-      state.geoSets = built;
-      // Any review on screen argued about member lists that have just been replaced.
-      state.geoReview = null;
-      state.geoReviewSelected = new Set();
+      if (openRoot() === root) {
+        state.geoSets = built;
+        // Any review on screen argued about member lists that have just been replaced.
+        state.geoReview = null;
+        state.geoReviewSelected = new Set();
+      }
       const diverse = built.sets.filter(set => set.quality === 'diverse').length;
       step.detail = `${built.sets.length} sets · ${diverse} fully varied`;
     },
@@ -2182,13 +2347,14 @@ const GEO_PIPELINE_STEPS = [
     async run(root, step) {
       state.geoReviewBusy = true;
       try {
-        state.geoReview = await window.categorizerAPI.reviewGeoSets(root);
-        // Findings are re-resolved on every run, so a tick that no longer exists must not survive.
-        const live = new Set(state.geoReview.findings.map(finding => finding.id));
-        state.geoReviewSelected = new Set([...state.geoReviewSelected].filter(id => live.has(id)));
-        step.detail = state.geoReview.findings.length
-          ? `${state.geoReview.findings.length} findings`
-          : 'nothing to fix';
+        const review = await window.categorizerAPI.reviewGeoSets(root);
+        if (openRoot() === root) {
+          state.geoReview = review;
+          // Findings are re-resolved on every run, so a tick that no longer exists must not survive.
+          const live = new Set(review.findings.map(finding => finding.id));
+          state.geoReviewSelected = new Set([...state.geoReviewSelected].filter(id => live.has(id)));
+        }
+        step.detail = review.findings.length ? `${review.findings.length} findings` : 'nothing to fix';
       } finally {
         state.geoReviewBusy = false;
       }
@@ -2347,23 +2513,27 @@ function renderGeoKinds() {
 }
 
 async function openGeoSet(set) {
-  const root = state.library?.root || state.settings?.lastRoot;
+  const root = openRoot();
   if (!root) return;
-  setStatus(`Opening ${set.title}…`, true);
+  const turn = startView();
+  const opening = `Opening ${set.title}…`;
+  setStatus(opening, true);
   try {
-    state.geoSetImages = await window.categorizerAPI.getGeoSetImages(root, set.id);
+    const images = await inLibraryTurn(root, () => window.categorizerAPI.getGeoSetImages(root, set.id));
+    if (turn !== state.nav.turn) return;
+    state.geoSetImages = asInLibrary(images);
     state.geoSetTitle = `${set.title} — ${set.sources} video${set.sources === 1 ? '' : 's'}`;
     // Pushed only once the members are in hand, so a set that fails to open leaves no step to
     // walk back through. Recorded before the view switches, so the entry it leaves behind keeps
     // the set list's scroll offset — the whole point of Back here.
     pushNavEntry(navEntry('geoSet', { geoSetId: set.id, geoSetTitle: state.geoSetTitle }));
     state.currentView = 'geoSet';
+    render();
   } catch (error) {
-    showToast(errorText(error));
+    if (turn === state.nav.turn) showToast(errorText(error));
   } finally {
-    setStatus('');
+    clearStatusOf(opening);
   }
-  render();
 }
 
 function geoStatCard(label, value, hint) {
@@ -2544,6 +2714,7 @@ async function applyGeoReviewSelection() {
   if (!root || state.geoReviewBusy) return;
   if (!fixes.excludeHashes.length && !fixes.rejectLocations.length && !fixes.fictionTitles.length) return;
 
+  let failed = false;
   state.geoReviewBusy = true;
   setStatus('Applying fixes…', true);
   render();
@@ -2556,10 +2727,16 @@ async function applyGeoReviewSelection() {
     );
     state.geoReviewSelected = new Set();
   } catch (error) {
-    showToast(errorText(error));
+    failed = true;
+    showToast(errorText(error), { sticky: true });
   } finally {
     state.geoReviewBusy = false;
     setStatus('');
+  }
+  // Rebuilding would end in a "Done" over fixes that were never saved.
+  if (failed || openRoot() !== root) {
+    render();
+    return;
   }
   // Re-derive picks up the rejected strings; rebuilding picks up the exclusions. Run through the
   // pipeline rather than as its own private chain, so there is one thing that knows the order —
@@ -2761,7 +2938,11 @@ async function applyGeoDecision(location, action, country) {
   state.geoOverrideBusy = location;
   renderGeoWorklist();
   try {
-    state.geoOverrides = await window.categorizerAPI.setGeoOverride(root, location, action, country);
+    const overrides = await window.categorizerAPI.setGeoOverride(root, location, action, country);
+    if (openRoot() === root) {
+      state.geoOverrides = overrides;
+      state.geoWorklistTyped.delete(location);
+    }
   } catch (error) {
     showToast(errorText(error));
   } finally {
@@ -2835,6 +3016,7 @@ async function toggleWorklistImages(location) {
   if (!root) return;
   try {
     const found = await window.categorizerAPI.getGeoLocationImages(root, location, WORKLIST_PREVIEW_LIMIT);
+    if (openRoot() !== root) return;
     // Hashes are resolved against the library already in memory rather than asking the backend to
     // re-scan 33k files for a preview strip.
     const byHash = new Map((state.library?.images || []).map(image => [image.hash, image]));
@@ -2846,6 +3028,7 @@ async function toggleWorklistImages(location) {
         .filter(item => item.image),
     });
   } catch (error) {
+    if (openRoot() !== root) return;
     state.geoWorklistImages.set(location, { total: 0, items: [], error: errorText(error) });
   }
   if (state.geoWorklistOpen.has(location)) renderGeoWorklist();
@@ -2951,6 +3134,8 @@ function buildWorklistRow(entry) {
   input.className = 'geo-worklist-input';
   input.placeholder = 'Country';
   input.disabled = busy;
+  input.value = state.geoWorklistTyped.get(entry.location) || '';
+  input.addEventListener('input', () => state.geoWorklistTyped.set(entry.location, input.value));
   // Suggestions, not a whitelist: a country outside the 109-name reference list is legitimate and
   // the coverage view already reports those separately as `off-reference`.
   input.setAttribute('list', 'geo-country-options');
@@ -3108,29 +3293,22 @@ function renderGeo() {
 // from `categoryCountsForIncludedSources()`, which recounts `state.library.images` on every render,
 // so updating the record in place is all that's needed to keep every count honest.
 async function assignCategory(hash, category) {
-  if (!state.library) return;
-  // Records are keyed by hash but the grid has one card per FILE, so duplicate files share a single
-  // record. Patch every card carrying this hash — the one save governs all of them, and patching
-  // only the first would leave its twins displaying a category the backend no longer agrees with.
-  const images = (state.library.images || []).filter(item => item.hash === hash);
+  const root = state.library?.root;
+  if (!root) return;
   try {
-    const result = await window.categorizerAPI.assignCategory(state.library.root, hash, category);
-    for (const image of images) {
-      image.category = category || null;
-      image.classifiedBy = result?.classifiedBy ?? null;
-      image.classifiedAt = result?.classifiedAt ?? null;
-    }
+    const result = await inLibraryTurn(root, () => window.categorizerAPI.assignCategory(root, hash, category));
+    // Records are keyed by hash but the grid has one card per FILE, so duplicate files share a single
+    // record: every card carrying this hash is patched, because the one save governs all of them.
+    setOnImages(root, [hash], {
+      category: category || null,
+      classifiedBy: result?.classifiedBy ?? null,
+      classifiedAt: result?.classifiedAt ?? null,
+    });
     // A frame sorted into K-pop by hand teaches its title, and the rest of that video follows —
     // patched in place like the image itself, so the grid shows it without a rescan.
     const learned = result?.learnedTitles || [];
     const joined = new Set(result?.joinedKpop || []);
-    if (joined.size) {
-      for (const image of state.library.images || []) {
-        if (!joined.has(image.hash)) continue;
-        image.category = 'K-pop';
-        image.classifiedBy = 'auto-kpop';
-      }
-    }
+    if (joined.size) setOnImages(root, joined, { category: 'K-pop', classifiedBy: 'auto-kpop' });
     render();
     if (learned.length) {
       const titles = learned.map(title => `“${title}”`).join(', ');
@@ -3276,9 +3454,10 @@ async function submitMove() {
   const targetFolder = els.moveNewFolderInput.value.trim() || els.moveFolderSelect.value;
   if (!targetFolder) return;
   const relativePath = state.pendingMoveRelativePath;
+  const { root } = state.library;
+  const hash = state.pendingMoveHash;
   try {
-    state.library = await window.categorizerAPI.moveImage(
-      state.library.root, state.pendingMoveHash, relativePath, targetFolder);
+    if (!await takeLibrary(root, () => window.categorizerAPI.moveImage(root, hash, relativePath, targetFolder))) return;
     closeMoveDialog();
     render();
     showToast(`Moved to ${targetFolder}`);
@@ -3333,12 +3512,17 @@ async function submitImport() {
   closeImportDialog();
   setStatus(`Importing ${paths.length} item${paths.length === 1 ? '' : 's'} into ${targetFolder}…`);
   try {
-    const report = await window.categorizerAPI.importImages(root, targetFolder, paths);
+    const report = await inLibraryTurn(root, () => window.categorizerAPI.importImages(root, targetFolder, paths));
     await refreshAll();
     const parts = [`Imported ${report.imported} image${report.imported === 1 ? '' : 's'} into ${report.targetFolder}`];
     if (report.skipped) parts.push(`${report.skipped} skipped`);
-    showToast(parts.join(' — '));
-    if (report.errors?.length) console.warn('Import errors:', report.errors);
+    const errors = report.errors || [];
+    if (errors.length) {
+      console.warn('Import errors:', errors);
+      // The backend keeps only the first few, so more than these may have failed.
+      parts.push(errors.length > 1 ? `${errors[0]}, and at least ${errors.length - 1} more` : errors[0]);
+    }
+    showToast(parts.join(' — '), { sticky: errors.length > 0 });
   } catch (error) {
     showToast(errorText(error));
     setStatus('Import failed.');
@@ -3379,8 +3563,9 @@ async function createCategory(name) {
     showToast('Choose a root folder first.');
     return;
   }
+  const { root } = state.library;
   try {
-    state.library = await window.categorizerAPI.createCategory(state.library.root, name);
+    if (!await takeLibrary(root, () => window.categorizerAPI.createCategory(root, name))) return;
     closeCategoryDialog();
     render();
     showToast(`Created ${name.trim()}`);
@@ -3392,8 +3577,9 @@ async function createCategory(name) {
 async function renamePendingCategory(newName) {
   if (!state.pendingCategoryRenameName || !state.library) return;
   const oldName = state.pendingCategoryRenameName;
+  const { root } = state.library;
   try {
-    state.library = await window.categorizerAPI.renameCategory(state.library.root, oldName, newName);
+    if (!await takeLibrary(root, () => window.categorizerAPI.renameCategory(root, oldName, newName))) return;
     const wasCurrent = state.currentCategory === oldName;
     closeCategoryRenameDialog();
     if (wasCurrent) state.currentCategory = newName.trim();
@@ -3412,8 +3598,9 @@ async function renamePendingCategory(newName) {
 async function deleteCategoryConfirm(name) {
   if (!state.library) return;
   if (!window.confirm(`Delete category "${name}"? Images in it become unclassified.`)) return;
+  const { root } = state.library;
   try {
-    state.library = await window.categorizerAPI.deleteCategory(state.library.root, name);
+    if (!await takeLibrary(root, () => window.categorizerAPI.deleteCategory(root, name))) return;
     const wasCurrent = state.currentCategory === name;
     if (wasCurrent) {
       state.currentView = 'all';
@@ -3430,9 +3617,9 @@ async function deleteCategoryConfirm(name) {
 
 async function removeManualSourceFolder(name) {
   if (!state.library) return;
+  const { root } = state.library;
   try {
-    state.library = await window.categorizerAPI.removeManualSourceFolder(state.library.root, name);
-    render();
+    if (await takeLibrary(root, () => window.categorizerAPI.removeManualSourceFolder(root, name))) render();
   } catch (error) {
     showToast(errorText(error));
   }
@@ -3443,11 +3630,11 @@ async function addManualSourceFolder() {
     showToast('Choose a root folder first.');
     return;
   }
+  const { root } = state.library;
   try {
-    const library = await window.categorizerAPI.chooseManualSourceFolder(state.library.root);
-    if (!library) return;
-    state.library = library;
-    render();
+    const folderPath = await window.categorizerAPI.pickManualSourceFolder(root);
+    if (!folderPath) return;
+    if (await takeLibrary(root, () => window.categorizerAPI.addManualSourceFolder(root, folderPath))) render();
   } catch (error) {
     showToast(errorText(error));
   }
@@ -3457,9 +3644,9 @@ async function saveSourcePattern() {
   if (!state.library) return;
   const preset = els.sourcePatternPreset.value || null;
   const regex = els.sourcePatternRegex.value.trim() || null;
+  const { root } = state.library;
   try {
-    state.library = await window.categorizerAPI.setSourcePattern(state.library.root, preset, regex);
-    render();
+    if (await takeLibrary(root, () => window.categorizerAPI.setSourcePattern(root, preset, regex))) render();
   } catch (error) {
     showToast(errorText(error));
   }
@@ -3482,9 +3669,9 @@ async function saveTextThresholds() {
   if (!state.library) return;
   const wordThreshold = Number(els.ocrWordThresholdInput.value);
   const areaThreshold = Number(els.ocrAreaThresholdInput.value) / 100;
+  const { root } = state.library;
   try {
-    state.library = await window.categorizerAPI.setTextThresholds(state.library.root, wordThreshold, areaThreshold);
-    render();
+    if (await takeLibrary(root, () => window.categorizerAPI.setTextThresholds(root, wordThreshold, areaThreshold))) render();
   } catch (error) {
     showToast(errorText(error));
   }
@@ -3493,9 +3680,9 @@ async function saveTextThresholds() {
 async function saveNsfwThreshold() {
   if (!state.library) return;
   const threshold = Number(els.nsfwThresholdInput.value) / 100;
+  const { root } = state.library;
   try {
-    state.library = await window.categorizerAPI.setNsfwThreshold(state.library.root, threshold);
-    render();
+    if (await takeLibrary(root, () => window.categorizerAPI.setNsfwThreshold(root, threshold))) render();
   } catch (error) {
     showToast(errorText(error));
   }
@@ -3504,9 +3691,9 @@ async function saveNsfwThreshold() {
 async function saveSuggestiveThreshold() {
   if (!state.library) return;
   const threshold = Number(els.suggestiveThresholdInput.value) / 100;
+  const { root } = state.library;
   try {
-    state.library = await window.categorizerAPI.setSuggestiveThreshold(state.library.root, threshold);
-    render();
+    if (await takeLibrary(root, () => window.categorizerAPI.setSuggestiveThreshold(root, threshold))) render();
   } catch (error) {
     showToast(errorText(error));
   }
@@ -3514,22 +3701,25 @@ async function saveSuggestiveThreshold() {
 
 async function setFolderAnalysisIncluded(folderName, included) {
   if (!state.library) return;
+  const { root } = state.library;
   try {
-    state.library = await window.categorizerAPI.setFolderAnalysisIncluded(state.library.root, folderName, included);
-    render();
+    if (await takeLibrary(root, () => window.categorizerAPI.setFolderAnalysisIncluded(root, folderName, included))) render();
   } catch (error) {
     showToast(errorText(error));
+    renderSidebar();   // the tick goes back to what is saved
   }
 }
 
 async function setCategoryAnalysisIncluded(categoryName, included) {
   if (!state.library) return;
+  const { root } = state.library;
   try {
-    state.library = await window.categorizerAPI.setCategoryAnalysisIncluded(state.library.root, categoryName, included);
+    if (!await takeLibrary(root, () => window.categorizerAPI.setCategoryAnalysisIncluded(root, categoryName, included))) return;
     render();
     showToast(included ? `“${categoryName}” included in analysis` : `“${categoryName}” omitted from analysis`);
   } catch (error) {
     showToast(errorText(error));
+    renderSidebar();
   }
 }
 
@@ -3539,6 +3729,8 @@ async function setCategoryAnalysisIncluded(categoryName, included) {
 
 function setInteractionsLocked(locked) {
   state.analyzing = locked;
+  // A folder that was still being opened when the run started must not get the rest of it.
+  if (locked) state.analysisRoot = state.library.root;
   updateActivityIndicator();
   els.addCategoryButton.disabled = locked;
   els.addSourceFolderButton.disabled = locked;
@@ -3568,6 +3760,7 @@ function analysisTypeLabel(type) {
 }
 
 async function runNextInQueue() {
+  const root = state.analysisRoot;
   if (!state.analysisQueue.length) {
     const extractionRan = state.analysisRan?.has('ocr');
     state.analysisRan = null;
@@ -3579,7 +3772,7 @@ async function runNextInQueue() {
         setLoading(true);
         setStatus('Refreshing library…', true);
         render();
-        state.library = await window.categorizerAPI.scanLibrary(state.library.root);
+        await takeLibrary(root, () => window.categorizerAPI.scanLibrary(root));
         setLoading(false);
         render();
         setStatus('Analysis complete.');
@@ -3611,17 +3804,17 @@ async function runNextInQueue() {
 
   try {
     if (type === 'text') {
-      await window.categorizerAPI.analyzeText(state.library.root, force, scope);
+      await window.categorizerAPI.analyzeText(root, force, scope);
     } else if (type === 'ocr') {
-      await window.categorizerAPI.extractText(state.library.root, force, !!indexedOnly, scope);
+      await window.categorizerAPI.extractText(root, force, !!indexedOnly, scope);
     } else if (type === 'chunk') {
-      await window.categorizerAPI.buildChunkPlan(state.library.root, force, scope);
+      await window.categorizerAPI.buildChunkPlan(root, force, scope);
     } else if (sortOnly) {
-      await window.categorizerAPI.sortWaiting(state.library.root);
+      await window.categorizerAPI.sortWaiting(root);
     } else if (type === 'vision') {
-      await window.categorizerAPI.analyzeVision(state.library.root, force, scope);
+      await window.categorizerAPI.analyzeVision(root, force, scope);
     } else {
-      await window.categorizerAPI.analyzeNsfw(state.library.root, force, scope);
+      await window.categorizerAPI.analyzeNsfw(root, force, scope);
     }
   } catch (error) {
     showToast(errorText(error));
@@ -3800,6 +3993,7 @@ async function cancelCurrentAnalysis() {
 
 async function onAnalysisFinished(type, { status, message }) {
   if (state.analysisRunning !== type) return; // stale event
+  const root = state.analysisRoot;
 
   if (status === 'error') {
     state.analysisQueue = [];
@@ -3810,7 +4004,7 @@ async function onAnalysisFinished(type, { status, message }) {
     // Still refresh so partial results are visible
     if (state.library) {
       try {
-        state.library = await window.categorizerAPI.scanLibrary(state.library.root);
+        await takeLibrary(root, () => window.categorizerAPI.scanLibrary(root));
         render();
       } catch { /* ignore */ }
     }
@@ -3832,7 +4026,7 @@ async function onAnalysisFinished(type, { status, message }) {
       // "Stopping…" through a full rescan, which is exactly how a stop that worked looks stuck.
       setStatus('Stopped — refreshing library…', true);
       try {
-        state.library = await window.categorizerAPI.scanLibrary(state.library.root);
+        await takeLibrary(root, () => window.categorizerAPI.scanLibrary(root));
         render();
         setStatus(summary);
       } catch { setStatus(''); }
@@ -3870,42 +4064,74 @@ function applyPendingUiSettings() {
 }
 
 async function changeRootFolder() {
-  setStatus('Loading folder…');
   try {
-    const library = await window.categorizerAPI.chooseRootFolder(state.library?.root);
-    if (!library) {
-      setStatus('');
-      return;
-    }
-    state.library = library;
-    state.settings = await window.categorizerAPI.getSettings();
-    state.currentView = 'all';
-    state.currentCategory = null;
-    resetNavHistory();
-    render();
-    setStatus(`Loaded ${imageCountLabel(state.library.images.length)}.`);
+    const folderPath = await window.categorizerAPI.pickRootFolder(state.library?.root);
+    if (folderPath) await openRootFolder(folderPath, () => window.categorizerAPI.chooseRootFolder(folderPath));
   } catch (error) {
-    setStatus('');
     showToast(errorText(error));
   }
 }
 
 async function selectRootFolder(rootPath) {
-  if (!rootPath || rootPath === state.library?.root) return;
-  setStatus('Loading folder…');
+  // The one on screen counts as picked again while another is still on its way.
+  if (!rootPath || (rootPath === state.library?.root && !state.openingRoot)) return;
+  await openRootFolder(rootPath, () => window.categorizerAPI.selectRootFolder(rootPath));
+}
+
+async function openRootFolder(rootPath, open) {
+  // Of several picked in a row, the last one counts.
+  const opening = (state.openingRoot = {});
+  setStatus('Loading folder…', true);
   try {
-    state.library = await window.categorizerAPI.selectRootFolder(rootPath);
-    state.settings = await window.categorizerAPI.getSettings();
+    const answer = await readLibrary(rootPath, open);
+    const settings = await window.categorizerAPI.getSettings();
+    if (state.openingRoot !== opening) return;
+    if (state.library?.root !== answer.found.root) forgetLibrary();
+    showLibrary(answer);
+    takeSettings(settings);
     state.currentView = 'all';
     state.currentCategory = null;
     resetNavHistory();
     render();
     setStatus(`Loaded ${imageCountLabel(state.library.images.length)}.`);
+    readBesideLibrary();
+    void loadAutoRefreshQueue();
+    if (state.search.trim()) queueSearch();
+    if (els.settingsDialog.open) void loadChunkPlan();
   } catch (error) {
+    if (state.openingRoot !== opening) return;
     setStatus('');
     showToast(errorText(error));
     renderRootFolderSelect();
+  } finally {
+    if (state.openingRoot === opening) state.openingRoot = null;
   }
+}
+
+// Everything that was read from the library open until now. Much of it names images by hash, or is a fix
+// ready to be applied, and would be written into the next library.
+function forgetLibrary() {
+  cancelPointerDrag();
+  imageViewer.close();
+  for (const [dialog, close] of dialogClosers()) {
+    if (dialog.open && dialog !== els.settingsDialog) close();
+  }
+  Object.assign(state, {
+    found: null, indexing: null, imageSet: null, chunkPlan: null,
+    geoSummary: null, geoCoverage: null, geoSets: null, kindSummary: null, geoOverrides: null,
+    geoStatus: null, geoCheckedAt: null, geoReview: null, geoReviewSelected: new Set(),
+    geoWorklistOpen: new Set(), geoWorklistImages: new Map(), geoWorklistTyped: new Map(),
+    geoSetImages: null, geoSetTitle: null,
+    textStatus: null, textHits: null, textBuckets: null, textMatched: 0, textUnknownTerms: [],
+    textSelectedHash: null, textDetail: null, textDetailError: null, textBusy: false,
+    topicStatus: null, topicMessage: null,
+    pipeline: null, pipeScope: { kind: 'all', value: '' }, pipeLoading: false, pipeError: null,
+    kpop: null, rating: null, history: null, sorting: null, versionPlan: null,
+  });
+  // A run that is still going keeps its strip.
+  if (!state.geoPipeline.active) state.geoPipeline = { steps: [], active: false, cancelled: false };
+  state.textQueryToken += 1;
+  state.pipeToken = (state.pipeToken || 0) + 1;
 }
 
 async function openCurrentRootFolder() {
@@ -4135,8 +4361,10 @@ async function clearWindowDefaults() {
 function startPointerDrag(event, card) {
   if (state.analyzing || event.button !== 0 || event.target.closest('button, select, .analysis-summary')) return;
 
+  cancelPointerDrag();
   state.pointerDrag = {
     card,
+    pointerId: event.pointerId,
     hash: card.dataset.hash,
     name: card.dataset.name || card.dataset.hash,
     startX: event.clientX,
@@ -4149,9 +4377,10 @@ function startPointerDrag(event, card) {
   };
 
   card.setPointerCapture?.(event.pointerId);
-  card.addEventListener('pointermove', onPointerDragMove);
-  card.addEventListener('pointerup', onPointerDragEnd, { once: true });
-  card.addEventListener('pointercancel', cancelPointerDrag, { once: true });
+  // On the window: the grid may be drawn again during the drag, and the card is gone then.
+  window.addEventListener('pointermove', onPointerDragMove);
+  window.addEventListener('pointerup', onPointerDragEnd);
+  window.addEventListener('pointercancel', cancelPointerDrag);
 }
 
 function activatePointerDrag(drag) {
@@ -4174,7 +4403,12 @@ function moveDragGhost(drag) {
 
 function onPointerDragMove(event) {
   const drag = state.pointerDrag;
-  if (!drag) return;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  // Without the card nothing reports a release outside the window.
+  if (!event.buttons) {
+    cancelPointerDrag();
+    return;
+  }
 
   drag.x = event.clientX;
   drag.y = event.clientY;
@@ -4197,7 +4431,9 @@ function finishPointerDrag() {
   const drag = state.pointerDrag;
   if (!drag) return null;
 
-  drag.card.removeEventListener('pointermove', onPointerDragMove);
+  window.removeEventListener('pointermove', onPointerDragMove);
+  window.removeEventListener('pointerup', onPointerDragEnd);
+  window.removeEventListener('pointercancel', cancelPointerDrag);
   drag.card.classList.remove('dragging');
   document.body.classList.remove('pointer-dragging');
   clearPointerDropTargets();
@@ -4211,6 +4447,7 @@ function cancelPointerDrag() {
 }
 
 function onPointerDragEnd(event) {
+  if (event.pointerId !== state.pointerDrag?.pointerId) return;
   const drag = finishPointerDrag();
   if (!drag?.active) return;
   event.preventDefault();
@@ -4294,6 +4531,7 @@ function installEvents() {
   els.searchInput.addEventListener('input', () => {
     const wasSearching = Boolean(state.search.trim());
     state.search = els.searchInput.value;
+    state.gridToTop = true;
     const searching = Boolean(state.search.trim());
     // Best match is what a search is for, and means nothing without one — so it comes and goes with
     // the words, unless another order is picked while they are there.
@@ -4310,7 +4548,8 @@ function installEvents() {
     if (progress.error) showToast(`Search index: ${progress.error}`);
     state.indexing = progress.finished ? null : progress;
     renderSearchNote();
-    if (progress.finished && state.search.trim()) void runSearch();
+    // Not after an error: asking again would start the same build, and fail again.
+    if (progress.finished && !progress.error && state.search.trim()) void runSearch();
   });
   els.sortSelect.addEventListener('change', () => {
     state.sort = els.sortSelect.value;
@@ -4624,6 +4863,7 @@ const CLASSIFIER_LABELS = {
   'auto-mosaic': 'Mosaic rule',
   'auto-ui': 'App/web UI rule',
   'auto-kpop': 'K-pop title rule',
+  restored: 'An earlier version',
   none: 'Not categorized',
 };
 
@@ -5148,9 +5388,7 @@ function renderDashboardContents(stats) {
     stats.video.frames
       ? `${formatCount(stats.video.frames)} frames belong to ${formatCount(stats.video.titles.size)} videos`
       : null,
-    stats.fileFirstMs
-      ? `Files span ${formatDate(stats.fileFirstMs)} → ${formatDate(stats.fileLastMs)}`
-      : null,
+    stats.fileFirstMs ? `Files span ${formatSpan(stats.fileFirstMs, stats.fileLastMs)}` : null,
   ].filter(Boolean);
   container.append(dashCaption(facts.join(' · ')));
 }
@@ -5184,8 +5422,9 @@ async function loadDashboardCaptures({ force = false } = {}) {
   if (state.dashCapturesLoading) return;
   if (state.dashCaptures !== undefined && state.dashCaptures?.days === state.dashDays && !force) return;
   state.dashCapturesLoading = true;
+  const days = state.dashDays;
   try {
-    state.dashCaptures = await window.categorizerAPI.getCaptureActivity(state.dashDays);
+    state.dashCaptures = await window.categorizerAPI.getCaptureActivity(days);
   } catch (error) {
     // A machine without screenshot-tool is the normal case, not an error worth a toast.
     console.warn('capture log unavailable', error);
@@ -5193,7 +5432,18 @@ async function loadDashboardCaptures({ force = false } = {}) {
   } finally {
     state.dashCapturesLoading = false;
   }
+  // Another range was picked meanwhile.
+  if (days !== state.dashDays) {
+    await loadDashboardCaptures({ force: true });
+    return;
+  }
   if (state.currentView === 'dashboard') renderDashboard();
+}
+
+function captureDayKeys(data, days) {
+  const keys = recentDayKeys(days);
+  const logStart = data.coverage?.covers_from || Object.keys(data.by_day || {})[0];
+  return logStart ? keys.filter(key => key >= logStart) : keys;
 }
 
 function renderDashboardCaptures() {
@@ -5201,7 +5451,7 @@ function renderDashboardCaptures() {
   container.innerHTML = '';
   const data = state.dashCaptures;
 
-  if (!data) {
+  if (!data || (!data.blocked && data.days !== state.dashDays)) {
     container.append(dashElement('p', 'dash-note', 'Reading the capture log…'));
     return;
   }
@@ -5221,9 +5471,7 @@ function renderDashboardCaptures() {
   // Clamped to the log's own lifetime, not to the window: a log that started 11 days ago has
   // nothing to say about the 79 days before it, and drawing those as empty would assert the user
   // captured nothing on days that were never observed. `covers_from` is the log's first day.
-  const windowKeys = recentDayKeys(state.dashDays);
-  const logStart = data.coverage?.covers_from || Object.keys(data.by_day || {})[0];
-  const dayKeys = logStart ? windowKeys.filter(key => key >= logStart) : windowKeys;
+  const dayKeys = captureDayKeys(data, state.dashDays);
   const captureStrip = bucketDayEntries(
     dayKeys.map(key => ({ label: key, axis: formatAxisDate(key), count: data.by_day?.[key] || 0 })),
   );
@@ -5478,6 +5726,16 @@ async function loadPipeline() {
       window.categorizerAPI.getSortingOverview(root).catch(error => ({ error: errorText(error) })),
     ]);
     if (token !== state.pipeToken) return;
+    // The list has only what has images, so a category renamed, deleted or emptied since is not in it.
+    // The picker would show its first entry then, so that is what gets counted.
+    const { kind, value } = state.pipeScope;
+    const options = { category: pipeline.categories, folder: pipeline.folders }[kind];
+    if (options && !options.some(option => option.name === value)) {
+      state.pipeline = pipeline;
+      state.pipeScope = options.length ? { kind, value: options[0].name } : { kind: 'all', value: '' };
+      await loadPipeline();
+      return;
+    }
     state.pipeline = pipeline;
     state.kpop = kpop;
     state.rating = rating;
@@ -5496,7 +5754,9 @@ async function loadKpopOverview() {
   const root = state.library?.root;
   if (!root) return;
   try {
-    state.kpop = await window.categorizerAPI.getKpopOverview(root);
+    const kpop = await window.categorizerAPI.getKpopOverview(root);
+    if (state.library?.root !== root) return;
+    state.kpop = kpop;
   } catch (error) {
     showToast(errorText(error));
     return;
@@ -5616,12 +5876,13 @@ function renderPipeStep(step) {
   const actions = pipeElement('div', 'pipe-step-actions');
   const run = pipeElement('button', 'button compact', step.pending ? `Run ${formatCount(step.pending)}` : 'Run');
   run.type = 'button';
-  run.disabled = state.analyzing || !step.pending;
+  // While counting, these numbers are still those of the scope picked before.
+  run.disabled = state.analyzing || state.pipeLoading || !step.pending;
   run.title = `Run ${step.label} on the ${formatCount(step.pending)} images in scope it has not done yet`;
   run.addEventListener('click', () => void runPipeStep(step, false));
   const redo = pipeElement('button', 'button compact secondary', 'Redo all…');
   redo.type = 'button';
-  redo.disabled = state.analyzing || !step.inScope;
+  redo.disabled = state.analyzing || state.pipeLoading || !step.inScope;
   redo.title = `Run ${step.label} again on all ${formatCount(step.inScope)} images in scope, replacing what it found before`;
   redo.addEventListener('click', () => void runPipeStep(step, true));
   actions.append(run, redo);
@@ -5829,8 +6090,10 @@ function renderPipeSorting(sorting) {
 }
 
 async function showSorted(title, hashes) {
+  const turn = startView();
   try {
     const sorted = await window.categorizerAPI.getSortedTitles(state.library.root, hashes);
+    if (turn !== state.nav.turn) return;
     selectImageSet({ title: `Sorted: ${title}`, hashes: new Set(hashes), sorted });
   } catch (error) {
     showToast(errorText(error), { sticky: true });
@@ -5844,6 +6107,8 @@ async function useSorting() {
   renderPipeline();
   try {
     await window.categorizerAPI.useSorting(root);
+    await imageTypes.reload();
+    render();
     setStatus('The new labels are in use');
   } catch (error) {
     showToast(errorText(error), { sticky: true });
@@ -5954,8 +6219,8 @@ async function changeVersion(at) {
   renderPipeline();
   try {
     const moved = at
-      ? (await window.categorizerAPI.goBack(root, at, { apply: true })).changed
-      : await window.categorizerAPI.returnToNewestLabels(root);
+      ? (await inLibraryTurn(root, () => window.categorizerAPI.goBack(root, at, { apply: true }))).changed
+      : await inLibraryTurn(root, () => window.categorizerAPI.returnToNewestLabels(root));
     state.rulesBusy = false;
     await refreshAfterCategoryChange(at ? `Went back: ${imageCountLabel(moved)} moved` : `Newest labels again: ${imageCountLabel(moved)}`);
   } catch (error) {
@@ -5970,6 +6235,8 @@ async function acceptLowerLevels() {
   if (!root) return;
   try {
     await window.categorizerAPI.acceptLowerLevels(root);
+    await imageTypes.reload();
+    render();
     void loadPipeline();
   } catch (error) {
     showToast(errorText(error), { sticky: true });
@@ -6192,12 +6459,12 @@ async function setRatingsInUse(inUse) {
   syncContentRatingSetting();
   renderPipeline();
   try {
-    const diff = await window.categorizerAPI.setRatingsInUse(root, inUse);
+    const diff = await inLibraryTurn(root, () => window.categorizerAPI.setRatingsInUse(root, inUse));
     state.rulesBusy = false;
     await refreshAfterCategoryChange(`${inUse ? 'Content ratings in use' : 'Back to NudeNet'} — ${imageCountLabel(diff.changed)} moved`);
     // The Text pass skips explicit images, so one that turns out not to be has no word count to file
     // it by. Counting them takes seconds; without it they would sit in Unclassified until tonight.
-    if (diff.moves.some(move => move.to == null)) {
+    if (state.library?.root === root && diff.moves.some(move => move.to == null)) {
       state.analysisQueue = [{ type: 'text', force: false, scope: { category: '' } }];
       setInteractionsLocked(true);
       await runNextInQueue();
@@ -6228,7 +6495,7 @@ async function applyRulesNow() {
   state.rulesBusy = true;
   renderPipeline();
   try {
-    const diff = await window.categorizerAPI.applyRulesNow(root);
+    const diff = await inLibraryTurn(root, () => window.categorizerAPI.applyRulesNow(root));
     state.rulesBusy = false;
     await refreshAfterCategoryChange(`Rules applied — ${formatCount(diff.changed)} ${diff.changed === 1 ? 'image' : 'images'} moved`);
   } catch (error) {
@@ -6245,8 +6512,10 @@ async function changeKpopLearned(action, message) {
   renderPipeline();
   const before = state.kpop?.total ?? 0;
   try {
-    state.kpop = await action(root);
+    const kpop = await inLibraryTurn(root, () => action(root));
     state.kpopBusy = false;
+    if (state.library?.root !== root) return;
+    state.kpop = kpop;
     const delta = (state.kpop?.total ?? 0) - before;
     const moved = delta === 0 ? 'no frames moved' : `${formatCount(Math.abs(delta))} ${Math.abs(delta) === 1 ? 'frame' : 'frames'} ${delta > 0 ? 'joined' : 'left'} K-pop`;
     await refreshAfterCategoryChange(`${message} — ${moved}`);
@@ -6306,8 +6575,11 @@ function selectAutomation() {
 }
 
 async function loadAutoRefreshQueue() {
+  const token = loadAutoRefreshQueue.token = (loadAutoRefreshQueue.token || 0) + 1;
   try {
-    state.autoQueue = await window.categorizerAPI.getAutoRefreshQueue();
+    const queue = await window.categorizerAPI.getAutoRefreshQueue();
+    if (token !== loadAutoRefreshQueue.token) return;
+    state.autoQueue = queue;
   } catch (error) {
     // A failed read is not "nothing queued" — leave the last known counts up rather than replacing
     // them with a zero that would read as an answer.
@@ -6691,7 +6963,9 @@ async function loadTextStatus() {
   const root = state.library?.root;
   if (!root) return;
   try {
-    state.textStatus = await window.categorizerAPI.getTextStatus(root);
+    const status = await window.categorizerAPI.getTextStatus(root);
+    if (state.library?.root !== root) return;
+    state.textStatus = status;
   } catch (error) {
     console.error('Text status failed:', error);
   }
@@ -6724,7 +6998,7 @@ function wireTextPanel() {
       els.textTo.value = '';
     } else {
       const now = new Date();
-      const start = new Date(now.getTime() - (days - 1) * 86400000);
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1));
       els.textFrom.value = isoDateInput(start);
       els.textTo.value = isoDateInput(now);
     }
@@ -6758,6 +7032,9 @@ function isoDateInput(date) {
   const pad = value => String(value).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
+
+/** The day of a time in the index, for the picker: the reverse of `civilSecondsFromInput`. */
+const civilDateInput = seconds => new Date(seconds * 1000).toISOString().slice(0, 10);
 
 // The index stores LOCAL civil seconds — the screenshot filename's own wall clock, with no timezone
 // applied. So a date from the picker converts by reading its fields, never via `getTime()`, which
@@ -6819,7 +7096,8 @@ async function runTextQuery() {
       }
     }
     // A query may have built the index, so the status line beside it is now out of date.
-    state.textStatus = await window.categorizerAPI.getTextStatus(root);
+    const status = await window.categorizerAPI.getTextStatus(root);
+    if (state.library?.root === root) state.textStatus = status;
   } catch (error) {
     if (token === state.textQueryToken) showToast(errorText(error));
   } finally {
@@ -6842,6 +7120,7 @@ async function extractPendingText() {
     showToast('Another analysis pass is running.');
     return;
   }
+  const { root } = state.library;
   const status = state.textStatus;
   const pending = status?.pending || 0;
   if (!pending) return;
@@ -6863,9 +7142,9 @@ async function extractPendingText() {
     if (!confirmed) return;
     try {
       for (const category of blocked) {
-        await window.categorizerAPI.setCategoryAnalysisIncluded(state.library.root, category, true);
+        await inLibraryTurn(root, () => window.categorizerAPI.setCategoryAnalysisIncluded(root, category, true));
       }
-      state.library = await window.categorizerAPI.scanLibrary(state.library.root);
+      if (!await takeLibrary(root, () => window.categorizerAPI.scanLibrary(root))) return;
       render();
     } catch (error) {
       showToast(errorText(error));
@@ -6892,6 +7171,7 @@ async function rebuildTextIndex() {
   try {
     const report = await window.categorizerAPI.buildTextIndex(root);
     showToast(`Indexed ${formatCount(report.docs)} documents in ${formatCount(report.elapsedMs)} ms.`);
+    if (state.library?.root !== root) return;
     await loadTextStatus();
     if (state.textHits || state.textBuckets) runTextQuery();
   } catch (error) {
@@ -6906,12 +7186,18 @@ async function selectTextDocument(hash) {
   if (!root) return;
   state.textSelectedHash = hash;
   state.textDetail = null;
+  state.textDetailError = null;
   renderText();
+  let detail = null;
+  let failure = null;
   try {
-    state.textDetail = await window.categorizerAPI.getImageText(root, hash);
+    detail = await window.categorizerAPI.getImageText(root, hash);
   } catch (error) {
-    showToast(errorText(error));
+    failure = errorText(error);
   }
+  if (state.library?.root !== root || state.textSelectedHash !== hash) return;
+  state.textDetail = detail;
+  state.textDetailError = failure;
   if (state.currentView === 'text') renderText();
 }
 
@@ -6946,7 +7232,7 @@ async function categorizeTextResults() {
 
   els.textCategorizeButton.disabled = true;
   try {
-    const changed = await window.categorizerAPI.categorizeImages(root, hashes, category);
+    const changed = await inLibraryTurn(root, () => window.categorizerAPI.categorizeImages(root, hashes, category));
     showToast(`${formatCount(changed)} of ${formatCount(hashes.length)} images moved to ${category}.`);
     await refreshLibrary();
     // Categories decide what is indexed, so moving images out of scope leaves the index describing
@@ -7154,7 +7440,8 @@ function renderCaptureActivity() {
     return;
   }
 
-  const days = Object.entries(data.by_day || {});
+  // `by_day` has only the days with captures.
+  const days = captureDayKeys(data, CAPTURE_ACTIVITY_DAYS).map(day => [day, data.by_day?.[day] || 0]);
   const peak = days.reduce((max, [, n]) => Math.max(max, n), 0);
 
   const label = document.createElement('span');
@@ -7173,7 +7460,7 @@ function renderCaptureActivity() {
   for (const [day, count] of days) {
     const bar = document.createElement('div');
     bar.className = 'capture-bar';
-    bar.style.setProperty('--h', peak > 0 ? `${Math.max(4, (count / peak) * 100)}%` : '0%');
+    bar.style.setProperty('--h', count > 0 ? `${Math.max(4, (count / peak) * 100)}%` : '0%');
     bar.title = `${day} — ${formatCount(count)} screenshot${count === 1 ? '' : 's'}`;
     strip.append(bar);
   }
@@ -7451,8 +7738,8 @@ function renderTextBuckets() {
     // Clicking a bucket narrows the date range to it and drops back to the image list — the
     // timeline's job is to be a way in, not a destination.
     row.addEventListener('click', () => {
-      els.textFrom.value = isoDateInput(new Date(bucket.start * 1000));
-      els.textTo.value = isoDateInput(new Date(bucket.end * 1000));
+      els.textFrom.value = civilDateInput(bucket.start);
+      els.textTo.value = civilDateInput(bucket.end);
       els.textRangePreset.value = '';
       setTextMode('images');
     });
@@ -7469,7 +7756,7 @@ function renderTextDetail() {
     return;
   }
   if (!detail) {
-    els.textDetail.append(textEmpty('Loading…'));
+    els.textDetail.append(textEmpty(state.textDetailError || 'Loading…'));
     return;
   }
 
@@ -7580,12 +7867,15 @@ function textEmpty(message) {
 async function loadTopicStatus() {
   const root = state.library?.root;
   if (!root) return;
+  const hours = currentBucketHours();
+  let status = null;
   try {
-    state.topicStatus = await window.categorizerAPI.getTopicStatus(root, currentBucketHours());
+    status = await window.categorizerAPI.getTopicStatus(root, hours);
   } catch (error) {
     // A library with no index yet is the normal case here, not something to surface.
-    state.topicStatus = null;
   }
+  if (state.library?.root !== root || hours !== currentBucketHours()) return;
+  state.topicStatus = status;
   if (state.currentView === 'text') renderTextTopicsBar();
 }
 
@@ -7620,11 +7910,12 @@ async function generateTopics() {
 
   // One model call per bucket, and the user is the one paying the wall-clock. Say how many before
   // starting rather than after — the count is the whole decision.
+  const which = pending ? `${pending} bucket${pending === 1 ? '' : 's'}` : 'the buckets that have no name yet';
   const confirmed = window.confirm(
-    pending
-      ? `Ask the local model to name ${pending} bucket${pending === 1 ? '' : 's'} at ${hours}h?\n\n` +
+    pending === 0
+      ? `Re-name every bucket at ${hours}h?`
+      : `Ask the local model to name ${which} at ${hours}h?\n\n` +
         'One call each, text only. You can stop part way — finished buckets are kept.'
-      : `Re-name every bucket at ${hours}h?`
   );
   if (!confirmed) return;
 
@@ -7632,7 +7923,7 @@ async function generateTopics() {
   state.topicRun = { processed: 0, total: pending || 0, currentBucket: '', topics: [] };
   renderTextTopicsBar();
   try {
-    await window.categorizerAPI.generateTopics(root, hours, false);
+    await window.categorizerAPI.generateTopics(root, hours, pending === 0);
   } catch (error) {
     state.topicRun = null;
     showToast(errorText(error));

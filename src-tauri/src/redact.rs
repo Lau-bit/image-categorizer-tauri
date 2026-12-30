@@ -38,9 +38,7 @@ fn rules() -> &'static Vec<Rule> {
     RULES.get_or_init(|| {
         let mut rules = Vec::new();
         let mut push = |kind: &'static str, pattern: &str, group: usize| {
-            if let Ok(pattern) = Regex::new(pattern) {
-                rules.push(Rule { kind, pattern, group });
-            }
+            rules.push(Rule { kind, pattern: Regex::new(pattern).expect("a pattern of this file"), group });
         };
 
         // Provider-shaped keys. `sk-` covers the LM Studio and OpenAI-style tokens this machine
@@ -53,12 +51,23 @@ fn rules() -> &'static Vec<Rule> {
         push("key", r"\b\d{8,10}:[A-Za-z0-9_\-]{30,}", 0);
 
         // `secret = value`, in whatever punctuation the surrounding UI used. Only the value goes. The name may
-        // be part of a longer one (OPENAI_API_KEY) and either side may be quoted, as in JSON.
-        push(
-            "assignment",
-            r#"(?i)\b[\w\-]*?(api[_\- ]?key|(?:access|secret|private|signing|encryption)[_\- ]?key|secret|password|passwd|passphrase|passcode|pwd|token|salasana(?:si)?)["'”’`]?\s*[:=]\s*["'“”‘’`]?([^\s,;{}\[\]"'“”‘’`]{4,})"#,
-            2,
-        );
+        // be part of a longer one (OPENAI_API_KEY) and either side may be quoted, as in JSON. Passwords hold any
+        // sign there is, so a quoted value runs to its own quote and a bare one to the next space. An answer the
+        // rules have already replaced starts with "[r" and is left alone.
+        let name = r"(?i)\b[\w\-]*?(?:api[_\- ]?key|(?:access|secret|private|signing|encryption)[_\- ]?key|secret|password|passwd|passphrase|passcode|pwd|token|salasana(?:si)?)";
+        let assigned = r#"["'”’`]?\s*[:=]{1,2}>?\s*"#;
+        for quoted in [r#""((?:[^"\\\n]|\\.){3,})""#, r"'((?:[^'\\\n]|\\.){3,})'(?:[^\w]|$)", r"`([^`\n]{3,})`", r"[“”]([^“”\n]{3,})[“”]", r"[‘’]([^‘’\n]{3,})[‘’]"] {
+            push("assignment", &format!("{name}{assigned}{quoted}"), 1);
+        }
+        // Behind a quoted name it is JSON, where a comma or bracket ends the value.
+        push("assignment", &format!(r#"{name}["'”’`]\s*[:=]\s*([^\s,}}\[\]"'“”‘’`]{{4,}})"#), 1);
+        push("assignment", r"(?i)\bpassphrase\s*[:=]\s*([a-z]{3,}(?:[ \-][a-z]{3,}){2,9})\b", 1);
+        push("assignment", &format!(r#"{name}\s*[:=]{{1,2}}>?\s*["'“”‘’`]?((?:[^\s\["'“”‘’`]|\[[^r\s])\S{{2,}}[^\s,;)}}\]"'“”‘’`])"#), 1);
+        // "PW:" and "pass:" are short words with other meanings, and a field on a form often has no colon: there the
+        // value has to look like one, letters and digits mixed.
+        let mixed = r"([^\s\d/:\[]{4,}\d\S{2,}|[^\s\d/:\[]{1,3}\d\S{4,}|\d{1,20}[A-Za-z][^\s/:]{0,40}\d\S*)";
+        push("assignment", &format!(r"(?i)\b(?:pw|pass)\s*[:=]\s*{mixed}"), 1);
+        push("assignment", &format!(r"(?i)\b(?:password|passwd|passphrase|passcode|salasana(?:si)?)\s+(?:(?:is|on)\s+)?{mixed}"), 1);
         push("key", r"(?i)(?:key|token|secret|avain)\b[^\w]{0,6}([0-9A-Fa-f]{8}-(?:[0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12})", 1);
         push("url", r"(?i)[?&#](?:key|sig|signature|code|auth|session|sid)=([^&\s]{8,})", 1);
         push("url", r"://[^\s/:@]+:([^\s/@]{3,})@", 1);
@@ -66,11 +75,22 @@ fn rules() -> &'static Vec<Rule> {
         // Codes that let someone in while they last. A bare "code" only with six digits, so that error codes stay.
         push(
             "code",
+            r"(?i)\b(?:backup|recovery)\s+codes?\b[^\w]{0,6}(\d{4,8}(?:[\s,\-]{1,3}\d{4,8})*|[A-Za-z]{0,5}\d[0-9A-Za-z]{0,9}-[0-9A-Za-z]{4,10}(?:[\s,]{1,3}[0-9A-Za-z]{4,10}-[0-9A-Za-z]{4,10})*)\b",
+            1,
+        );
+        push(
+            "code",
             r"(?i)\b(?:(?:verification|security|login|log-in|sign-in|one-time|confirmation|authentication|backup)\s+code|otp|pin|passcode|(?:vahvistus|turva|kirjautumis|kertakäyttö|pin-?)\s?koodi(?:si)?|tunnusluku(?:si)?)\b[^\w\n]{0,6}(?:(?:is|on)\b)?[^\w]{0,6}(\d{3}[ \-]\d{3}|\d{4,8})\b",
             1,
         );
         push("code", r"(?i)\b(?:code|koodi|koodisi)\b[^\w\n]{0,6}(?:(?:is|on)\b)?[^\w]{0,6}(\d{3}[ \-]?\d{3})\b", 1);
-        push("code", r"(?i)\b(\d{3}[ \-]?\d{3})\s+(?:is your|on )[^\n]{0,30}(?:code|koodi)", 1);
+        push("code", r"(?i)\b(\d{3}[ \-]?\d{3})\s+(?:is your[^\n]{0,30}(?:code|koodi)|on [^\n]{0,30}koodi)", 1);
+
+        // The words that open a wallet: 12 to 24 of three to eight letters, numbered or not. Prose has shorter words
+        // in between. The label is spelled out both ways because the words themselves have to be small letters.
+        let label = r"\b(?:[Rr]ecovery|RECOVERY|[Ss]eed|SEED|[Ss]ecret|SECRET|[Mm]nemonic|MNEMONIC)\s+(?:[Pp]hrase|PHRASE)\b";
+        push("phrase", &format!(r"{label}[\s\S]{{0,300}}?\b(\d{{1,2}}[.):]?\s*[a-z]{{3,8}}(?:[\s,]+\d{{1,2}}[.):]?\s*[a-z]{{3,8}}){{11,23}})\b"), 1);
+        push("phrase", &format!(r"{label}[\s\S]{{0,300}}?[:\n]\s*([a-z]{{3,8}}(?:[\s,]+[a-z]{{3,8}}){{11,23}})\b"), 1);
 
         push("token", r"(?i)\bbearer\s+([A-Za-z0-9._\-]{16,})", 1);
 
@@ -78,7 +98,12 @@ fn rules() -> &'static Vec<Rule> {
         // below would only catch part of it.
         push("token", r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]{8,})?\b", 0);
 
-        push("private-key", r"-----BEGIN[A-Z ]*PRIVATE KEY-----", 0);
+        // With its body, up to the end line, or as far as it looks like one where that is off the screen.
+        push(
+            "private-key",
+            r"-----BEGIN[A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END[A-Z ]*PRIVATE KEY(?: BLOCK)?-----|(?:\s+[A-Za-z0-9+/=]{20,})*)",
+            0,
+        );
 
         // Long undifferentiated runs: hashes, session ids, base64 blobs. The floors are high enough
         // that ordinary prose, file names and code identifiers never reach them.
@@ -171,10 +196,14 @@ pub fn redact_part(part: &str, whole: &str) -> String {
 pub fn redact_strictly(text: &str) -> String {
     static CODE: OnceLock<Regex> = OnceLock::new();
     let code = CODE.get_or_init(|| Regex::new(r"\b\d{3}[ \-]\d{3}\b|\b\d{4,}\b").expect("a pattern of this file"));
+    static LABEL: OnceLock<Regex> = OnceLock::new();
+    let label = LABEL.get_or_init(|| Regex::new(r"\[redacted:[a-z\-]+\]").expect("a pattern of this file"));
     let looks_made = |word: &str| {
+        // What stands beside a piece that is gone already may be the rest of it.
+        let word = label.replace_all(word, "");
         let has = |kind: fn(&char) -> bool| word.chars().any(|letter| kind(&letter));
         let (lower, upper, digit) = (has(|c| c.is_lowercase()), has(|c| c.is_uppercase()), has(char::is_ascii_digit));
-        word.chars().count() >= 8 && digit && (lower || upper) && !word.contains("[redacted:")
+        word.chars().count() >= 8 && digit && (lower || upper)
     };
     let clean = redact_text(text);
     let clean = code.replace_all(&clean, "[redacted:code]");
@@ -196,6 +225,14 @@ pub fn plain_words(words: &[String]) -> Vec<String> {
         (letters == 0 && digits >= 6) || (word.chars().count() >= 10 && digits >= 2 && letters >= 2) || word.chars().count() >= 32
     };
     words.iter().filter(|word| !word.split_whitespace().any(suspicious)).map(|word| redact_text(word)).collect()
+}
+
+/// [`plain_words`] for words of one image whose text is known: without those that are gone from its redacted text.
+/// A password of eight letters looks like a word, and only the text says what it was.
+pub fn plain_words_in(terms: &[String], redacted_text: &str) -> Vec<String> {
+    let text = redacted_text.to_lowercase();
+    let still_there = |term: &String| term.to_lowercase().split_whitespace().all(|word| text.contains(word));
+    plain_words(&terms.iter().filter(|term| still_there(term)).cloned().collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -299,6 +336,97 @@ mod tests {
     fn keywords_lose_what_may_be_a_piece_of_a_key() {
         let words = ["webview2", "481516", "a8f3kd02mslq", "tauri", "gpt-5.6"].map(String::from);
         assert_eq!(plain_words(&words), ["webview2", "tauri", "gpt-5.6"]);
+    }
+
+    #[test]
+    fn a_password_goes_whole_whatever_signs_are_in_it() {
+        // Made up, all of them.
+        for (text, clean) in [
+            ("password: Ab,cdEfgh123", "password: [redacted:assignment]"),
+            ("Password: P@ss;Xk29dLmQ", "Password: [redacted:assignment]"),
+            ("password: ab{cdEfgh1", "password: [redacted:assignment]"),
+            ("password=[a]bcdefgh1", "password=[redacted:assignment]"),
+            ("client_secret: ab'cd12345xyz", "client_secret: [redacted:assignment]"),
+            ("Password: \"my pass phrase 1\"", "Password: \"[redacted:assignment]\""),
+            ("password := 'it, is; long'", "password := '[redacted:assignment]'"),
+            ("Passphrase: correct horse battery staple", "Passphrase: [redacted:assignment]"),
+            // What follows it stays readable.
+            ("password: hunter2, user: bob", "password: [redacted:assignment], user: bob"),
+            ("login(password=hunter2) failed", "login(password=[redacted:assignment]) failed"),
+            (r#"{"password":"x,y","user":"bob"}"#, r#"{"password":"[redacted:assignment]","user":"bob"}"#),
+            (r#"{"token":12345678,"count":2}"#, r#"{"token":[redacted:assignment],"count":2}"#),
+            (r#"{"secret":"a\"b,c","n":1}"#, r#"{"secret":"[redacted:assignment]","n":1}"#),
+        ] {
+            assert_eq!(redact_text(text), clean);
+            assert_eq!(redact_text(clean), clean, "a second pass must not chew its own labels");
+        }
+    }
+
+    #[test]
+    fn a_password_without_a_colon_or_behind_a_short_name_is_told_by_its_look() {
+        for text in ["Password\nkissa1234", "Your password is Kissa1234", "Salasana\nkissa1234", "Password 12kissa34", "PW: kissa1234", "user / pass: kissa1234"] {
+            let out = redact_text(text);
+            assert!(out.ends_with("[redacted:assignment]"), "{text} -> {out}");
+        }
+    }
+
+    #[test]
+    fn a_private_key_goes_with_its_body() {
+        let line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(2);
+        let key = format!("-----BEGIN RSA PRIVATE KEY-----\n{line}\n{}\nshortEnd12==\n-----END RSA PRIVATE KEY-----", &line[..30]);
+        assert_eq!(redact_text(&format!("before\n{key}\nafter")), "before\n[redacted:private-key]\nafter");
+        let cut = format!("-----BEGIN PRIVATE KEY-----\n{}\nStatus bar", &line[..40]);
+        assert_eq!(redact_text(&cut), "[redacted:private-key]\nStatus bar");
+        let code = "if text.startswith(\"-----BEGIN PRIVATE KEY-----\"): return load(text)";
+        assert!(redact_text(code).ends_with("\"): return load(text)"));
+    }
+
+    #[test]
+    fn a_recovery_phrase_and_a_list_of_backup_codes_go() {
+        let words = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd", "abuse", "access", "accident"];
+        let numbered: Vec<String> = words.iter().enumerate().map(|(at, word)| format!("{}. {word}", at + 1)).collect();
+        for list in [words.join(" "), words.join("\n"), numbered.join("\n"), numbered.join(" ")] {
+            for label in ["Recovery phrase:", "Seed phrase\n", "Your Secret Recovery Phrase\nWrite down these 12 words in order and keep them safe.\n"] {
+                let out = redact_text(&format!("{label} {list}\nContinue"));
+                assert!(out.contains("[redacted:phrase]\nContinue") && !out.contains("ability"), "{out}");
+            }
+        }
+        assert_eq!(redact_text("Backup codes\n1234 5678\n8765 4321\nDone"), "Backup codes\n[redacted:code]\nDone");
+        assert_eq!(redact_text("Recovery codes\na1b2c-3d4e5\nqwert-yuiop\nDone"), "Recovery codes\n[redacted:code]\nDone");
+    }
+
+    /// Sentences about these very things, which hold none.
+    #[test]
+    fn talk_about_passwords_and_codes_stays() {
+        for text in [
+            "Forgot your password? Reset password by email.",
+            "The password must have 8 characters, a number and a sign.",
+            "Your password is too short. Use a password manager.",
+            "password protected pages and OAuth2 tokens are not indexed",
+            "Password OAuth2 login is off",
+            "Salasana on liian lyhyt",
+            "First pass: 40 images, second pass: none",
+            "Tests pass: 1200 of 1200",
+            "Never share your recovery phrase with anyone. Whoever has it can take everything you own, and nobody can give it back.",
+            "Your seed phrase\nis a list of twelve words that lets you open the wallet on a new phone.",
+            "Keep your backup codes in a safe place. Recovery codes are shown once.",
+            "120 000 on GitHub, source code here",
+            "The secret of good coffee is fresh beans; the token gesture did not help.",
+        ] {
+            assert_eq!(redact_text(text), text);
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_password_beside_a_label_goes_on_a_strict_screen() {
+        assert_eq!(redact_strictly("key [redacted:key];Xk29dLmQ and [redacted:code]."), "key [redacted] and [redacted:code].");
+    }
+
+    #[test]
+    fn a_keyword_that_the_text_no_longer_shows_goes() {
+        let text = redact_text("Login\nPassword: hunter22\nWebview2 on port 5702");
+        let terms = ["hunter22", "webview2", "login"].map(String::from);
+        assert_eq!(plain_words_in(&terms, &text), ["webview2", "login"]);
     }
 
     #[test]

@@ -146,8 +146,11 @@ pub fn numbers(text: &str) -> Vec<(&'static str, Range<usize>)> {
     static CARD: OnceLock<Regex> = OnceLock::new();
     static CODE: OnceLock<Regex> = OnceLock::new();
     let mut found = Vec::new();
-    for start in regex(&IBAN, r"\b([A-Z]{2})\d{2} ?[A-Z0-9]{4}").captures_iter(text) {
+    let mut next = 0;
+    while let Some(start) = regex(&IBAN, r"\b([A-Z]{2})\d{2} ?[A-Z0-9]{4}").captures_at(text, next) {
         let from = start.get(0).map_or(0, |whole| whole.start());
+        // From the next letter on, not after the match: "AB12 FI21 …" looks like a start and holds the real one.
+        next = from + 1;
         let Some(length) = iban_length(&start[1]) else { continue };
         let mut compact = String::new();
         let mut end = from;
@@ -164,9 +167,12 @@ pub fn numbers(text: &str) -> Vec<(&'static str, Range<usize>)> {
         }
         if compact.len() == length && iban_checks(&compact) {
             found.push((BANKING, from..end));
+            next = end;
         }
     }
-    for card in regex(&CARD, r"\b[3-6]\d{3}(?: \d{4} \d{4} |-\d{4}-\d{4}-|\d{8})\d{4}\b").find_iter(text) {
+    // Mastercard also has 2221 to 2720, and American Express has 15 digits.
+    let cards = r"\b(?:[3-6]\d{3}|2[2-7]\d{2})(?: \d{4} \d{4} |-\d{4}-\d{4}-|\d{8})\d{4}\b|\b3[47]\d{2}(?: \d{6} |-\d{6}-|\d{6})\d{5}\b";
+    for card in regex(&CARD, cards).find_iter(text) {
         let digits: Vec<u32> = card.as_str().chars().filter_map(|letter| letter.to_digit(10)).collect();
         if card_checks(&digits) {
             found.push((BANKING, card.range()));
@@ -548,7 +554,7 @@ fn ask_all(
 pub struct Guard {
     labels: HashMap<String, Option<String>>,
     /// Read from the answers themselves: the labels are only written at the end of a run.
-    checked: HashMap<String, Option<String>>,
+    checked: HashMap<String, (Option<String>, String)>,
     heavy: HashSet<String>,
 }
 
@@ -558,8 +564,8 @@ impl Guard {
         let mut statement = db.prepare("SELECT hash, value FROM labels WHERE field = ?1").map_err(failed)?;
         let rows = statement.query_map([FIELD], |row| Ok((row.get(0)?, row.get(1)?))).map_err(failed)?;
         let labels = rows.collect::<Result<_, _>>().map_err(failed)?;
-        let mut statement = db.prepare("SELECT hash, value FROM private_checks").map_err(failed)?;
-        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(failed)?;
+        let mut statement = db.prepare("SELECT hash, value, source FROM private_checks").map_err(failed)?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))).map_err(failed)?;
         let checked = rows.collect::<Result<_, _>>().map_err(failed)?;
         Ok(Self { labels, checked, heavy: text_heavy(&db)? })
     }
@@ -568,7 +574,7 @@ impl Guard {
     pub fn shows_credentials(&self, hash: &str) -> bool {
         match self.labels.get(hash) {
             Some(Some(value)) => value == CREDENTIALS,
-            _ => self.checked.get(hash).is_some_and(|value| value.as_deref() == Some(CREDENTIALS)),
+            _ => self.checked.get(hash).is_some_and(|(value, _)| value.as_deref() == Some(CREDENTIALS)),
         }
     }
 
@@ -580,10 +586,16 @@ impl Guard {
             Some(Some(value)) => return Some(value.clone()),
             _ => {}
         }
-        if let Some(value) = self.checked.get(hash) {
-            return value.clone();
+        let file = crate::text_index::text_file_path(&crate::text_dir_path(root), hash);
+        if let Some((value, source)) = self.checked.get(hash) {
+            // "Nothing" holds for the text there was: often it is read off the picture only after the description
+            // was checked. Going by its size alone spares a look into the records for every image of a list.
+            let size = std::fs::metadata(&file).map_or(0, |about| about.len());
+            if value.is_some() || source.split('+').next() == Some(size.to_string().as_str()) {
+                return value.clone();
+            }
         }
-        let text = std::fs::read(crate::text_index::text_file_path(&crate::text_dir_path(root), hash)).unwrap_or_default();
+        let text = std::fs::read(&file).unwrap_or_default();
         let record = crate::records::by_hash(root, [hash]).remove(hash);
         let description = record.map_or_else(String::new, |record| format!("{} {} {}", record.title, record.app_or_site, record.description));
         match look(&description, &String::from_utf8_lossy(&text)) {
@@ -625,6 +637,41 @@ mod tests {
         }
         let text = format!("ä {IBAN} loppu");
         assert_eq!(&text[numbers(&text)[0].1.clone()], IBAN);
+    }
+
+    #[test]
+    fn a_number_behind_a_false_start_and_every_kind_of_card_count() {
+        let text = format!("AB12 {IBAN} loppu");
+        assert_eq!(&text[numbers(&text)[0].1.clone()], IBAN);
+        assert_eq!(numbers(&format!("{IBAN} {IBAN}")).len(), 2);
+        // Published test numbers.
+        for card in ["2223 0031 2200 3222", "2223-0031-2200-3222", "3782 822463 10005", "378282246310005"] {
+            assert_eq!(numbers(card), [(BANKING, 0..card.len())], "{card}");
+        }
+        for other in ["2026 1230 1200 0004", "3782 822463 10006", "2223 0031 2200 3223"] {
+            assert_eq!(numbers(other), [], "{other}");
+        }
+    }
+
+    #[test]
+    fn nothing_found_holds_only_for_the_text_there_was() {
+        let root = std::env::temp_dir().join(format!("icat-private-later-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let texts = crate::text_dir_path(&root);
+        std::fs::create_dir_all(&texts).unwrap();
+        let record = crate::records::Record { description: "A page with a table.".into(), ..Default::default() };
+        crate::records::save(&crate::records::open(&root).unwrap(), "a", &crate::records::Reply::Record(Box::new(record)), None, "m", "t").unwrap();
+        open(&root).unwrap().execute("INSERT INTO labels VALUES ('a', 'text', 'high', 'auto', '')", []).unwrap();
+        let away = Server { endpoint: "https://example.com/v1".to_string(), model: "m".to_string(), api_key: None };
+        run(&root, &away, &|| false, &|_, _| {}).unwrap();
+        let reason = || Guard::load(&root).unwrap().reason(&root, "a");
+        assert_eq!(reason(), None);
+        let file = crate::text_index::text_file_path(&texts, "a");
+        std::fs::write(&file, IBAN).unwrap();
+        assert_eq!(reason().as_deref(), Some(BANKING));
+        std::fs::write(&file, "Verkkopankki").unwrap();
+        assert_eq!(reason().as_deref(), Some("not checked yet"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

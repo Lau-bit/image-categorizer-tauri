@@ -283,27 +283,23 @@ window.categorizerAPI = {
   floatImage: request => invoke('float_image', { request }),
   getFileUrl: filePath => convertFileSrc(filePath),
 
-  chooseRootFolder: async currentPath => {
-    const folderPath = await dialog.open({
+  pickRootFolder: currentPath =>
+    dialog.open({
       title: 'Choose Image Library Root Folder',
       defaultPath: currentPath || undefined,
       directory: true,
       multiple: false,
-    });
-    if (!folderPath) return null;
-    return invoke('choose_root_folder', { folderPath });
-  },
+    }),
+
+  chooseRootFolder: folderPath => invoke('choose_root_folder', { folderPath }),
 
   selectRootFolder: rootPath => invoke('select_root_folder', { root: rootPath }),
 
-  chooseManualSourceFolder: async root => {
-    const folderPath = await dialog.open({
+  pickManualSourceFolder: root =>
+    dialog.open({
       title: 'Choose a Source Subfolder',
       defaultPath: root || undefined,
       directory: true,
       multiple: false,
-    });
-    if (!folderPath) return null;
-    return invoke('add_manual_source_folder', { root, folderPath });
-  },
+    }),
 };

@@ -9,7 +9,6 @@
 //! Like the rest of the K-pop category this is a rule re-derived on every save, never a stored
 //! decision: removing a title releases the frames it had taken.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -60,6 +59,10 @@ pub struct LearnedFile {
     /// back in un-dismisses it.
     #[serde(default)]
     pub dismissed: Vec<String>,
+    /// Why the file on disk could not be read, when it exists and could not. Such a list is empty, and [`save`]
+    /// refuses it.
+    #[serde(skip)]
+    pub unreadable: Option<String>,
 }
 
 pub fn learned_path(root: &Path) -> PathBuf {
@@ -67,10 +70,10 @@ pub fn learned_path(root: &Path) -> PathBuf {
 }
 
 pub fn load(root: &Path) -> LearnedFile {
-    fs::read_to_string(learned_path(root))
-        .ok()
-        .and_then(|data| serde_json::from_str::<LearnedFile>(&data).ok())
-        .unwrap_or_default()
+    match crate::geo::read_sidecar(&learned_path(root)) {
+        Ok(file) => file.unwrap_or_default(),
+        Err(error) => LearnedFile { unreadable: Some(error), ..LearnedFile::default() },
+    }
 }
 
 pub fn save(root: &Path, file: &LearnedFile) -> Result<(), String> {
@@ -78,7 +81,7 @@ pub fn save(root: &Path, file: &LearnedFile) -> Result<(), String> {
     file.version = 1;
     let data = serde_json::to_string_pretty(&file)
         .map_err(|error| format!("Failed to serialize learned K-pop titles: {error}"))?;
-    fs::write(learned_path(root), data).map_err(|error| format!("Failed to save learned K-pop titles: {error}"))
+    crate::geo::write_sidecar(&learned_path(root), &data, file.unreadable.as_ref())
 }
 
 /// The form two readings of one title share. Lowercased; the site suffix (" - YouTube") cut off;
@@ -136,17 +139,16 @@ impl<'a> LearnedMatcher<'a> {
         }
         self.titles.iter().position(|entry| match entry.kind {
             LearnKind::Term => contains_bounded(frame_key, &entry.key),
-            LearnKind::Title => {
-                frame_key == entry.key
-                    || (entry.key.chars().count() >= 12
-                        && token_count(&entry.key) >= 3
-                        && contains_words(frame_key, &entry.key))
-                    || (frame_key.chars().count() >= 20
-                        && token_count(frame_key) >= 4
-                        && contains_words(&entry.key, frame_key))
-            }
+            LearnKind::Title => same_title(frame_key, &entry.key),
         })
     }
+}
+
+/// Whether `frame_key` is a reading of the title `key` — see [`LearnedMatcher::find`].
+fn same_title(frame_key: &str, key: &str) -> bool {
+    frame_key == key
+        || (key.chars().count() >= 12 && token_count(key) >= 3 && contains_words(frame_key, key))
+        || (frame_key.chars().count() >= 20 && token_count(frame_key) >= 4 && contains_words(key, frame_key))
 }
 
 /// `needle` occurs in `haystack` as whole space-separated tokens.
@@ -183,7 +185,8 @@ pub fn learn<'a>(
             }
             let key = normalize(reading);
             if !learnable(&key)
-                || file.dismissed.iter().any(|dismissed| dismissed == &key)
+                // The same frame's other reading of a title taken off the list is that title again.
+                || file.dismissed.iter().any(|dismissed| same_title(&key, dismissed))
                 || LearnedMatcher::new(&file.titles).find(&key).is_some()
             {
                 continue;
@@ -314,5 +317,37 @@ mod tests {
         remove(&mut file, "official dance we so alive ver");
         assert!(learn(&mut file, [frame("Official Dance (We So Alive Ver.)", "")], rules, "now").is_empty());
         assert!(file.titles.is_empty());
+    }
+
+    #[test]
+    fn a_dismissed_title_is_not_learned_again_from_the_frames_other_reading() {
+        let mut file = LearnedFile::default();
+        let sorted_by_hand = || HandSorted {
+            hash: "h",
+            path: "p",
+            ocr: ["Poppy Fill The Crown", ""],
+            described: "Poppy Fill The Crown official premiere",
+        };
+        let added = learn(&mut file, [sorted_by_hand()], |_| false, "now");
+        assert_eq!(added.len(), 1, "the second reading is the same title");
+        remove(&mut file, &added[0].key);
+        assert!(learn(&mut file, [sorted_by_hand()], |_| false, "now").is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_list_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("icat-learned-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = "{ \"titles\": [], \"dismissed\": [\"poppy fill the crown\",] }";
+        std::fs::write(learned_path(&dir), broken).unwrap();
+        let mut file = load(&dir);
+        add_typed(&mut file, "Crayon Pop", "now").unwrap();
+        let error = save(&dir, &file).unwrap_err();
+        assert!(error.contains(LEARNED_FILE_NAME), "{error}");
+        assert_eq!(std::fs::read_to_string(learned_path(&dir)).unwrap(), broken);
+
+        std::fs::write(learned_path(&dir), format!("\u{feff}{}", broken.replace(",]", "]"))).unwrap();
+        assert_eq!(load(&dir).dismissed.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

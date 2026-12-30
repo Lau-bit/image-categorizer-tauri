@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 
 pub const DB_FILE_NAME: &str = ".image-categorizer-labels.db";
@@ -110,6 +110,12 @@ pub fn open(root: &Path) -> Result<Connection, String> {
     Ok(connection)
 }
 
+/// A transaction that is there to write, in turn with the other programs. One that starts by reading cannot wait
+/// when it comes to write: SQLite answers "database is locked" at once, busy timeout or not.
+pub fn write(db: &mut Connection) -> Result<Transaction<'_>, String> {
+    db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)
+}
+
 fn meta(db: &Connection, key: &str) -> Option<String> {
     db.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| row.get(0)).optional().ok().flatten()
 }
@@ -149,15 +155,16 @@ pub fn note<'a>(
     source: &str,
     now: impl IntoIterator<Item = (&'a str, Label, Option<&'a str>)>,
 ) -> Result<usize, String> {
+    // Before the labels are read, so that none set by hand meanwhile is written over.
+    let transaction = write(db)?;
     let known: HashMap<String, Label> = {
-        let mut statement = db.prepare("SELECT hash, value, decided_by FROM labels WHERE field = ?1").map_err(failed)?;
+        let mut statement = transaction.prepare("SELECT hash, value, decided_by FROM labels WHERE field = ?1").map_err(failed)?;
         let rows = statement.query_map([field], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))).map_err(failed)?;
         rows.collect::<Result<_, _>>().map_err(failed)?
     };
     let looked = format!("looked:{field}");
-    let since = meta(db, &looked).unwrap_or_default();
+    let since = meta(&transaction, &looked).unwrap_or_default();
     let stamp = crate::now_iso();
-    let transaction = db.transaction().map_err(failed)?;
     let mut changed = 0;
     {
         let mut write = transaction
@@ -295,7 +302,7 @@ pub fn labels_of(root: &Path, hash: &str) -> Result<HashMap<String, String>, Str
 /// Sets a label by a person's hand on these images. Returns how many changed.
 pub fn set_by_person(db: &mut Connection, field: &str, value: &str, hashes: &[String]) -> Result<usize, String> {
     let at = crate::now_iso();
-    let transaction = db.transaction().map_err(failed)?;
+    let transaction = write(db)?;
     let mut changed = 0;
     for hash in hashes {
         let before: Option<Label> = transaction
@@ -522,7 +529,7 @@ fn seal(root: &Path, db: &mut Connection, now: &str) -> Result<usize, String> {
             fs::create_dir_all(&folder).map_err(failed)?;
             fs::write(folder.join("README.txt"), README).map_err(failed)?;
             // One transaction from reading the rows to deleting them, so a row written meanwhile is not lost.
-            let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(failed)?;
+            let transaction = write(db)?;
             let (lines, first, last) = {
                 let mut statement = transaction
                     .prepare(&format!("SELECT {line}, {time} FROM {table} WHERE substr({time}, 1, 7) = ?1 ORDER BY id"))
@@ -831,7 +838,7 @@ fn note_first_run(root: &Path, db: &Connection) -> Result<(), String> {
 /// Lets the lower levels the rules came to take effect, for `hashes` or for all of them.
 pub fn accept_held(root: &Path, hashes: Option<&HashSet<String>>) -> Result<usize, String> {
     let mut db = open(root)?;
-    let transaction = db.transaction().map_err(failed)?;
+    let transaction = write(&mut db)?;
     let waiting: Vec<(String, String, Option<String>, Option<String>)> = {
         let mut statement = transaction.prepare("SELECT hash, field, value, decided_by FROM held").map_err(failed)?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).map_err(failed)?;
@@ -858,4 +865,53 @@ pub fn accept_held(root: &Path, hashes: Option<&HashSet<String>>) -> Result<usiz
     }
     transaction.commit().map_err(failed)?;
     Ok(accepted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Another program is in the middle of writing while the label is changed here.
+    fn while_another_writes(name: &str, change: impl FnOnce(&Path) -> Result<usize, String>) -> Result<usize, String> {
+        let root = std::env::temp_dir().join(format!("icat-history-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let other = open(&root).unwrap();
+        other.execute_batch("INSERT INTO labels VALUES ('a', 'level', 'safe', 'rating', ''); INSERT INTO held VALUES ('a', 'level', 'safe', 'rating', ''); BEGIN IMMEDIATE; INSERT INTO meta VALUES ('x', '1')").unwrap();
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let changed = change(&root);
+        ends.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        changed
+    }
+
+    #[test]
+    fn a_label_waits_its_turn_while_another_program_writes() {
+        let hash = || ["a".to_string()];
+        assert_eq!(while_another_writes("person", |root| set_by_person(&mut open(root)?, LEVEL, "explicit", &hash())), Ok(1));
+        let label = || (Some("explicit".to_string()), Some("rating".to_string()));
+        assert_eq!(while_another_writes("note", |root| note(&mut open(root)?, LEVEL, "test", [("a", label(), None)])), Ok(1));
+        assert_eq!(while_another_writes("held", |root| accept_held(root, None)), Ok(1));
+    }
+
+    #[test]
+    fn a_label_set_by_hand_while_the_rules_are_noted_is_not_written_over() {
+        let root = std::env::temp_dir().join(format!("icat-history-between-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut db = open(&root).unwrap();
+        // The labels are handed over one by one, so this runs after `note` has read what is there.
+        let from_a_viewer = std::iter::once_with(|| {
+            let viewer = open(&root).unwrap();
+            viewer.busy_timeout(Duration::ZERO).unwrap();
+            assert!(viewer.execute_batch("BEGIN IMMEDIATE").is_err(), "it waits until the labels are written");
+            ("a", (Some("safe".to_string()), Some("rating".to_string())), None)
+        });
+        assert_eq!(note(&mut db, LEVEL, "test", from_a_viewer), Ok(1));
+        drop(db);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

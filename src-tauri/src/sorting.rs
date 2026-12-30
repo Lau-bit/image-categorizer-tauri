@@ -138,7 +138,10 @@ fn all_sorted(db: &Connection) -> Result<HashMap<String, Sorted>, String> {
 
 /// The answers of these images, as they were given.
 pub fn of(root: &Path, hashes: &[String]) -> Result<HashMap<String, Sorted>, String> {
-    let db = open(root)?;
+    answers_of(&open(root)?, hashes)
+}
+
+fn answers_of(db: &Connection, hashes: &[String]) -> Result<HashMap<String, Sorted>, String> {
     let mut statement = db.prepare("SELECT title, people, place, type, topic FROM sorted WHERE hash = ?1").map_err(failed)?;
     let mut found = HashMap::new();
     for hash in hashes {
@@ -306,8 +309,14 @@ pub fn rename_topic(db: &Connection, from: &str, into: &str) -> Result<(), Strin
     if from == into {
         return db.execute("DELETE FROM topic_names WHERE name = ?1", [from]).map(|_| ()).map_err(failed);
     }
-    if !into.is_empty() && current_name(&into, &topic_names(db)?) == from {
-        return Err(format!("\"{into}\" already goes by \"{from}\"."));
+    // Anywhere on the way, not only at its end: `from` may go by another name itself.
+    let names = topic_names(db)?;
+    let mut next = Some(&into);
+    for _ in 0..=names.len() {
+        if next == Some(&from) {
+            return Err(format!("\"{into}\" already goes by \"{from}\"."));
+        }
+        next = next.and_then(|name| names.get(name));
     }
     db.execute("INSERT OR REPLACE INTO topic_names VALUES (?1, ?2)", params![from, into]).map(|_| ()).map_err(failed)
 }
@@ -572,6 +581,19 @@ pub fn ask_whether(
     trouble.into_inner().map_err(failed)?.map_or(Ok(()), Err)
 }
 
+/// Moves the images that belong in the new type `key`, and notes what each was for undoing it. That is read here,
+/// not taken from when the run began: another new type may have got the image since.
+fn take(db: &mut Connection, model: &str, edit: i64, key: &str, answers: &[(String, bool)]) -> Result<(), String> {
+    let fitting: Vec<String> = answers.iter().filter(|(_, fits)| *fits).map(|(hash, _)| hash.clone()).collect();
+    let mut moving = Vec::new();
+    for (hash, before) in answers_of(db, &fitting)?.into_iter().filter(|(_, answer)| answer.kind != key) {
+        type_edits::remember(db, edit, &hash, &before)?;
+        moving.push((hash, Sorted { kind: key.to_string(), ..before }));
+    }
+    save(db, model, &moving)?;
+    type_edits::answered(db, edit, &answers.iter().map(|(hash, _)| hash.clone()).collect::<Vec<_>>())
+}
+
 /// Goes through the images that wait for a new type: each moves there or keeps the answer it had. Returns how
 /// many were asked about.
 fn ask_again(
@@ -596,18 +618,7 @@ fn ask_again(
         let Some(kind) = kind else { continue };
         let items: Vec<(String, String)> = ask.into_iter().map(|hash| (question(before.get(&hash), &sources[&hash]), hash)).map(|(text, hash)| (hash, text)).collect();
         ask_whether(server, kind, &items, cancelled, &|answers| {
-            let mut db = locked()?;
-            let moving: Vec<(String, Sorted)> = answers
-                .iter()
-                .filter(|(_, fits)| *fits)
-                .map(|(hash, _)| (hash.clone(), Sorted { kind: key.clone(), ..before[hash].clone() }))
-                .collect();
-            for (hash, _) in &moving {
-                type_edits::remember(&db, edit, hash, &before[hash])?;
-            }
-            save(&mut db, &server.model, &moving)?;
-            type_edits::answered(&mut db, edit, &answers.iter().map(|(hash, _)| hash.clone()).collect::<Vec<_>>())?;
-            drop(db);
+            take(&mut *locked()?, &server.model, edit, &key, answers)?;
             progress(done.fetch_add(answers.len(), Ordering::SeqCst) + answers.len());
             Ok(())
         })?;
@@ -988,11 +999,10 @@ pub fn overview(root: &Path, wanted: &HashMap<String, u64>) -> Result<Overview, 
     types.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
     let mut topics: Vec<(String, Vec<String>)> = topics.into_iter().map(|(name, hashes)| (name.to_string(), hashes)).collect();
     topics.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-    let described = crate::records::described(root).iter().filter(|(hash, _)| wanted.contains_key(hash)).count();
     Ok(Overview {
         in_use: in_use(&db),
         sorted,
-        waiting: described.saturating_sub(sorted),
+        waiting: self::waiting(root, wanted)?,
         faces: db.query_row("SELECT COUNT(*) FROM faces", [], |row| row.get(0)).map_err(failed)?,
         types,
         topics,
@@ -1010,17 +1020,28 @@ pub fn in_use(db: &Connection) -> bool {
 }
 
 /// Puts the answers in force as labels (or, once they are, brings the labels up to date). A label set by hand
-/// stays as it is.
+/// stays as it is, except that a type which only follows the older category goes when the category does.
 pub fn use_answers(root: &Path) -> Result<usize, String> {
     let Settled { answers, typed_by_hand, streamers, earlier } = settled(root)?;
     let mut db = open(root)?;
     let mut changed = 0;
     for field in FIELDS {
-        let by_hand: HashSet<String> = {
-            let mut statement = db.prepare("SELECT hash FROM labels WHERE field = ?1 AND decided_by = ?2").map_err(failed)?;
-            let rows = statement.query_map(params![field, history::BY_HAND], |row| row.get(0)).map_err(failed)?;
-            rows.collect::<Result<_, _>>().map_err(failed)?
+        let decided_by = |by: &str| -> Result<HashSet<String>, String> {
+            let mut statement = db.prepare("SELECT hash FROM labels WHERE field = ?1 AND decided_by = ?2 AND value IS NOT NULL").map_err(failed)?;
+            let rows = statement.query_map(params![field, by], |row| row.get(0)).map_err(failed)?;
+            rows.collect::<Result<_, _>>().map_err(failed)
         };
+        // A type "by hand" is written here, from a hand-filed K-pop image. The user's own choice of a type is
+        // `BY_USER`, which `note` never touches.
+        let mut by_hand = HashSet::new();
+        let mut no_longer_filed = HashSet::new();
+        if field == "type" {
+            no_longer_filed.extend(decided_by(history::BY_HAND)?);
+            no_longer_filed.extend(decided_by(EARLIER)?);
+            no_longer_filed.retain(|hash| !answers.contains_key(hash) && !earlier.iter().any(|(filed, ..)| filed == hash));
+        } else {
+            by_hand = decided_by(history::BY_HAND)?;
+        }
         let labels = answers.iter().filter(|(hash, _)| !by_hand.contains(*hash)).map(|(hash, answer)| {
             let value = match field {
                 "type" => &answer.kind,
@@ -1032,10 +1053,11 @@ pub fn use_answers(root: &Path) -> Result<usize, String> {
             let by = if field == "type" && typed_by_hand.contains(hash) { history::BY_HAND } else { "sort" };
             (hash.as_str(), ((!value.is_empty()).then(|| value.clone()), Some(by.to_string())), None)
         });
-        let filed = earlier.iter().filter(|(hash, ..)| field == "type" && !by_hand.contains(hash)).map(|(hash, kind, by_hand)| {
+        let filed = earlier.iter().filter(|_| field == "type").map(|(hash, kind, by_hand)| {
             (hash.as_str(), (Some(kind.clone()), Some(if *by_hand { history::BY_HAND } else { EARLIER }.to_string())), None)
         });
-        changed += history::note(&mut db, field, "sort", labels.chain(filed))?;
+        let released = no_longer_filed.iter().map(|hash| (hash.as_str(), (None, Some(EARLIER.to_string())), None));
+        changed += history::note(&mut db, field, "sort", labels.chain(filed).chain(released))?;
     }
     let labels = answers.keys().map(|hash| {
         let value = if streamers.contains_key(hash) { "yes" } else { "no" };
@@ -1200,6 +1222,10 @@ mod tests {
         Sorted { title: "A title.".into(), people: "none".into(), place: String::new(), kind: kind.into(), topic: topic.into() }
     }
 
+    fn described(description: &str) -> crate::records::Reply {
+        crate::records::Reply::Record(Box::new(crate::records::Record { description: description.into(), ..Default::default() }))
+    }
+
     fn source(text: &str) -> Source {
         Source { text: text.into(), words: words(text).map(|word| (word, 1)).collect() }
     }
@@ -1233,6 +1259,86 @@ mod tests {
         assert_eq!(topic(), "aikodaas");
         rename_topic(&open(&root).unwrap(), "aikodaas", "").unwrap();
         assert_eq!(topic(), "");
+        // The way round may lead over other names.
+        rename_topic(&open(&root).unwrap(), "b", "a").unwrap();
+        rename_topic(&open(&root).unwrap(), "a", "c").unwrap();
+        assert!(rename_topic(&open(&root).unwrap(), "a", "b").is_err(), "b goes by a already, and a by c");
+        rename_topic(&open(&root).unwrap(), "a", "d").unwrap();
+        assert_eq!(current_name("b", &topic_names(&open(&root).unwrap()).unwrap()), "d");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_type_that_follows_the_older_category_goes_with_it() {
+        let root = std::env::temp_dir().join(format!("icat-filed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        crate::records::save(&crate::records::open(&root).unwrap(), "a", &described("A road."), None, "m", "t").unwrap();
+        let mut db = open(&root).unwrap();
+        save(&mut db, "m", &[("a".to_string(), answer("Gaming", "halo 3"))]).unwrap();
+        // "b" has no description, so only the older category says what it is.
+        let mut file = |hash: &str, category: &str, by: &str| {
+            history::note(&mut db, history::CATEGORY, "library", [(hash, (Some(category.to_string()), Some(by.to_string())), None)]).unwrap();
+        };
+        let kinds = || {
+            use_answers(&root).unwrap();
+            let labels = history::in_force(&root).unwrap();
+            ["a", "b", "c"].map(|hash| labels.get(hash).and_then(|label| label.kind.clone()))
+        };
+        let some = |name: &str| Some(name.to_string());
+        for (hash, by) in [("a", "manual"), ("b", "manual"), ("c", "auto-kpop")] {
+            file(hash, KPOP, by);
+        }
+        assert_eq!(kinds(), [some(KPOP), some(KPOP), some(KPOP)]);
+        for hash in ["a", "b", "c"] {
+            file(hash, "Low Text", "manual");
+        }
+        assert_eq!(kinds(), [some("Gaming"), None, None]);
+        drop(db);
+        history::set_by_person(&mut open(&root).unwrap(), "type", "Maps", &["a".to_string()]).unwrap();
+        assert_eq!(kinds(), [some("Maps"), None, None], "the user's own choice stays");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two types are split off Gaming before anything is asked, and the image fits both.
+    #[test]
+    fn a_second_new_type_remembers_what_the_first_one_made_of_an_image() {
+        let root = std::env::temp_dir().join(format!("icat-two-types-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        crate::records::save(&crate::records::open(&root).unwrap(), "a", &described("A car with a gun on it."), None, "m", "t").unwrap();
+        save(&mut open(&root).unwrap(), "m", &[("a".to_string(), answer("Gaming", "halo 3"))]).unwrap();
+        for name in ["Shooters", "Racing"] {
+            let add = type_edits::Edit::Add { name: name.into(), covers: "x".into(), topic: String::new(), from: vec!["Gaming".into()] };
+            type_edits::apply(&root, &add).unwrap();
+        }
+        let mut db = open(&root).unwrap();
+        for (edit, key, hashes) in type_edits::waiting(&db).unwrap() {
+            let answers: Vec<(String, bool)> = hashes.into_iter().map(|hash| (hash, true)).collect();
+            take(&mut db, "m", edit, &key, &answers).unwrap();
+        }
+        assert!(type_edits::waiting(&db).unwrap().is_empty());
+        let kind = || of(&root, &["a".to_string()]).unwrap()["a"].kind.clone();
+        assert_eq!(kind(), "Racing");
+        type_edits::undo(&root).unwrap();
+        assert_eq!(kind(), "Shooters");
+        type_edits::undo(&root).unwrap();
+        assert_eq!(kind(), "Gaming");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn images_to_be_asked_about_again_count_as_waiting() {
+        let root = std::env::temp_dir().join(format!("icat-waiting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        crate::records::save(&crate::records::open(&root).unwrap(), "a", &described("A shooter."), None, "m", "t").unwrap();
+        save(&mut open(&root).unwrap(), "m", &[("a".to_string(), answer("Gaming", "halo 3"))]).unwrap();
+        let waits = || overview(&root, &HashMap::from([("a".to_string(), 0)])).unwrap().waiting;
+        assert_eq!(waits(), 0);
+        let add = type_edits::Edit::Add { name: "Shooters".into(), covers: "x".into(), topic: String::new(), from: vec!["Gaming".into()] };
+        type_edits::apply(&root, &add).unwrap();
+        assert_eq!(waits(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

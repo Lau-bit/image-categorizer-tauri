@@ -80,8 +80,9 @@ fn meta(connection: &Connection, key: &str) -> Result<Option<String>, String> {
     connection.query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| row.get(0)).optional().map_err(sql_error)
 }
 
-/// The two files everything indexed is reachable from, as they are on disk now.
-fn library_stamp(root: &Path) -> String {
+/// The two files everything indexed is reachable from, as they are on disk now. For [`sync`]: taken before the
+/// library is loaded, so that whatever is saved after that leaves the index out of date.
+pub fn stamp(root: &Path) -> String {
     [crate::sidecar_path(root), crate::records::db_path(root)]
         .iter()
         .map(|path| {
@@ -97,7 +98,7 @@ fn library_stamp(root: &Path) -> String {
 /// Whether the index already reflects the library as it is on disk.
 pub fn is_current(root: &Path) -> bool {
     db_path(root).exists()
-        && open(root).and_then(|db| meta(&db, "library")).ok().flatten().is_some_and(|stamp| stamp == library_stamp(root))
+        && open(root).and_then(|db| meta(&db, "library")).ok().flatten().is_some_and(|seen| seen == stamp(root))
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -115,10 +116,9 @@ struct Entry {
 }
 
 /// Brings the index up to date with `sources`: reads only images whose entry is missing or was made
-/// from something that has changed since. `progress` gets (done, total) after every batch.
-pub fn sync(root: &Path, sources: &[Source], mut progress: impl FnMut(usize, usize)) -> Result<SyncReport, String> {
-    // Taken before anything is read: a description saved during the build must leave it stale.
-    let stamp = library_stamp(root);
+/// from something that has changed since. `as_of` is the [`stamp`] from before `sources` were loaded. `progress`
+/// gets (done, total) after every batch.
+pub fn sync(root: &Path, as_of: &str, sources: &[Source], mut progress: impl FnMut(usize, usize)) -> Result<SyncReport, String> {
     let mut db = open(root)?;
     let mut known: HashMap<String, String> = {
         let mut statement = db.prepare("SELECT hash, signature FROM docs").map_err(sql_error)?;
@@ -206,7 +206,7 @@ pub fn sync(root: &Path, sources: &[Source], mut progress: impl FnMut(usize, usi
     for hash in &gone {
         remove(&write, hash)?;
     }
-    write.execute("INSERT OR REPLACE INTO meta VALUES ('library', ?1)", [&stamp]).map_err(sql_error)?;
+    write.execute("INSERT OR REPLACE INTO meta VALUES ('library', ?1)", [as_of]).map_err(sql_error)?;
     write.commit().map_err(sql_error)?;
     Ok(SyncReport { images: sources.len(), updated: stale.len(), removed: gone.len() })
 }
@@ -317,6 +317,8 @@ pub struct Query {
     unwanted: Vec<String>,
     /// `rating:nudity` — answered from the records, not the index.
     pub ratings: Vec<String>,
+    /// `-rating:nudity`, answered from there as well.
+    pub unwanted_ratings: Vec<String>,
 }
 
 impl Query {
@@ -325,15 +327,17 @@ impl Query {
     pub fn parse(input: &str) -> Query {
         let mut query = Query::default();
         let mut glue = Vec::new();
-        for (raw, quoted) in split(input) {
+        for Part { text: raw, quoted, opens_quoted } in split(input) {
+            // Inside the quotes a minus and a colon are part of the phrase.
             let (negative, raw) = match raw.strip_prefix('-') {
-                Some(rest) if !rest.is_empty() => (true, rest.to_string()),
+                Some(rest) if !rest.is_empty() && !opens_quoted => (true, rest.to_string()),
                 _ => (false, raw),
             };
             let (column, body) = match raw.split_once(':') {
-                Some((field, body)) if !body.is_empty() => match field.to_lowercase().as_str() {
+                Some((field, body)) if !body.is_empty() && !opens_quoted => match field.to_lowercase().as_str() {
                     "rating" => {
-                        query.ratings.push(body.to_lowercase());
+                        let ratings = if negative { &mut query.unwanted_ratings } else { &mut query.ratings };
+                        ratings.push(body.to_lowercase());
                         continue;
                     }
                     "title" => (Some("title"), body),
@@ -384,31 +388,39 @@ impl Query {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.wanted.is_empty() && self.ratings.is_empty()
+        self.wanted.is_empty() && self.ratings.is_empty() && self.unwanted_ratings.is_empty()
     }
 }
 
+struct Part {
+    text: String,
+    quoted: bool,
+    /// It begins with the quote, with no minus or field before it.
+    opens_quoted: bool,
+}
+
 /// Splits on spaces, except inside double quotes. A field may sit in front of the quote.
-fn split(input: &str) -> Vec<(String, bool)> {
+fn split(input: &str) -> Vec<Part> {
     let mut parts = Vec::new();
-    let (mut current, mut inside, mut quoted) = (String::new(), false, false);
+    let (mut current, mut inside, mut quoted, mut opens_quoted) = (String::new(), false, false, false);
     for c in input.chars() {
         match c {
             '"' | '“' | '”' => {
+                opens_quoted |= current.is_empty() && !quoted;
                 inside = !inside;
                 quoted = true;
             }
             c if c.is_whitespace() && !inside => {
                 if !current.is_empty() {
-                    parts.push((std::mem::take(&mut current), quoted));
+                    parts.push(Part { text: std::mem::take(&mut current), quoted, opens_quoted });
                 }
-                quoted = false;
+                (quoted, opens_quoted) = (false, false);
             }
             c => current.push(c),
         }
     }
     if !current.is_empty() {
-        parts.push((current, quoted));
+        parts.push(Part { text: current, quoted, opens_quoted });
     }
     parts
 }
@@ -451,6 +463,15 @@ pub fn find(root: &Path, query: &Query, snippets: usize) -> Result<Option<Found>
     let shown = hits.len().min(snippets);
     add_excerpts(&db, query, loose, hits[..shown].iter_mut())?;
     Ok(Some(Found { hits, loose }))
+}
+
+/// The images with something in them the query does not want. For when [`find`] has no word to look for and
+/// leaves every image a candidate: `rating:nudity -night`.
+pub fn unwanted_hits(root: &Path, query: &Query) -> Result<HashSet<String>, String> {
+    if query.unwanted.is_empty() || !db_path(root).exists() {
+        return Ok(HashSet::new());
+    }
+    Ok(matches(&open(root)?, &query.unwanted.join(" OR "))?.into_iter().map(|(_, hash)| hash).collect())
 }
 
 /// Fills in where each of `hits` matched. Apart from [`find`] because it costs far more per image than
@@ -534,7 +555,7 @@ mod tests {
     #[test]
     fn finds_an_image_by_anything_known_about_it() {
         let (root, sources) = library("find");
-        let report = sync(&root, &sources, |_, _| {}).unwrap();
+        let report = sync(&root, &stamp(&root), &sources, |_, _| {}).unwrap();
         assert_eq!((report.images, report.updated), (4, 4));
 
         assert_eq!(hashes(&root, "woman walking on a beach"), ["beach"], "other forms of the words, and no 'on' or 'a'");
@@ -580,16 +601,16 @@ mod tests {
     fn a_second_sync_reads_only_what_changed() {
         let (root, mut sources) = library("sync");
         assert!(!is_current(&root));
-        sync(&root, &sources, |_, _| {}).unwrap();
+        sync(&root, &stamp(&root), &sources, |_, _| {}).unwrap();
         assert!(is_current(&root));
-        assert_eq!(sync(&root, &sources, |_, _| {}).unwrap().updated, 0);
+        assert_eq!(sync(&root, &stamp(&root), &sources, |_, _| {}).unwrap().updated, 0);
 
         // "old" gets a record: its entry is replaced, not doubled.
         let reply = Reply::Record(Box::new(Record { description: "A zeppelin.".into(), ..Record::default() }));
         records::save(&records::open(&root).unwrap(), "old", &reply, None, "m", "t2").unwrap();
         assert!(!is_current(&root));
         sources.retain(|source| source.hash != "code");
-        let report = sync(&root, &sources, |_, _| {}).unwrap();
+        let report = sync(&root, &stamp(&root), &sources, |_, _| {}).unwrap();
         assert_eq!((report.updated, report.removed), (1, 1));
         assert_eq!(hashes(&root, "zeppelin"), ["old"]);
         assert!(hashes(&root, "concert").is_empty());
@@ -601,14 +622,51 @@ mod tests {
     #[test]
     fn half_typed_and_hostile_queries_never_fail() {
         let (root, sources) = library("syntax");
-        sync(&root, &sources, |_, _| {}).unwrap();
+        sync(&root, &stamp(&root), &sources, |_, _| {}).unwrap();
         for query in ["\"", "\"os err", "(", "a AND", "NEAR(", "*", "-", "title:", "^x", "fts MATCH", "';--", "::", "tag:\"", "the", "|", "a|", "|b", "\"|\"", "tag:|", "-|", "||x||"] {
             let parsed = Query::parse(query);
             assert!(find(&root, &parsed, 5).is_ok(), "{query}");
         }
         let query = Query::parse("rating:Nudity beach");
         assert_eq!(query.ratings, ["nudity"]);
+        let query = Query::parse("-rating:Nudity beach");
+        assert_eq!((query.ratings.len(), query.unwanted_ratings.as_slice()), (0, &["nudity".to_string()][..]));
+        assert!(!Query::parse("-rating:nudity").is_empty());
         assert!(find(&root, &Query::parse("rating:safe"), 5).unwrap().is_none(), "no words: every image is a candidate");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_quoted_phrase_may_begin_with_a_minus_or_hold_a_colon() {
+        let (root, sources) = library("quoted");
+        sync(&root, &stamp(&root), &sources, |_, _| {}).unwrap();
+        assert_eq!(hashes(&root, "\"error: os\""), ["code"]);
+        assert_eq!(hashes(&root, "\"- os error\""), ["code"]);
+        assert_eq!(hashes(&root, "\"text: sunset\""), Vec::<String>::new(), "that phrase is nowhere");
+        assert_eq!(hashes(&root, "sunset -\"os error\""), ["beach"], "a minus before the quote still means without");
+        assert_eq!(hashes(&root, "text:\"os error\""), ["code"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_is_not_wanted_is_found_without_a_word_that_is() {
+        let (root, sources) = library("unwanted");
+        let query = Query::parse("rating:safe -concert -tag:kpop");
+        assert!(unwanted_hits(&root, &query).unwrap().is_empty(), "no index yet");
+        sync(&root, &stamp(&root), &sources, |_, _| {}).unwrap();
+        assert!(find(&root, &query, 0).unwrap().is_none());
+        assert_eq!(unwanted_hits(&root, &query).unwrap(), HashSet::from(["old".to_string(), "stage".to_string()]));
+        assert!(unwanted_hits(&root, &Query::parse("rating:safe")).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_is_saved_after_the_library_was_loaded_leaves_the_index_out_of_date() {
+        let (root, sources) = library("stamp");
+        let as_of = stamp(&root);
+        fs::write(crate::sidecar_path(&root), "{}").unwrap();
+        sync(&root, &as_of, &sources, |_, _| {}).unwrap();
+        assert!(!is_current(&root));
         let _ = fs::remove_dir_all(&root);
     }
 }

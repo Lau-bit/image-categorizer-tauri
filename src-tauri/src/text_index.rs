@@ -237,8 +237,7 @@ pub fn save(root: &Path, index: &TextIndex) -> Result<(), String> {
     // prints that anyway.
     let data = serde_json::to_string(index)
         .map_err(|error| format!("Failed to serialize text index: {error}"))?;
-    fs::write(index_path(root), data)
-        .map_err(|error| format!("Failed to save text index: {error}"))
+    crate::geo::write_sidecar(&index_path(root), &data, None)
 }
 
 pub fn text_file_path(text_dir: &Path, hash: &str) -> PathBuf {
@@ -827,7 +826,7 @@ pub struct SearchOutcome {
     pub unknown_terms: Vec<String>,
     /// Set when a quoted phrase was verified against only the highest-scoring candidates. A phrase
     /// cannot be answered from the postings, so verification costs one file read each; this says
-    /// plainly how many were looked at rather than implying the whole corpus was.
+    /// plainly how many were looked at rather than implying the whole corpus was. Never with [`search_all`].
     pub phrase_checked: usize,
     pub phrase_capped: bool,
     /// The query held words, but every one of them was dropped before it could be looked up — a
@@ -841,6 +840,16 @@ pub struct SearchOutcome {
 const PHRASE_VERIFY_LIMIT: usize = 400;
 
 pub fn search(index: &TextIndex, options: &QueryOptions, text_dir: Option<&Path>) -> SearchOutcome {
+    search_within(index, options, text_dir, PHRASE_VERIFY_LIMIT)
+}
+
+/// [`search`] without the cap on phrases: for a caller that changes everything the query matches, a page of it
+/// would be a wrong answer.
+pub fn search_all(index: &TextIndex, options: &QueryOptions, text_dir: Option<&Path>) -> SearchOutcome {
+    search_within(index, options, text_dir, usize::MAX)
+}
+
+fn search_within(index: &TextIndex, options: &QueryOptions, text_dir: Option<&Path>, phrase_limit: usize) -> SearchOutcome {
     let mut outcome = SearchOutcome::default();
     let (terms, phrases) = split_query(&options.query);
     if terms.is_empty() {
@@ -851,14 +860,12 @@ pub fn search(index: &TextIndex, options: &QueryOptions, text_dir: Option<&Path>
     let doc_count = index.docs.len();
     let mut scores: HashMap<usize, f32> = HashMap::new();
     let mut matched_terms: HashMap<usize, usize> = HashMap::new();
-    let mut known_terms = 0usize;
 
     for term in &terms {
         let Some(term_index) = index.term_lookup.get(term) else {
             outcome.unknown_terms.push(term.clone());
             continue;
         };
-        known_terms += 1;
         let list = &index.postings[*term_index];
         let doc_freq = (list.len() / 2) as u32;
         let idf = idf_for(doc_freq, doc_count);
@@ -873,10 +880,15 @@ pub fn search(index: &TextIndex, options: &QueryOptions, text_dir: Option<&Path>
         }
     }
 
+    let can_hold: Vec<HashSet<usize>> = phrases.iter().filter_map(|phrase| phrase_candidates(index, phrase)).collect();
     let mut hits: Vec<Hit> = Vec::new();
     for (doc_index, score) in scores {
         let doc = &index.docs[doc_index];
-        if options.require_all && matched_terms.get(&doc_index).copied().unwrap_or(0) < known_terms {
+        // Against every word asked for: one that is in no document at all rules every document out.
+        if options.require_all && matched_terms.get(&doc_index).copied().unwrap_or(0) < terms.len() {
+            continue;
+        }
+        if can_hold.iter().any(|docs| !docs.contains(&doc_index)) {
             continue;
         }
         if !passes_search_filters(doc, options) {
@@ -901,17 +913,18 @@ pub fn search(index: &TextIndex, options: &QueryOptions, text_dir: Option<&Path>
         });
     }
 
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    // Equal scores in document order: they arrive in HashMap order, and a cut by `limit` would take others each run.
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc.cmp(&b.doc)));
 
     // A quoted phrase cannot be answered from the postings — word positions are not stored — so it
-    // is verified by reading the candidate's own text, in score order and capped. The terms inside
-    // the quotes already narrowed the candidate set above, so the cap almost never binds; when it
-    // does, `phrase_capped` says so rather than presenting a truncated set as complete.
+    // is verified by reading the candidate's own text, in score order and capped. Only documents with
+    // every word of the phrase are left by now (`phrase_candidates`); when the cap binds all the same,
+    // `phrase_capped` says so rather than presenting a truncated set as complete.
     if !phrases.is_empty() {
         if let Some(text_dir) = text_dir {
             let mut kept: Vec<Hit> = Vec::new();
             for (position, hit) in hits.iter().enumerate() {
-                if position >= PHRASE_VERIFY_LIMIT {
+                if position >= phrase_limit {
                     outcome.phrase_capped = true;
                     break;
                 }
@@ -934,6 +947,37 @@ pub fn search(index: &TextIndex, options: &QueryOptions, text_dir: Option<&Path>
     annotate_groups(index, &mut hits);
     outcome.hits = hits;
     outcome
+}
+
+/// The documents that hold every word of `phrase`, going by the index — or `None` when it has no word the index
+/// keeps. The first and last word may be a piece of a longer one ("local serv"), as they may in the text itself.
+fn phrase_candidates(index: &TextIndex, phrase: &str) -> Option<HashSet<usize>> {
+    let words: Vec<&str> = phrase.split(|c: char| !c.is_alphanumeric()).collect();
+    let mut found: Option<HashSet<usize>> = None;
+    for (position, word) in words.iter().enumerate() {
+        if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&word.chars().count()) || is_stopword(word) {
+            continue;
+        }
+        let (first, last) = (position == 0, position + 1 == words.len());
+        let is_word = |term: &str| match (first, last) {
+            (true, true) => term.contains(word),
+            (true, false) => term.ends_with(word),
+            (false, true) => term.starts_with(word),
+            (false, false) => term == *word,
+        };
+        let docs: HashSet<usize> = index
+            .terms
+            .iter()
+            .zip(&index.postings)
+            .filter(|(term, _)| is_word(term))
+            .flat_map(|(_, list)| list.chunks_exact(2).map(|pair| pair[0] as usize))
+            .collect();
+        found = Some(match found {
+            Some(before) => before.intersection(&docs).copied().collect(),
+            None => docs,
+        });
+    }
+    found
 }
 
 /// Fills in each hit's duplicate counts. Kept off the scoring loop because it walks the group, and
@@ -1231,7 +1275,7 @@ pub fn timeline(index: &TextIndex, options: &QueryOptions, width_hours: u32, wit
         bucket.partial = bucket.members > bucket.images;
         if let Some(weights) = term_weight.get(bucket_id) {
             let mut scored: Vec<(f32, usize)> = weights.iter().map(|(index, weight)| (*weight, *index)).collect();
-            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             bucket.terms = scored
                 .iter()
                 .take(BUCKET_TOP_TERMS)
@@ -1569,6 +1613,74 @@ mod tests {
         );
         assert_eq!(all.hits.len(), 1);
         assert_eq!(all.hits[0].hash, "aaa");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_word_that_is_nowhere_leaves_nothing_when_every_word_is_required() {
+        let dir = temp_dir("requireunknown");
+        let index = build_in(&dir, &[("aaa", "screenshot_20260803_090000_000.png", "tauri webview2 debug port")]);
+        let options = QueryOptions { query: "tauri zzzz".into(), require_all: true, ..Default::default() };
+        let outcome = search(&index, &options, Some(&dir));
+        assert!(outcome.hits.is_empty());
+        assert_eq!(outcome.unknown_terms, ["zzzz"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_phrase_is_looked_for_where_all_its_words_are() {
+        let dir = temp_dir("phrasecandidates");
+        // Better matches for the single words, more of them than are ever read, and none has the phrase.
+        let mut docs: Vec<(String, String, String)> = (0..PHRASE_VERIFY_LIMIT + 50)
+            .map(|n| (format!("a{n}"), format!("screenshot_20260803_{:02}{:02}00_000.png", n / 60, n % 60), format!("error error error page{n}")))
+            .collect();
+        let long = "filler words that make this page score lower ".repeat(20);
+        docs.push(("hit".into(), "screenshot_20260804_090000_000.png".into(), format!("{long} disk error 5702 (os error 5)")));
+        let docs: Vec<(&str, &str, &str)> = docs.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())).collect();
+        let index = build_in(&dir, &docs);
+        let found = |query: &str| {
+            let outcome = search(&index, &QueryOptions { query: query.into(), ..Default::default() }, Some(&dir));
+            assert!(!outcome.phrase_capped, "{query}");
+            outcome.hits.into_iter().map(|hit| hit.hash).collect::<Vec<_>>()
+        };
+        assert_eq!(found("\"os error 5\""), ["hit"]);
+        assert_eq!(found("\"disk error 57\""), ["hit"], "the last word may be the start of a longer one");
+        assert!(found("\"error os\"").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_is_given_every_phrase_match_and_a_read_is_told_of_the_cap() {
+        let dir = temp_dir("phraseall");
+        let docs: Vec<(String, String, String)> = (0..PHRASE_VERIFY_LIMIT + 5)
+            .map(|n| (format!("a{n}"), format!("screenshot_20260803_{:02}{:02}00_000.png", n / 60, n % 60), format!("claude code page{n}")))
+            .collect();
+        let docs: Vec<(&str, &str, &str)> = docs.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())).collect();
+        let index = build_in(&dir, &docs);
+        let options = QueryOptions { query: "\"claude code\"".into(), include_dupes: true, ..Default::default() };
+        let page = search(&index, &options, Some(&dir));
+        assert_eq!((page.matched, page.phrase_capped), (PHRASE_VERIFY_LIMIT, true));
+        let all = search_all(&index, &options, Some(&dir));
+        assert_eq!((all.matched, all.phrase_capped), (PHRASE_VERIFY_LIMIT + 5, false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn equal_scores_come_in_the_same_order_every_time() {
+        let dir = temp_dir("ties");
+        let docs: Vec<(String, String, String)> = (0..40)
+            .map(|n| (format!("a{n:02}"), format!("screenshot_202608{:02}_090000_000.png", n % 28 + 1), format!("needle word{n:02}")))
+            .collect();
+        let docs: Vec<(&str, &str, &str)> = docs.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())).collect();
+        let index = build_in(&dir, &docs);
+        let options = QueryOptions { query: "needle".into(), ..Default::default() };
+        let order: Vec<usize> = search(&index, &options, Some(&dir)).hits.iter().map(|hit| hit.doc).collect();
+        assert_eq!(order, (0..40).collect::<Vec<_>>());
+        let terms = || timeline(&index, &options, 24 * 365, false)[0].terms.clone();
+        let first = terms();
+        for _ in 0..10 {
+            assert_eq!(terms(), first);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

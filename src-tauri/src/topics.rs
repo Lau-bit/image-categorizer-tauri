@@ -16,7 +16,6 @@
 //! verb, never a side effect of opening a panel.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -91,6 +90,10 @@ pub struct TopicsFile {
     /// means anything at the width that produced it; running a second width adds an entry rather
     /// than overwriting the first, so zoom levels do not fight.
     pub widths: BTreeMap<String, BTreeMap<String, BucketTopics>>,
+    /// Why the file on disk could not be read, when it exists and could not. Such a file is empty, and [`save`]
+    /// refuses it: every bucket in it cost a model call.
+    #[serde(skip)]
+    pub unreadable: Option<String>,
 }
 
 impl Default for TopicsFile {
@@ -102,6 +105,7 @@ impl Default for TopicsFile {
             model: String::new(),
             note: TOPICS_NOTE.to_string(),
             widths: BTreeMap::new(),
+            unreadable: None,
         }
     }
 }
@@ -115,22 +119,24 @@ pub fn topics_path(root: &Path) -> PathBuf {
 }
 
 pub fn load(root: &Path) -> TopicsFile {
-    let file: Option<TopicsFile> = fs::read_to_string(topics_path(root))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok());
-
-    match file {
-        // A schema or prompt change makes the stored answers unreadable or unmixable; either way
-        // the honest move is to start empty rather than to serve them alongside new ones.
-        Some(file) if file.version == TOPICS_SCHEMA_VERSION && file.prompt_version == TOPIC_PROMPT_VERSION => file,
-        _ => TopicsFile::default(),
+    let unreadable = |error: String| TopicsFile { unreadable: Some(error), ..TopicsFile::default() };
+    let stored: serde_json::Value = match crate::geo::read_sidecar(&topics_path(root)) {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return TopicsFile::default(),
+        Err(error) => return unreadable(error),
+    };
+    // A schema or prompt change makes the stored answers unreadable or unmixable; either way
+    // the honest move is to start empty rather than to serve them alongside new ones.
+    if stored["version"] != TOPICS_SCHEMA_VERSION || stored["promptVersion"] != TOPIC_PROMPT_VERSION {
+        return TopicsFile::default();
     }
+    serde_json::from_value(stored).unwrap_or_else(|error| unreadable(error.to_string()))
 }
 
 pub fn save(root: &Path, file: &TopicsFile) -> Result<(), String> {
     let data = serde_json::to_string_pretty(file)
         .map_err(|error| format!("Failed to serialize topics: {error}"))?;
-    fs::write(topics_path(root), data).map_err(|error| format!("Failed to save topics: {error}"))
+    crate::geo::write_sidecar(&topics_path(root), &data, file.unreadable.as_ref())
 }
 
 /// Stable over the SET of member hashes — order-independent, because bucket membership is a set and
@@ -472,6 +478,29 @@ mod tests {
     }
 
     #[test]
+    fn a_topics_file_that_cannot_be_read_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("icat-topics-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut file = TopicsFile::default();
+        record(&mut file, 48, &bucket("b", &["h1"]), vec!["webview2".into()], vec![], 1, "m", "now");
+        save(&dir, &file).unwrap();
+        assert_eq!(load(&dir).widths["48h"].len(), 1);
+
+        let whole = std::fs::read_to_string(topics_path(&dir)).unwrap();
+        let cut = &whole[..whole.len() / 2];
+        std::fs::write(topics_path(&dir), cut).unwrap();
+        let error = save(&dir, &load(&dir)).unwrap_err();
+        assert!(error.contains(TOPICS_FILE_NAME), "{error}");
+        assert_eq!(std::fs::read_to_string(topics_path(&dir)).unwrap(), cut);
+
+        // Answers to an older prompt are dropped on purpose; that is no damage.
+        std::fs::write(topics_path(&dir), whole.replace("\"promptVersion\": 1", "\"promptVersion\": 0")).unwrap();
+        let old = load(&dir);
+        assert!(old.widths.is_empty() && old.unreadable.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn fingerprint_ignores_order_but_not_membership() {
         let a = fingerprint(&["one".into(), "two".into(), "three".into()]);
         let b = fingerprint(&["three".into(), "one".into(), "two".into()]);
@@ -538,8 +567,8 @@ mod tests {
     #[test]
     fn a_prompt_version_bump_discards_stored_answers() {
         let dir = std::env::temp_dir().join("icat-topics-test-version");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
 
         let mut file = TopicsFile::default();
         record(&mut file, 48, &bucket("2026-08-03..04", &["aaa"]), vec!["x".into()], vec![], 1, "m", "now");
@@ -547,7 +576,7 @@ mod tests {
         save(&dir, &file).unwrap();
 
         assert!(load(&dir).widths.is_empty(), "answers under another rubric must not be mixed in");
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -135,6 +135,10 @@ pub struct KindsFile {
     /// `kinds` so a re-run recomputes it wholesale instead of treating a derived guess as evidence.
     #[serde(default)]
     pub propagated: BTreeMap<String, String>,
+    /// Why the file on disk could not be read, when it exists and could not. [`save_kinds`] refuses such a one:
+    /// it is empty, and saving it would drop every label and `allowed_kinds`.
+    #[serde(skip)]
+    pub unreadable: Option<String>,
 }
 
 impl KindsFile {
@@ -223,17 +227,16 @@ pub fn kinds_path(root: &Path) -> PathBuf {
 }
 
 pub fn load_kinds(root: &Path) -> KindsFile {
-    std::fs::read_to_string(kinds_path(root))
-        .ok()
-        .and_then(|text| serde_json::from_str::<KindsFile>(&text).ok())
-        .unwrap_or_default()
+    match crate::geo::read_sidecar(&kinds_path(root)) {
+        Ok(file) => file.unwrap_or_default(),
+        Err(error) => KindsFile { unreadable: Some(error), ..KindsFile::default() },
+    }
 }
 
 pub fn save_kinds(root: &Path, file: &KindsFile) -> Result<(), String> {
     let json = serde_json::to_string_pretty(file)
         .map_err(|error| format!("Failed to serialize scene kinds: {error}"))?;
-    std::fs::write(kinds_path(root), json)
-        .map_err(|error| format!("Failed to save scene kinds: {error}"))
+    crate::geo::write_sidecar(&kinds_path(root), &json, file.unreadable.as_ref())
 }
 
 /// The kinds a set may draw from: the library's own list when it has one, else `outdoor` only.
@@ -345,6 +348,25 @@ pub fn classify_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typing_mistake_in_the_file_does_not_cost_the_labels_in_it() {
+        let dir = std::env::temp_dir().join(format!("icat-kinds-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = "{ \"allowedKinds\": [\"outdoor\", \"indoor\",], \"kinds\": { \"h1\": \"indoor\" } }";
+        std::fs::write(kinds_path(&dir), broken).unwrap();
+        let mut file = load_kinds(&dir);
+        file.kinds.insert("h2".into(), "outdoor".into());
+        let error = save_kinds(&dir, &file).unwrap_err();
+        assert!(error.contains(KINDS_FILE_NAME), "{error}");
+        assert_eq!(std::fs::read_to_string(kinds_path(&dir)).unwrap(), broken);
+
+        std::fs::write(kinds_path(&dir), format!("\u{feff}{}", broken.replace(",]", "]"))).unwrap();
+        let file = load_kinds(&dir);
+        assert_eq!(allowed_kinds(&file), ["outdoor", "indoor"]);
+        save_kinds(&dir, &file).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn strips_the_leading_video_title() {
