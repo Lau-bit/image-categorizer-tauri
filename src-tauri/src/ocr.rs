@@ -3,8 +3,8 @@ use std::path::Path;
 
 use windows::core::HSTRING;
 use windows::Graphics::Imaging::{
-    BitmapAlphaMode, BitmapBounds, BitmapDecoder, BitmapPixelFormat, BitmapTransform, ColorManagementMode,
-    ExifOrientationMode, SoftwareBitmap,
+    BitmapAlphaMode, BitmapBounds, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
+    ColorManagementMode, ExifOrientationMode, SoftwareBitmap,
 };
 use windows::Media::Ocr::{OcrEngine, OcrResult};
 use windows::Storage::{FileAccessMode, StorageFile};
@@ -163,6 +163,22 @@ pub fn korean_ocr_available() -> bool {
 /// `video_title` is the key the chunk plan groups frames by, so a reading that drifted would split
 /// one video's old and new frames into two groups.
 pub fn extract_title_band_with(engine: &OcrEngine, path: &Path, top_fraction: f32) -> Result<String, String> {
+    read_top(engine, path, |height| (height as f32 * top_fraction).ceil() as u32, 1)
+}
+
+/// Height in pixels of a window's title bar on this machine's screens (30 to 37 there, plus a little).
+const TITLE_BAR_PIXELS: u32 = 38;
+const TITLE_BAR_ENLARGED: u32 = 3;
+
+/// The title bar alone, enlarged. For a frame whose band gave no title: the band reaches below the bar, and the
+/// moving picture there throws the recognizer off. Measured 2026-12-30 on 160 frames with a video title that had
+/// been stored as untitled: the band reads 146 of them, this one 158, and neither found one in 134 frames without.
+pub fn extract_title_bar_with(engine: &OcrEngine, path: &Path) -> Result<String, String> {
+    read_top(engine, path, |_| TITLE_BAR_PIXELS, TITLE_BAR_ENLARGED)
+}
+
+/// The top `rows` of the picture (told its height), enlarged as far as the recognizer accepts.
+fn read_top(engine: &OcrEngine, path: &Path, rows: impl Fn(u32) -> u32, enlarged: u32) -> Result<String, String> {
     let decoder = open_decoder(path)?;
     let width = decoder
         .OrientedPixelWidth()
@@ -170,12 +186,22 @@ pub fn extract_title_band_with(engine: &OcrEngine, path: &Path, top_fraction: f3
     let height = decoder
         .OrientedPixelHeight()
         .map_err(|error| format!("Failed to read image size: {error}"))?;
-    let band = ((height as f32 * top_fraction).ceil() as u32).clamp(1, height.max(1));
+    let widest = OcrEngine::MaxImageDimension().unwrap_or(2600);
+    let enlarged = enlarged.min(widest / width.max(1)).max(1);
+    let band = rows(height).clamp(1, height.max(1)) * enlarged;
 
-    let transform = BitmapTransform::new().map_err(|error| format!("Failed to crop image: {error}"))?;
-    transform
-        .SetBounds(BitmapBounds { X: 0, Y: 0, Width: width, Height: band })
-        .map_err(|error| format!("Failed to crop image: {error}"))?;
+    // The crop is measured on the enlarged picture.
+    let crop = || -> windows_core::Result<BitmapTransform> {
+        let transform = BitmapTransform::new()?;
+        if enlarged > 1 {
+            transform.SetScaledWidth(width * enlarged)?;
+            transform.SetScaledHeight(height * enlarged)?;
+            transform.SetInterpolationMode(BitmapInterpolationMode::Cubic)?;
+        }
+        transform.SetBounds(BitmapBounds { X: 0, Y: 0, Width: width * enlarged, Height: band })?;
+        Ok(transform)
+    };
+    let transform = crop().map_err(|error| format!("Failed to crop image: {error}"))?;
     let bitmap = block_on(
         decoder
             .GetSoftwareBitmapTransformedAsync(

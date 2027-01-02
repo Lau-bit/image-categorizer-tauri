@@ -99,9 +99,12 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// How an error about the picture itself begins, as against one from the model server.
+pub const CANNOT_OPEN: &str = "Cannot open image";
+
 /// Loads `path`, downscales it to fit `max_edge`, and returns a `data:image/jpeg;base64,...` URL.
 fn image_to_jpeg_data_url(path: &Path, max_edge: u32) -> Result<String, String> {
-    let img = image::open(path).map_err(|e| format!("Cannot open image: {e}"))?;
+    let img = crate::thumbnails::open_picture(path).map_err(|e| format!("{CANNOT_OPEN}: {e}"))?;
     let (w, h) = (img.width(), img.height());
     let img = if w.max(h) > max_edge {
         let scale = max_edge as f32 / w.max(h) as f32;
@@ -119,7 +122,7 @@ fn image_to_jpeg_data_url(path: &Path, max_edge: u32) -> Result<String, String> 
         let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, JPEG_QUALITY);
         encoder
             .encode(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
-            .map_err(|e| format!("JPEG encode failed: {e}"))?;
+            .map_err(|e| format!("{CANNOT_OPEN}: JPEG encode failed: {e}"))?;
     }
 
     Ok(format!("data:image/jpeg;base64,{}", base64_encode(&buffer)))
@@ -240,6 +243,9 @@ pub fn chat_text(
         "messages": [{ "role": "user", "content": prompt }],
         "max_tokens": max_tokens,
         "temperature": 0.0,
+        // As in every other request here. Left to think, Qwen spent all 6,000 tokens on it in three scene batches
+        // of four and answered nothing, after 86 s each; without it a batch takes 3 s (2026-12-30).
+        "reasoning_effort": "none",
         "stream": false
     }));
     let body_str = serde_json::to_string(&body).map_err(|e| format!("Failed to build request: {e}"))?;
@@ -520,12 +526,37 @@ mod tests {
     /// (the model answers in that order), and the reply comes back as a record.
     #[test]
     fn the_request_carries_the_schema_in_order_and_reads_the_record_back() {
-        use std::io::{Read, Write};
         let dir = std::env::temp_dir().join(format!("icat-catalogue-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("one.png");
         image::RgbImage::from_pixel(64, 48, image::Rgb([90u8, 90, 90])).save(&path).expect("write test image");
 
+        let (endpoint, server) = server_that_answers(r#"{"description":"A grey field.","woman_role":"none","revealing":false,"bare_parts":[],"genital_object":"no","sexual_activity":false,"meant_to_arouse":false,"public_art":false,"kpop":false,"kind":"other","tags":["grey"],"title":"","app_or_site":"","location":""}"#);
+        let reply = catalogue_image(&build_agent(), &endpoint, "stub", None, &path, MAX_EDGE).expect("an answer");
+        let records::Reply::Record(record) = reply else { panic!("expected a record, got {reply:?}") };
+        assert_eq!(record.description, "A grey field.");
+
+        let sent = server.join().expect("server");
+        let body: serde_json::Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).expect("valid JSON sent");
+        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert_eq!(body["reasoning_effort"], "none");
+        let schema = &sent[sent.find("\"json_schema\"").expect("schema sent")..];
+        assert!(schema.find("\"description\"").unwrap() < schema.find("\"woman_role\"").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plain_question_is_answered_without_thinking_first() {
+        let (endpoint, server) = server_that_answers("1: outdoor");
+        assert_eq!(chat_text(&build_agent(), &endpoint, "stub", None, "What is it?", 50).unwrap(), "1: outdoor");
+        let sent = server.join().expect("server");
+        let body: serde_json::Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).expect("valid JSON sent");
+        assert_eq!((body["reasoning_effort"].as_str(), body["max_tokens"].as_u64()), (Some("none"), Some(50)));
+    }
+
+    /// Takes one request, answers it with `content`, and hands back what it was sent.
+    fn server_that_answers(content: &'static str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -546,23 +577,11 @@ mod tests {
                     }
                 }
             }
-            let record = r#"{"description":"A grey field.","woman_role":"none","revealing":false,"bare_parts":[],"genital_object":"no","sexual_activity":false,"meant_to_arouse":false,"public_art":false,"kpop":false,"kind":"other","tags":["grey"],"title":"","app_or_site":"","location":""}"#;
-            let reply = serde_json::json!({ "choices": [{ "message": { "content": record }, "finish_reason": "stop" }] }).to_string();
+            let reply = serde_json::json!({ "choices": [{ "message": { "content": content }, "finish_reason": "stop" }] }).to_string();
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).expect("reply");
             String::from_utf8_lossy(&seen).into_owned()
         });
-
-        let reply = catalogue_image(&build_agent(), &endpoint, "stub", None, &path, MAX_EDGE).expect("an answer");
-        let records::Reply::Record(record) = reply else { panic!("expected a record, got {reply:?}") };
-        assert_eq!(record.description, "A grey field.");
-
-        let sent = server.join().expect("server");
-        let body: serde_json::Value = serde_json::from_str(sent.split_once("\r\n\r\n").unwrap().1).expect("valid JSON sent");
-        assert_eq!(body["response_format"]["type"], "json_schema");
-        assert_eq!(body["reasoning_effort"], "none");
-        let schema = &sent[sent.find("\"json_schema\"").expect("schema sent")..];
-        assert!(schema.find("\"description\"").unwrap() < schema.find("\"woman_role\"").unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
+        (endpoint, server)
     }
 
     /// Decodes standard padded base64 — the inverse of `base64_encode`, for tests only.

@@ -254,6 +254,7 @@ const imageViewer = (() => {
   byId('viewer-read').addEventListener('click', toggleReading);
   byId('viewer-close').addEventListener('click', close);
   byId('viewer-float').addEventListener('click', () => void float(null));
+  byId('viewer-move').addEventListener('click', () => openMoveDialog(current()));
   byId('viewer-previous').addEventListener('click', () => step(-1));
   byId('viewer-next').addEventListener('click', () => step(1));
 
@@ -261,6 +262,8 @@ const imageViewer = (() => {
   window.addEventListener('keydown', event => {
     // Where + is typed with Shift, it is still +.
     if (!isOpen() || event.ctrlKey || event.metaKey || (event.shiftKey && event.key !== '+')) return;
+    // A dialog over the viewer has the keys: a folder name can hold a C or a 0.
+    if (document.body.classList.contains('dialog-open')) return;
     const by = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
     if (event.altKey) {
       if (by) close();   // Alt+arrow is Back/Forward: let it through, to a view this image is not part of.
@@ -276,5 +279,12 @@ const imageViewer = (() => {
     event.stopPropagation();
   }, true);
 
-  return { open, read, close, isOpen };
+  /** An open image has another name or folder now. The picture is the same, so it stays as it is. */
+  function renamed(image) {
+    if (!isOpen() || current() !== image) return;
+    byId('viewer-name').textContent = image.name;
+    void write(image);
+  }
+
+  return { open, read, close, isOpen, renamed };
 })();

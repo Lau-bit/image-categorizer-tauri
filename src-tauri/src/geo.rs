@@ -1,4 +1,4 @@
-//! Geographic tagging layer — a parallel axis over the vision descriptions.
+//! Geographic tagging layer: which country each video was filmed in, by its title.
 //!
 //! This never touches `.image-categorizer.json`. An image's `category` (Low Text / High Text / …)
 //! stays exactly as it was; geo lives in its own sidecars so the whole layer can be deleted and
@@ -6,19 +6,21 @@
 //!
 //! * `.image-categorizer-geo.json`       — the derived per-image records (regenerable, never edited)
 //! * `.image-categorizer-geo-gazetteer.json` — the ONE hand-editable table that carries all the
-//!   judgement: location-string overrides plus the fiction denylist. Fix a row here, re-derive, and
-//!   every image that used that string is corrected.
+//!   judgement: what a title or a name in it means, plus the fiction denylist. Fix a row here, re-derive, and
+//!   every image of that video is corrected.
 //! * `.image-categorizer-geo-sets.json`  — built country sets (ordered member lists + provenance)
 //!
-//! The whole layer is a pure function of *(vision descriptions × gazetteer × chunk plan)*, so a
-//! re-derive over ~10k descriptions is a couple of seconds and can just run after every scan.
+//! **Only titles place an image, never what a model says the picture shows.** Local models make places up: this
+//! library had China for an empty game map and Papua New Guinea for a GTA video, and by December 2026 four of five
+//! images in the sets had no other ground than that. A title is read off the window by plain OCR. An image without
+//! one is in no set, and a title that names no known place goes to the worklist for a person to decide.
+//!
+//! The whole layer is a pure function of *(titles × gazetteer)*, needs no model and takes a second or two.
 //!
 //! Two properties are worth knowing before changing anything here:
 //!
-//! **Location is a property of the video, not the frame.** The chunk plan samples ~10 frames per
-//! video for the expensive vision pass, but a video shot in Japan is in Japan for all 368 of its
-//! frames. Propagating a group's resolved countries to its unsampled members roughly doubles the
-//! tagged population for free — it is where half the yield comes from.
+//! **Location is a property of the video, not the frame.** A video shot in Japan is in Japan for all 368 of its
+//! frames.
 //!
 //! **Variety is measured in videos, not images.** A country with 400 images drawn from two videos
 //! cannot produce a useful set: sixteen frames of two drives teaches one road, not a country, which
@@ -41,6 +43,8 @@ pub const GEO_SETS_FILE_NAME: &str = ".image-categorizer-geo-sets.json";
 pub const GEO_EXCLUDED_FILE_NAME: &str = ".image-categorizer-geo-excluded.json";
 
 pub const GEO_SCHEMA_VERSION: u32 = 1;
+/// Version of the records file. 2: places come from titles.
+pub const GEO_RECORDS_VERSION: u32 = 2;
 
 /// Distinct video sources a country needs before a set built from it is genuinely varied. Sets are
 /// still built below this — the user explicitly wants thin countries visible and openable — but they
@@ -53,7 +57,7 @@ pub const SEED_CEILING: usize = 3;
 
 pub const DEFAULT_SET_SIZE: usize = 16;
 
-/// How many unresolved strings the coverage view surfaces. The full list stays in the gazetteer
+/// How many unplaced titles the coverage view surfaces. The full list stays in the gazetteer
 /// file; this is just the top of it, and a few dozen is already more than one sitting's work.
 const WORKLIST_LIMIT: usize = 40;
 
@@ -272,11 +276,9 @@ const CLUSTER_ORDER: &[&str] = &[
     "Oceania & North America",
 ];
 
-/// Aliases resolved with full confidence: country names, unambiguous demonyms, and cities/regions
-/// distinctive enough that they identify exactly one country. Extend freely — this is the cheap way
-/// to raise coverage, and every entry added here fixes every image that mentions it.
-const STRONG_ALIASES: &[(&str, &str)] = &[
-    // Multi-word country forms and abbreviations
+/// Other ways of writing a country, and countries that are not in the reference list above; the coverage view
+/// shows those apart.
+const COUNTRY_FORMS: &[(&str, &str)] = &[
     ("usa", "United States"),
     ("u s a", "United States"),
     ("united states of america", "United States"),
@@ -285,11 +287,15 @@ const STRONG_ALIASES: &[(&str, &str)] = &[
     ("great britain", "United Kingdom"),
     ("britain", "United Kingdom"),
     ("england", "United Kingdom"),
+    ("english countryside", "United Kingdom"),
     ("scotland", "United Kingdom"),
+    ("scottish highlands", "United Kingdom"),
     ("wales", "United Kingdom"),
     ("northern ireland", "United Kingdom"),
     ("korea", "South Korea"),
     ("republic of korea", "South Korea"),
+    ("korean coast", "South Korea"),
+    ("korean island", "South Korea"),
     ("drc", "DR Congo"),
     ("dr congo", "DR Congo"),
     ("democratic republic of the congo", "DR Congo"),
@@ -303,503 +309,282 @@ const STRONG_ALIASES: &[(&str, &str)] = &[
     ("the netherlands", "Netherlands"),
     ("bosnia", "Bosnia and Herzegovina"),
     ("herzegovina", "Bosnia and Herzegovina"),
+    ("bih", "Bosnia and Herzegovina"),
     ("macedonia", "North Macedonia"),
     ("burma", "Myanmar"),
-    // Names that hold another country's name. Some are not in the reference list above; the coverage view
-    // shows those apart.
-    ("north korea", "North Korea"),
-    ("dprk", "North Korea"),
-    ("pyongyang", "North Korea"),
-    ("el salvador", "El Salvador"),
-    ("san salvador", "El Salvador"),
-    ("papua new guinea", "Papua New Guinea"),
-    ("equatorial guinea", "Equatorial Guinea"),
+    ("swiss alps", "Switzerland"),
+    ("swiss alpine", "Switzerland"),
+    ("indian railways", "India"),
     ("inner mongolia", "China"),
     ("new south wales", "Australia"),
     ("new england", "United States"),
-    // Nordics
-    ("helsinki", "Finland"),
-    ("tampere", "Finland"),
-    ("turku", "Finland"),
-    ("lapland", "Finland"),
-    ("stockholm", "Sweden"),
-    ("gothenburg", "Sweden"),
-    ("malmo", "Sweden"),
-    ("oslo", "Norway"),
-    ("bergen", "Norway"),
-    ("lofoten", "Norway"),
-    ("tromso", "Norway"),
-    ("copenhagen", "Denmark"),
-    ("aarhus", "Denmark"),
-    ("reykjavik", "Iceland"),
-    // Baltics & Poland
-    ("tallinn", "Estonia"),
-    ("riga", "Latvia"),
-    ("vilnius", "Lithuania"),
-    ("warsaw", "Poland"),
-    ("warszawa", "Poland"),
-    ("krakow", "Poland"),
-    ("gdansk", "Poland"),
-    ("wroclaw", "Poland"),
-    ("minsk", "Belarus"),
-    // Balkans
-    ("zagreb", "Croatia"),
-    ("dubrovnik", "Croatia"),
-    ("split", "Croatia"),
-    ("belgrade", "Serbia"),
-    ("sarajevo", "Bosnia and Herzegovina"),
-    ("podgorica", "Montenegro"),
-    ("kotor", "Montenegro"),
-    ("skopje", "North Macedonia"),
-    ("ohrid", "North Macedonia"),
-    ("tirana", "Albania"),
-    ("ljubljana", "Slovenia"),
-    ("sofia", "Bulgaria"),
-    ("bucharest", "Romania"),
-    ("transylvania", "Romania"),
-    ("athens", "Greece"),
-    ("santorini", "Greece"),
-    ("crete", "Greece"),
-    ("thessaloniki", "Greece"),
-    // Western Europe
-    ("paris", "France"),
-    ("marseille", "France"),
-    ("lyon", "France"),
-    ("nice", "France"),
-    ("bordeaux", "France"),
-    ("normandy", "France"),
-    ("brittany", "France"),
-    ("corsica", "France"),
-    ("berlin", "Germany"),
-    ("munich", "Germany"),
-    ("hamburg", "Germany"),
-    ("cologne", "Germany"),
-    ("frankfurt", "Germany"),
-    ("bavaria", "Germany"),
-    ("black forest", "Germany"),
-    ("amsterdam", "Netherlands"),
-    ("rotterdam", "Netherlands"),
-    ("utrecht", "Netherlands"),
-    ("the hague", "Netherlands"),
-    ("brussels", "Belgium"),
-    ("antwerp", "Belgium"),
-    ("bruges", "Belgium"),
-    ("ghent", "Belgium"),
-    ("vienna", "Austria"),
-    ("salzburg", "Austria"),
-    ("innsbruck", "Austria"),
-    ("tyrol", "Austria"),
-    ("zurich", "Switzerland"),
-    ("geneva", "Switzerland"),
-    ("bern", "Switzerland"),
-    ("lucerne", "Switzerland"),
-    ("interlaken", "Switzerland"),
-    ("zermatt", "Switzerland"),
-    ("dublin", "Ireland"),
-    ("cork", "Ireland"),
-    ("london", "United Kingdom"),
-    ("manchester", "United Kingdom"),
-    ("liverpool", "United Kingdom"),
-    ("birmingham", "United Kingdom"),
-    ("glasgow", "United Kingdom"),
-    ("edinburgh", "United Kingdom"),
-    ("cardiff", "United Kingdom"),
-    ("belfast", "United Kingdom"),
-    ("yorkshire", "United Kingdom"),
-    ("yorkshire dales", "United Kingdom"),
-    ("cotswolds", "United Kingdom"),
-    ("lake district", "United Kingdom"),
-    ("cornwall", "United Kingdom"),
-    ("snowdonia", "United Kingdom"),
-    ("gordale scar", "United Kingdom"),
-    // Iberia & Italy
-    ("madrid", "Spain"),
-    ("barcelona", "Spain"),
-    ("valencia", "Spain"),
-    ("seville", "Spain"),
-    ("andalusia", "Spain"),
-    ("mallorca", "Spain"),
-    ("canary islands", "Spain"),
-    ("tenerife", "Spain"),
-    ("lisbon", "Portugal"),
-    ("porto", "Portugal"),
-    ("madeira", "Portugal"),
-    ("algarve", "Portugal"),
-    ("rome", "Italy"),
-    ("milan", "Italy"),
-    ("naples", "Italy"),
-    ("venice", "Italy"),
-    ("florence", "Italy"),
-    ("turin", "Italy"),
-    ("sicily", "Italy"),
-    ("sardinia", "Italy"),
-    ("tuscany", "Italy"),
-    ("dolomites", "Italy"),
-    ("amalfi", "Italy"),
-    // Eastern Europe
-    ("kyiv", "Ukraine"),
-    ("kiev", "Ukraine"),
-    ("lviv", "Ukraine"),
-    ("odesa", "Ukraine"),
-    ("odessa", "Ukraine"),
-    ("kharkiv", "Ukraine"),
-    ("moscow", "Russia"),
-    ("saint petersburg", "Russia"),
-    ("st petersburg", "Russia"),
-    ("siberia", "Russia"),
-    ("vladivostok", "Russia"),
-    ("kamchatka", "Russia"),
-    ("prague", "Czechia"),
-    ("brno", "Czechia"),
-    ("bratislava", "Slovakia"),
-    ("budapest", "Hungary"),
-    ("chisinau", "Moldova"),
-    // Southeast Asia
-    ("bangkok", "Thailand"),
-    ("phuket", "Thailand"),
-    ("chiang mai", "Thailand"),
-    ("pattaya", "Thailand"),
-    ("lumpini park", "Thailand"),
-    ("kuala lumpur", "Malaysia"),
-    ("penang", "Malaysia"),
-    ("borneo", "Malaysia"),
-    ("jakarta", "Indonesia"),
-    ("bali", "Indonesia"),
-    ("sumatra", "Indonesia"),
-    ("java", "Indonesia"),
-    ("manila", "Philippines"),
-    ("cebu", "Philippines"),
-    ("hanoi", "Vietnam"),
-    ("ho chi minh", "Vietnam"),
-    ("saigon", "Vietnam"),
-    ("phnom penh", "Cambodia"),
-    ("angkor", "Cambodia"),
-    ("vientiane", "Laos"),
-    ("yangon", "Myanmar"),
-    ("mandalay", "Myanmar"),
-    ("bagan", "Myanmar"),
-    // East Asia
-    ("tokyo", "Japan"),
-    ("osaka", "Japan"),
-    ("kyoto", "Japan"),
-    ("nagoya", "Japan"),
-    ("sapporo", "Japan"),
-    ("fukuoka", "Japan"),
-    ("hokkaido", "Japan"),
-    ("okinawa", "Japan"),
-    ("honshu", "Japan"),
-    ("aichi", "Japan"),
-    ("shizuoka", "Japan"),
-    ("hiroshima", "Japan"),
-    ("yokohama", "Japan"),
-    ("mount fuji", "Japan"),
-    ("shibuya", "Japan"),
-    ("shinjuku", "Japan"),
-    ("onsen", "Japan"),
-    ("seoul", "South Korea"),
-    ("busan", "South Korea"),
-    ("jeju", "South Korea"),
-    ("incheon", "South Korea"),
-    ("gangnam", "South Korea"),
-    ("beijing", "China"),
-    ("shanghai", "China"),
-    ("shenzhen", "China"),
-    ("guangzhou", "China"),
-    ("chengdu", "China"),
-    ("chongqing", "China"),
-    ("xian", "China"),
-    ("tibet", "China"),
-    ("yunnan", "China"),
-    ("taipei", "Taiwan"),
-    ("ulaanbaatar", "Mongolia"),
-    // South Asia
-    ("mumbai", "India"),
-    ("delhi", "India"),
-    ("bangalore", "India"),
-    ("bengaluru", "India"),
-    ("kolkata", "India"),
-    ("chennai", "India"),
-    ("hyderabad", "India"),
-    ("jaipur", "India"),
-    ("kerala", "India"),
-    ("goa", "India"),
-    ("himalayas", "Nepal"),
-    ("karachi", "Pakistan"),
-    ("lahore", "Pakistan"),
-    ("islamabad", "Pakistan"),
-    ("dhaka", "Bangladesh"),
-    ("colombo", "Sri Lanka"),
-    ("kathmandu", "Nepal"),
-    ("thimphu", "Bhutan"),
-    // Latin America
-    ("sao paulo", "Brazil"),
-    ("rio de janeiro", "Brazil"),
-    ("brasilia", "Brazil"),
-    ("belo horizonte", "Brazil"),
-    ("salvador", "Brazil"),
-    ("curitiba", "Brazil"),
-    ("amazon", "Brazil"),
-    ("minas gerais", "Brazil"),
-    ("vitoria minas railway", "Brazil"),
-    ("buenos aires", "Argentina"),
-    ("patagonia", "Argentina"),
-    ("cordoba", "Argentina"),
-    ("santiago", "Chile"),
-    ("atacama", "Chile"),
-    ("valparaiso", "Chile"),
-    ("lima", "Peru"),
-    ("cusco", "Peru"),
-    ("machu picchu", "Peru"),
-    ("bogota", "Colombia"),
-    ("medellin", "Colombia"),
-    ("cartagena", "Colombia"),
-    ("la paz", "Bolivia"),
-    ("quito", "Ecuador"),
-    ("galapagos", "Ecuador"),
-    ("montevideo", "Uruguay"),
-    ("asuncion", "Paraguay"),
-    ("mexico city", "Mexico"),
-    ("cancun", "Mexico"),
-    ("guadalajara", "Mexico"),
-    ("yucatan", "Mexico"),
-    ("guatemala city", "Guatemala"),
-    ("san jose costa rica", "Costa Rica"),
-    ("panama city", "Panama"),
-    // Africa
-    ("cape town", "South Africa"),
-    ("johannesburg", "South Africa"),
-    ("durban", "South Africa"),
-    ("nairobi", "Kenya"),
-    ("mombasa", "Kenya"),
-    ("lagos", "Nigeria"),
-    ("abuja", "Nigeria"),
-    ("accra", "Ghana"),
-    ("dar es salaam", "Tanzania"),
-    ("zanzibar", "Tanzania"),
-    ("kilimanjaro", "Tanzania"),
-    ("kampala", "Uganda"),
-    ("dakar", "Senegal"),
-    ("kinshasa", "DR Congo"),
-    ("matadi", "DR Congo"),
-    ("monrovia", "Liberia"),
-    ("addis ababa", "Ethiopia"),
-    ("gaborone", "Botswana"),
-    ("windhoek", "Namibia"),
-    ("kigali", "Rwanda"),
-    ("lusaka", "Zambia"),
-    ("harare", "Zimbabwe"),
-    ("maputo", "Mozambique"),
-    // Middle East & North Africa
-    ("istanbul", "Turkey"),
-    ("ankara", "Turkey"),
-    ("izmir", "Turkey"),
-    ("antalya", "Turkey"),
-    ("cappadocia", "Turkey"),
-    ("bosphorus", "Turkey"),
-    ("cairo", "Egypt"),
-    ("alexandria", "Egypt"),
-    ("giza", "Egypt"),
-    ("luxor", "Egypt"),
-    ("marrakech", "Morocco"),
-    ("casablanca", "Morocco"),
-    ("fez", "Morocco"),
-    ("tangier", "Morocco"),
-    ("tunis", "Tunisia"),
-    ("jerusalem", "Israel"),
-    ("tel aviv", "Israel"),
-    ("amman", "Jordan"),
-    ("petra", "Jordan"),
-    ("dubai", "UAE"),
-    ("abu dhabi", "UAE"),
-    ("sharjah", "UAE"),
-    ("riyadh", "Saudi Arabia"),
-    ("jeddah", "Saudi Arabia"),
-    ("mecca", "Saudi Arabia"),
-    ("muscat", "Oman"),
-    ("salalah", "Oman"),
-    ("doha", "Qatar"),
-    ("kuwait city", "Kuwait"),
-    ("manama", "Bahrain"),
-    ("tehran", "Iran"),
-    ("baghdad", "Iraq"),
-    ("beirut", "Lebanon"),
-    // Oceania & North America
-    ("sydney", "Australia"),
-    ("melbourne", "Australia"),
-    ("brisbane", "Australia"),
-    ("perth", "Australia"),
-    ("adelaide", "Australia"),
-    ("tasmania", "Australia"),
-    ("queensland", "Australia"),
-    ("outback", "Australia"),
-    ("auckland", "New Zealand"),
-    ("wellington", "New Zealand"),
-    ("queenstown", "New Zealand"),
-    ("toronto", "Canada"),
-    ("vancouver", "Canada"),
-    ("montreal", "Canada"),
-    ("calgary", "Canada"),
-    ("ottawa", "Canada"),
-    ("quebec", "Canada"),
-    ("british columbia", "Canada"),
-    ("alberta", "Canada"),
-    ("ontario", "Canada"),
-    ("banff", "Canada"),
-    ("yukon", "Canada"),
+    ("north korea", "North Korea"),
+    ("dprk", "North Korea"),
+    ("cabo verde", "Cape Verde"),
+    ("virgin islands", "US Virgin Islands"),
+    ("cote d ivoire", "Ivory Coast"),
+    ("swaziland", "Eswatini"),
+    ("macao", "Macau"),
+    ("palestine", "Palestine"),
+    ("afghanistan", "Afghanistan"),
+    ("algeria", "Algeria"),
+    ("angola", "Angola"),
+    ("armenia", "Armenia"),
+    ("azerbaijan", "Azerbaijan"),
+    ("bahamas", "Bahamas"),
+    ("barbados", "Barbados"),
+    ("belize", "Belize"),
+    ("benin", "Benin"),
+    ("brunei", "Brunei"),
+    ("burkina faso", "Burkina Faso"),
+    ("burundi", "Burundi"),
+    ("cameroon", "Cameroon"),
+    ("cape verde", "Cape Verde"),
+    ("central african republic", "Central African Republic"),
+    ("cuba", "Cuba"),
+    ("cyprus", "Cyprus"),
+    ("djibouti", "Djibouti"),
+    ("dominican republic", "Dominican Republic"),
+    ("east timor", "East Timor"),
+    ("el salvador", "El Salvador"),
+    ("equatorial guinea", "Equatorial Guinea"),
+    ("eritrea", "Eritrea"),
+    ("eswatini", "Eswatini"),
+    ("faroe islands", "Faroe Islands"),
+    ("fiji", "Fiji"),
+    ("gabon", "Gabon"),
+    ("gambia", "Gambia"),
+    ("gibraltar", "Gibraltar"),
+    ("greenland", "Greenland"),
+    ("grenada", "Grenada"),
+    ("guinea bissau", "Guinea-Bissau"),
+    ("guyana", "Guyana"),
+    ("haiti", "Haiti"),
+    ("honduras", "Honduras"),
+    ("ivory coast", "Ivory Coast"),
+    ("jamaica", "Jamaica"),
+    ("kazakhstan", "Kazakhstan"),
+    ("kosovo", "Kosovo"),
+    ("kyrgyzstan", "Kyrgyzstan"),
+    ("lesotho", "Lesotho"),
+    ("libya", "Libya"),
+    ("liechtenstein", "Liechtenstein"),
+    ("macau", "Macau"),
+    ("madagascar", "Madagascar"),
+    ("malawi", "Malawi"),
+    ("maldives", "Maldives"),
+    ("mauritania", "Mauritania"),
+    ("mauritius", "Mauritius"),
+    ("monaco", "Monaco"),
+    ("nicaragua", "Nicaragua"),
+    ("papua new guinea", "Papua New Guinea"),
+    ("puerto rico", "Puerto Rico"),
+    ("samoa", "Samoa"),
+    ("san marino", "San Marino"),
+    ("seychelles", "Seychelles"),
+    ("sierra leone", "Sierra Leone"),
+    ("somalia", "Somalia"),
+    ("south sudan", "South Sudan"),
+    ("sudan", "Sudan"),
+    ("suriname", "Suriname"),
+    ("syria", "Syria"),
+    ("tajikistan", "Tajikistan"),
+    ("togo", "Togo"),
+    ("trinidad", "Trinidad and Tobago"),
+    ("turkmenistan", "Turkmenistan"),
+    ("uzbekistan", "Uzbekistan"),
+    ("vanuatu", "Vanuatu"),
+    ("venezuela", "Venezuela"),
+    ("yemen", "Yemen"),
 ];
 
-/// US states, territories and major cities, all folding to one country. Kept as its own table purely
-/// so the strong-alias list above stays readable — behaviourally identical.
-const US_ALIASES: &[&str] = &[
-    "alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut", "delaware",
-    "florida", "hawaii", "idaho", "illinois", "indiana", "iowa", "kansas", "kentucky", "louisiana",
-    "maine", "maryland", "massachusetts", "michigan", "minnesota", "mississippi", "missouri",
-    "montana", "nebraska", "nevada", "new hampshire", "new jersey", "new mexico", "north carolina",
-    "north dakota", "ohio", "oklahoma", "oregon", "pennsylvania", "rhode island", "south carolina",
-    "south dakota", "tennessee", "texas", "utah", "vermont", "virginia", "washington",
-    "west virginia", "wisconsin", "wyoming", "puerto rico",
-    "new york", "new york city", "nyc", "manhattan", "brooklyn", "los angeles", "san francisco",
-    "chicago", "houston", "phoenix", "philadelphia", "san diego", "dallas", "austin", "seattle",
-    "denver", "boston", "atlanta", "miami", "las vegas", "portland", "detroit", "minneapolis",
-    "new orleans", "nashville", "salt lake city", "san antonio", "sacramento", "kansas city",
-    "times square", "manhattan skyline", "sierra nevada mountains", "grand canyon", "yosemite",
-    "yellowstone", "appalachian", "rocky mountains", "skagway", "anchorage", "honolulu",
-    "silicon valley", "hollywood", "midwest", "pacific northwest",
+/// Cities, regions, roads and railways that lie in one country, a line for each. Extend freely: an entry places
+/// every video whose title mentions it. Left out on purpose are names a title uses for something else (Nice, Split,
+/// Cork, Java, Amazon, Hollywood, Silicon Valley, Washington, Salvador): their country is usually named as well.
+const PLACES: &[(&str, &[&str])] = &[
+    ("Finland", &["helsinki", "tampere", "turku", "lapland", "espoo", "vantaa", "oulu", "rovaniemi", "jyvaskyla", "kuopio", "lahti", "porvoo", "riihimaki", "riihimaella", "pieksamaki"]),
+    ("Sweden", &["stockholm", "gothenburg", "malmo", "sundsvall", "gavle", "rattvik", "stromstad", "uppsala", "kiruna"]),
+    ("Norway", &["oslo", "bergen", "lofoten", "tromso", "stavanger", "trondheim", "alesund", "svalbard", "hammerfest", "geiranger"]),
+    ("Denmark", &["copenhagen", "aarhus", "odense", "aalborg"]),
+    ("Iceland", &["reykjavik", "akureyri"]),
+    ("Estonia", &["tallinn", "narva", "tartu", "parnu", "saaremaa"]),
+    ("Latvia", &["riga", "jurmala", "daugavpils"]),
+    ("Lithuania", &["vilnius", "kaunas", "klaipeda", "siauliai", "panevezys", "jonava", "jurbarkas"]),
+    ("Poland", &["warsaw", "warszawa", "krakow", "gdansk", "wroclaw", "poznan", "lodz", "zakopane", "katowice", "pultusk", "masuria"]),
+    ("Belarus", &["minsk"]),
+    ("Croatia", &["zagreb", "dubrovnik", "zadar", "rijeka", "istria"]),
+    ("Serbia", &["belgrade", "belgrad", "beograd", "novi sad", "subotica", "vojvodina", "petrovaradin", "sremska mitrovica", "cacak"]),
+    ("Bosnia and Herzegovina", &["sarajevo", "mostar", "capljina"]),
+    ("Montenegro", &["podgorica", "kotor", "niksic"]),
+    ("North Macedonia", &["skopje", "ohrid"]),
+    ("Albania", &["tirana", "saranda", "vlora"]),
+    ("Slovenia", &["ljubljana", "maribor", "lake bled"]),
+    ("Bulgaria", &["sofia", "plovdiv", "varna", "burgas", "pleven", "nikopol", "shipka", "dospat", "bansko", "balkan mountains"]),
+    ("Romania", &["bucharest", "transylvania", "transfagarasan", "brasov", "cluj", "timisoara", "sibiu"]),
+    ("Greece", &["athens", "santorini", "crete", "thessaloniki", "corfu", "chania", "rhodes", "mykonos", "kefalonia", "heraklion", "meteora"]),
+    ("France", &["paris", "marseille", "lyon", "bordeaux", "normandy", "brittany", "corsica", "strasbourg", "toulouse", "nantes", "lille", "provence", "french riviera", "french alps", "annecy", "chamonix", "cannes", "mont blanc"]),
+    ("Germany", &["berlin", "munich", "hamburg", "cologne", "frankfurt", "bavaria", "black forest", "stuttgart", "dresden", "leipzig", "dusseldorf", "bremen", "heidelberg", "dortmund", "nuremberg", "hannover", "kiel canal", "nurburgring", "nordstrandischmoor", "autobahn"]),
+    ("Netherlands", &["amsterdam", "rotterdam", "utrecht", "the hague", "giethoorn", "keukenhof", "maastricht", "western scheldt"]),
+    ("Belgium", &["brussels", "antwerp", "bruges", "ghent"]),
+    ("Austria", &["vienna", "salzburg", "innsbruck", "tyrol", "linz", "linzer lokalbahn", "peurbach", "graz", "hallstatt"]),
+    ("Switzerland", &["zurich", "geneva", "bern", "lucerne", "interlaken", "zermatt", "basel", "lausanne", "locarno", "lugano", "gotthard", "grindelwald", "lauterbrunnen", "jungfrau", "brienz", "bernina", "chur", "davos", "st moritz", "meiringen"]),
+    ("Ireland", &["dublin", "galway", "limerick", "wild atlantic way"]),
+    ("United Kingdom", &["london", "manchester", "liverpool", "birmingham", "glasgow", "edinburgh", "cardiff", "belfast", "yorkshire", "cotswolds", "lake district", "cornwall", "snowdonia", "gordale scar", "isle of skye", "fort william", "ullapool", "nc500", "inverness", "aberdeen", "peak district", "isle of man", "mersea island", "buxton", "bakewell", "matlock bath"]),
+    ("Spain", &["madrid", "barcelona", "valencia", "seville", "andalusia", "mallorca", "menorca", "ibiza", "soller", "canary islands", "gran canaria", "lanzarote", "fuerteventura", "tenerife", "malaga", "bilbao", "zaragoza", "torrevieja", "alicante", "benidorm"]),
+    ("Portugal", &["lisbon", "lissabon", "porto", "madeira", "algarve", "alfama", "azores", "coimbra", "sintra"]),
+    ("Italy", &["rome", "milan", "naples", "venice", "florence", "turin", "sicily", "sardinia", "tuscany", "dolomites", "amalfi", "portofino", "positano", "catania", "bologna", "genoa", "palermo", "verona", "trieste", "lake como", "lake garda", "cinque terre", "bergamo", "calabria", "puglia"]),
+    ("Malta", &["valletta"]),
+    ("Ukraine", &["kyiv", "kiev", "lviv", "odesa", "odessa", "kharkiv"]),
+    ("Russia", &["moscow", "saint petersburg", "st petersburg", "st peterburg", "siberia", "vladivostok", "kamchatka", "yelizovo", "vyborg", "kaliningrad", "murmansk", "sochi", "norilsk"]),
+    ("Czechia", &["prague", "praha", "brno", "ostrava", "karlovy vary", "cesky krumlov", "plzen"]),
+    ("Slovakia", &["bratislava", "kosice"]),
+    ("Hungary", &["budapest", "balaton", "szeged", "debrecen"]),
+    ("Moldova", &["chisinau"]),
+    ("Georgia", &["tbilisi", "batumi", "kutaisi"]),
+    ("Armenia", &["yerevan"]),
+    ("Azerbaijan", &["baku"]),
+    ("Kazakhstan", &["almaty", "astana"]),
+    ("Uzbekistan", &["tashkent", "samarkand", "bukhara"]),
+    ("Thailand", &["bangkok", "phuket", "chiang mai", "pattaya", "krabi", "koh samui", "lumpini park"]),
+    ("Malaysia", &["kuala lumpur", "penang", "borneo", "johor", "sabah", "sarawak", "langkawi"]),
+    ("Indonesia", &["jakarta", "bali", "sumatra", "surabaya", "yogyakarta", "bandung", "surakarta", "krakatau", "lombok", "sulawesi"]),
+    ("Philippines", &["manila", "cebu", "davao", "gensan", "general santos", "luzon", "mindanao", "visayas", "samar", "leyte", "dumaguete", "bacolod", "quezon city", "valenzuela city", "eastwood city", "cavite", "baguio", "tagaytay", "palawan", "boracay", "mandaue", "liloan", "iloilo", "makati", "binondo", "surigao", "bukidnon", "calax", "tplex", "nlex", "slex", "ph loop"]),
+    ("Vietnam", &["hanoi", "ho chi minh", "saigon", "da nang", "ha giang", "ha long"]),
+    ("Cambodia", &["phnom penh", "angkor", "siem reap"]),
+    ("Laos", &["vientiane", "luang prabang"]),
+    ("Myanmar", &["yangon", "mandalay", "bagan", "pazundaung", "pansodan", "danyingon"]),
+    ("Japan", &["tokyo", "tokio", "osaka", "kyoto", "nagoya", "sapporo", "fukuoka", "hokkaido", "okinawa", "honshu", "kyushu", "shikoku", "aichi", "shizuoka", "hiroshima", "yokohama", "kobe", "nara", "kochi", "sendai", "nagasaki", "kanazawa", "nikko", "hakone", "beppu", "oita", "kagoshima", "matsuyama", "ehime", "miyajima", "japanese alps", "mount fuji", "mt fuji", "shibuya", "shinjuku", "nakano", "ginza", "akihabara", "asakusa", "onsen"]),
+    ("South Korea", &["seoul", "busan", "jeju", "incheon", "gangnam", "gangwon", "daegu", "gyeongju", "sokcho", "gyeongin", "yongmeori", "hongdae", "myeongdong", "itaewon"]),
+    ("North Korea", &["pyongyang", "pyongui"]),
+    ("China", &["beijing", "shanghai", "shenzhen", "guangzhou", "chengdu", "chongqing", "xian", "tibet", "yunnan", "hangzhou", "xinjiang", "hubei", "sichuan", "guizhou", "wuhan", "nanjing", "suzhou", "zhangjiajie", "guilin", "harbin", "great wall"]),
+    ("Taiwan", &["taipei", "kaohsiung", "taichung"]),
+    ("Hong Kong", &["kowloon"]),
+    ("Mongolia", &["ulaanbaatar"]),
+    ("India", &["mumbai", "delhi", "bangalore", "bengaluru", "kolkata", "chennai", "hyderabad", "jaipur", "kerala", "goa", "varanasi", "uttar pradesh", "paharganj", "rajasthan", "tamil nadu", "telangana", "pune", "agra", "ladakh"]),
+    ("Pakistan", &["karachi", "lahore", "islamabad", "rawalpindi", "peshawar", "karakoram", "hunza", "skardu", "gilgit", "kohala"]),
+    ("Bangladesh", &["dhaka"]),
+    ("Sri Lanka", &["colombo"]),
+    ("Nepal", &["kathmandu", "himalayas", "pokhara"]),
+    ("Bhutan", &["thimphu"]),
+    ("Brazil", &["sao paulo", "rio de janeiro", "brasilia", "belo horizonte", "curitiba", "minas gerais", "vitoria minas railway", "corcovado", "copacabana", "carajas", "trem do pampa", "porto alegre", "florianopolis", "recife", "fortaleza", "manaus"]),
+    ("Argentina", &["buenos aires", "patagonia", "cordoba", "bariloche", "ushuaia", "mendoza", "uspallata", "ruta 40", "el bolson"]),
+    ("Chile", &["santiago", "atacama", "valparaiso", "antofagasta", "iquique", "temuco", "osorno", "puerto montt", "puerto varas", "punta arenas", "algarrobo"]),
+    ("Peru", &["lima", "cusco", "machu picchu", "arequipa", "ancash", "huancayo", "puno", "chimbote", "ayacucho", "ferrocarril central andino", "chosica", "panamericana sur"]),
+    ("Colombia", &["bogota", "medellin", "cartagena", "barranquilla"]),
+    ("Bolivia", &["la paz", "tupiza", "villazon", "uyuni", "oruro", "cochabamba"]),
+    ("Ecuador", &["quito", "galapagos", "guayaquil"]),
+    ("Uruguay", &["montevideo"]),
+    ("Paraguay", &["asuncion"]),
+    ("Mexico", &["mexico city", "cdmx", "cancun", "guadalajara", "yucatan", "monterrey", "montemorelos", "tamaulipas", "ciudad victoria", "zacatecas", "san luis potosi", "aguascalientes", "jalisco", "queretaro", "puebla", "oaxaca", "mazatlan", "tijuana", "tecamac", "zumpango"]),
+    ("Guatemala", &["guatemala city"]),
+    ("Honduras", &["san pedro sula", "puerto cortes", "tegucigalpa"]),
+    ("El Salvador", &["san salvador"]),
+    ("Panama", &["panama city"]),
+    ("Cuba", &["havana"]),
+    ("Jamaica", &["montego bay"]),
+    ("Barbados", &["oistins"]),
+    ("Dominican Republic", &["jarabacoa", "santo domingo", "punta cana"]),
+    ("US Virgin Islands", &["st croix", "saint croix"]),
+    ("South Africa", &["cape town", "johannesburg", "durban", "pretoria", "drakensberg", "lady grey"]),
+    ("Lesotho", &["maseru", "qacha s nek"]),
+    ("Kenya", &["nairobi", "mombasa"]),
+    ("Nigeria", &["lagos", "abuja"]),
+    ("Ghana", &["accra", "kumasi"]),
+    ("Tanzania", &["dar es salaam", "zanzibar", "kilimanjaro"]),
+    ("Uganda", &["kampala"]),
+    ("Senegal", &["dakar"]),
+    ("DR Congo", &["kinshasa", "matadi"]),
+    ("Liberia", &["monrovia"]),
+    ("Ethiopia", &["addis ababa"]),
+    ("Botswana", &["gaborone", "okavango"]),
+    ("Namibia", &["windhoek", "swakopmund"]),
+    ("Rwanda", &["kigali"]),
+    ("Zambia", &["lusaka"]),
+    ("Zimbabwe", &["harare", "bulawayo"]),
+    ("Mozambique", &["maputo"]),
+    ("Turkey", &["istanbul", "ankara", "izmir", "antalya", "cappadocia", "bosphorus", "sultanahmet", "taksim", "trabzon", "bodrum"]),
+    ("Egypt", &["cairo", "alexandria", "giza", "luxor"]),
+    ("Morocco", &["marrakech", "casablanca", "fez", "tangier"]),
+    ("Tunisia", &["tunis"]),
+    ("Israel", &["jerusalem", "tel aviv"]),
+    ("Jordan", &["amman", "petra", "wadi rum"]),
+    ("UAE", &["dubai", "abu dhabi", "sharjah"]),
+    ("Saudi Arabia", &["riyadh", "jeddah", "mecca"]),
+    ("Oman", &["muscat", "salalah"]),
+    ("Qatar", &["doha"]),
+    ("Kuwait", &["kuwait city"]),
+    ("Bahrain", &["manama"]),
+    ("Iran", &["tehran"]),
+    ("Iraq", &["baghdad"]),
+    ("Lebanon", &["beirut"]),
+    ("Australia", &["sydney", "melbourne", "brisbane", "perth", "fremantle", "adelaide", "canberra", "hobart", "cairns", "tasmania", "queensland", "outback", "great ocean road"]),
+    ("New Zealand", &["auckland", "wellington", "queenstown", "christchurch", "rotorua", "dunedin", "wanaka", "glenorchy", "arrowtown", "milford sound", "fiordland", "te anau"]),
+    ("Canada", &["toronto", "vancouver", "montreal", "calgary", "ottawa", "quebec", "british columbia", "alberta", "ontario", "banff", "yukon", "whistler", "nova scotia", "newfoundland", "winnipeg", "edmonton", "saskatchewan"]),
+    ("United States", &[
+        "alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut", "delaware",
+        "florida", "hawaii", "idaho", "illinois", "indiana", "iowa", "kansas", "kentucky", "louisiana",
+        "maine", "maryland", "massachusetts", "michigan", "minnesota", "mississippi", "missouri",
+        "montana", "nebraska", "nevada", "new hampshire", "new jersey", "new mexico", "north carolina",
+        "north dakota", "ohio", "oklahoma", "oregon", "pennsylvania", "rhode island", "south carolina",
+        "south dakota", "tennessee", "texas", "utah", "vermont", "virginia", "west virginia", "wisconsin",
+        "wyoming", "washington dc", "washington state", "north georgia", "blue ridge",
+        "new york", "nyc", "manhattan", "brooklyn", "los angeles", "san francisco",
+        "chicago", "houston", "phoenix", "philadelphia", "philly", "pittsburgh", "san diego", "dallas", "fort worth",
+        "austin", "seattle", "denver", "boston", "baltimore", "atlanta", "miami", "las vegas", "portland", "detroit",
+        "cleveland", "cincinnati", "st louis", "minneapolis", "new orleans", "nashville", "salt lake city",
+        "san antonio", "sacramento", "kansas city", "times square", "sierra nevada mountains", "grand canyon",
+        "yosemite", "yellowstone", "appalachian", "rocky mountains", "skagway", "anchorage", "honolulu",
+        "pacific northwest", "key west", "key largo", "lake tahoe", "palm beach", "santa monica", "venice beach",
+        "six flags", "route 66", "griffith park", "griffith observatory", "zion canyon", "zion national park",
+    ]),
 ];
 
-/// Tokens that name a real country but are common enough as a personal name, a US state, or an
-/// ordinary English word that matching them alone produces nonsense. They resolve ONLY when nothing
-/// stronger matched — so "Atlanta, Georgia" is the United States, while a bare "Georgia" is the
-/// country. Without this split, every US southern-state caption silently became Caucasus footage.
-const WEAK_ALIASES: &[(&str, &str)] = &[
-    ("georgia", "Georgia"),
-    ("jordan", "Jordan"),
-    ("chad", "Chad"),
-    ("mali", "Mali"),
-    ("niger", "Niger"),
-    ("guinea", "Guinea"),
-    ("turkey", "Turkey"),
-    ("china", "China"),
-    ("india", "India"),
+/// Countries whose name is as often a person, a US state or an ordinary word. One counts only when the title says it
+/// shows a place and names no other: "Atlanta, Georgia" is the United States, "Mali Beograd" is a village in
+/// Serbia, "Jordan Peterson" is nowhere.
+const ALSO_ORDINARY_WORDS: &[&str] = &["georgia", "jordan", "chad", "mali", "niger", "guinea", "turkey"];
+
+/// Phrases that hold a place's name and mean something else.
+const NOT_PLACES: &[&str] = &[
+    "north america", "south america", "central america", "latin america",
+    "goa trance", "goa spirit", "goa set", "retro goa", "acid goa", "oldschool goa", "old school goa",
+    "paris fashion week", "paris hilton", "north georgia", "ho chi minh trail",
 ];
 
-/// Places that hold a country's name and are no country: "South America" is not the United States.
-const NOT_COUNTRIES: &[&str] = &["north america", "south america", "central america", "latin america"];
-
-/// Location lines the vision model produced for pictures that have no geography at all. The model
-/// was asked to state a location and obliged even for a close-up of a wall, so these are its polite
-/// non-answers. They must be rejected rather than left unresolved, otherwise they clog the gazetteer
-/// worklist forever with strings no human can ever map to a country.
-/// Generic nouns that are a non-answer ONLY when they are the entire location line. They must never
-/// prefix-match: "Port of Rotterdam, Netherlands" and "Road to Hana, Hawaii" both begin with one of
-/// these and are perfectly good locations. Compared after a leading article is stripped, since the
-/// model is inconsistent about articles.
-const JUNK_EXACT: &[&str] = &[
-    "forest",
-    "forest clearing",
-    "port",
-    "harbor",
-    "harbour",
-    "city",
-    "town",
-    "village",
-    "road",
-    "highway",
-    "street",
-    "railway",
-    "train station",
-    "airport",
-    "beach",
-    "mountain",
-    "mountains",
-    "quarry",
-    "marble quarry",
-    "interchange",
-    "warehouse",
-    "factory",
-    "military truck factory",
-    "workshop",
-    "garage",
-    "kitchen",
-    "bedroom",
-    "living room",
-    "office",
-    "studio",
-    "construction site",
-    "mining site",
-    "old mining site",
-    "open pit mine",
-    "river bend",
-    "desert landscape",
-    "urban city",
-    "snowy mountains",
-    "indoor",
-    "indoors",
+/// Words of a title that says it shows a place.
+const TRIP_WORDS: &[&str] = &[
+    "driving", "drive", "driver", "drivers", "walk", "walking", "tour", "ride", "riding", "cab", "train", "trains", "tram", "metro", "subway",
+    "railway", "railways", "scenic", "trip", "travel", "aerial", "pov", "timelapse", "shipspotting", "hike", "hiking",
+    "cycling", "exploring", "explore", "4k", "8k", "hdr", "conduciendo", "carretera", "carreteras", "ruta", "webcam",
 ];
 
-/// Ports of registry painted on a ship's stern. The vision model reads that text and dutifully
-/// answers `Location: Panama` for a container ship filmed on the Elbe or the Congo, which is how a
-/// library of European shipspotting footage grew a "Liberia" and a "Panama".
-///
-/// These reject ONLY when the whole location line is the bare port/flag AND the description is
-/// about a vessel — "Panama City", "Colón, Panama" and "Panama Canal" all normalize differently and
-/// survive, and a bare "Panama" in a description with no ship in it is left alone. Narrow on
-/// purpose: this is a false-positive filter, not a country ban.
-const REGISTRY_PORTS: &[&str] = &[
-    "panama",
-    "liberia",
-    "monrovia",
-    "majuro",
-    "valletta",
-    "limassol",
-    "nassau",
-    "road town",
-    "port vila",
-    "willemstad",
-    "bridgetown",
-    "marshall islands",
+/// Words that make a title worth a line in the worklist when no country was found in it, besides those above.
+const PLACE_WORDS: &[&str] = &[
+    "road", "roads", "highway", "motorway", "expressway", "route", "street", "streets", "city", "town", "village", "beach", "island",
+    "coast", "coastal", "countryside", "mountain", "mountains", "river", "lake", "canal", "port", "bridge", "temple", "castle", "trail",
 ];
 
-/// Words that make a description maritime enough for the registry-port rule to fire.
-const VESSEL_WORDS: &[&str] = &[
-    "ship",
-    "ships",
-    "vessel",
-    "vessels",
-    "tanker",
-    "freighter",
-    "barge",
-    "tugboat",
-    "shipspotting",
-    "stern",
-    "hull",
-    "maersk",
-    "cargo",
-    "port of registry",
-    "home port",
+/// Words of a title about a country instead: what such a video shows is maps, studios, and footage from anywhere.
+const NEWS_WORDS: &[&str] = &[
+    "war", "wars", "warfare", "army", "military", "troops", "soldiers", "frontline", "battlefield", "combat", "missile", "missiles",
+    "attack", "attacks", "attacking", "strikes", "strike", "offensive", "invasion", "mobilization", "refinery", "refineries",
+    "sanctions", "nato", "putin", "trump", "kremlin", "nuclear", "economy", "supermajority",
 ];
 
-/// Phrases that are a non-answer however they continue — the model declining to name a place. Safe
-/// to prefix-match because no real location line starts with one.
-const JUNK_PREFIXES: &[&str] = &[
-    "not specified",
-    "not stated",
-    "not applicable",
-    "not identifiable",
-    "not determinable",
-    "n a",
-    "unknown",
-    "unspecified",
-    "no location",
-    "no specific location",
-    "none",
-];
+/// In this library their names are news unless the title says that it shows a place.
+const IN_THE_NEWS: &[&str] = &["Russia", "Ukraine"];
 
-/// Default group-title patterns marking a whole video as fictional. This lives at GROUP level on
-/// purpose: a game screenshot's *description* reads exactly like a real place ("Exploring Empty BF4
-/// Maps" resolved to China), so a per-image content filter catches almost none of it — a regex over
-/// descriptions found under 4%. The video title is the only reliable tell, and there are ~1.5k of
-/// those versus ~10k descriptions. Extend via the gazetteer file, not here.
+/// Words of a title that goes from one country to another. Without one, two countries in a title are being compared.
+const ROUTE_WORDS: &[&str] = &["to", "through", "across", "between", "via", "border", "hasta", "hacia"];
+
+/// A flight from one country to another shows a cabin and both ends, and nobody can tell which picture is which.
+const FLIGHT_WORDS: &[&str] = &["flight", "airbus", "boeing", "tripreport", "airways", "airlines"];
+
+/// What the title bar reads when it shows several browser tabs or another program's menu, and not one title.
+const NOT_ONE_TITLE: &[&str] = &["http", "localhost", "chatgpt com", "history context", "file edit selection", "new tab", "youtube"];
+
+/// Default title patterns marking a whole video as game footage, which can name a real country ("AC Japan").
+/// Extend via the gazetteer file, not here.
 const DEFAULT_FICTION_TITLE_PATTERNS: &[&str] = &[
     "exploring empty bf",
     "exploring bf",
@@ -825,6 +610,8 @@ const DEFAULT_FICTION_TITLE_PATTERNS: &[&str] = &[
     "battlefield 3",
     "battlefield 4",
     "battlefield v",
+    "dlss",
+    "gameplay",
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -833,7 +620,7 @@ const DEFAULT_FICTION_TITLE_PATTERNS: &[&str] = &[
 
 /// The editable decision table. `overrides` wins over every built-in rule, so any single bad call
 /// can be corrected by hand without touching code; `unresolved` is regenerated on every derive and
-/// is deliberately a *worklist* — location strings the resolver could not place, sorted by how many
+/// is deliberately a *worklist* — titles the resolver could not place, sorted by how many
 /// images each would fix. Moving a line from `unresolved` into `overrides` and re-deriving is the
 /// intended loop for raising coverage.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -843,14 +630,14 @@ pub struct Gazetteer {
     pub version: u32,
     #[serde(default)]
     pub note: String,
-    /// Raw location string (lowercased) -> country, `"A, B"` for a route, or `null` to reject it as
-    /// non-geographic. An empty string rejects too.
+    /// A title, or a name inside titles (lowercased) -> country, `"A, B"` for a trip across a border, or `null`:
+    /// this is no place. An empty string rejects too.
     #[serde(default)]
     pub overrides: BTreeMap<String, Option<String>>,
     /// Extra group-title substrings that mark a video as fictional, on top of the built-ins.
     #[serde(default)]
     pub fiction_title_patterns: Vec<String>,
-    /// Regenerated each derive: unplaceable strings and how many images each accounts for.
+    /// Regenerated each derive: titles without a known place and how many images each accounts for.
     #[serde(default)]
     pub unresolved: BTreeMap<String, u32>,
     /// Why the file on disk could not be read, when it exists and could not. Such a table is empty, and
@@ -876,11 +663,11 @@ impl Default for Gazetteer {
     }
 }
 
-const GAZETTEER_NOTE: &str = "Hand-edit 'overrides' to fix geo tagging: \"location string\": \"Country\" \
-to place it, \"Country A, Country B\" for a route that crosses a border, or null to reject it as \
-non-geographic. Keys are lowercase. 'unresolved' is regenerated on every derive and lists what the \
-resolver could not place, with the number of images each string would fix - work down it from the \
-top. 'fictionTitlePatterns' adds video titles (substring match, lowercase) whose frames should be \
+const GAZETTEER_NOTE: &str = "Hand-edit 'overrides' to fix geo tagging: \"name or whole title\": \"Country\" \
+places every video whose title holds it, \"Country A, Country B\" is a trip across a border, and null says \
+that it is no place. Keys are lowercase. 'unresolved' is regenerated on every derive and lists the titles that \
+seem to show a place but name none that is known, with the number of images each would place - work down it from \
+the top. 'fictionTitlePatterns' adds video titles (substring match, lowercase) whose frames should be \
 excluded as game or fictional footage.";
 
 pub fn gazetteer_path(root: &Path) -> PathBuf {
@@ -907,9 +694,9 @@ pub fn overrides(root: &Path) -> BTreeMap<String, Option<String>> {
     load_gazetteer(root).overrides
 }
 
-/// Record one decision about one location string — the same edit `overrides` takes by hand, made
+/// Record one decision about one title — the same edit `overrides` takes by hand, made
 /// from the worklist instead. `action` is `place` (with `country`, or `"A, B"` for a route),
-/// `reject` (non-geographic), or `clear` (hand it back to the resolver's own judgement).
+/// `reject` (no place), or `clear` (hand it back to the resolver's own judgement).
 ///
 /// Keys are stored lowercased, matching the hand-edit contract in `GAZETTEER_NOTE`; the resolver
 /// runs `normalize()` over both sides at lookup time, so that is all the canonicalization needed.
@@ -922,7 +709,7 @@ pub fn set_override(
 ) -> Result<BTreeMap<String, Option<String>>, String> {
     let key = location.trim().to_lowercase();
     if key.is_empty() {
-        return Err("No location string to decide about.".to_string());
+        return Err("No title to decide about.".to_string());
     }
 
     let mut gazetteer = load_gazetteer(root);
@@ -950,9 +737,7 @@ pub fn set_override(
         other => return Err(format!("Unknown override action: {other}")),
     }
 
-    if gazetteer.note.is_empty() {
-        gazetteer.note = GAZETTEER_NOTE.to_string();
-    }
+    gazetteer.note = GAZETTEER_NOTE.to_string();
     save_gazetteer(root, &gazetteer)?;
     Ok(gazetteer.overrides)
 }
@@ -978,25 +763,14 @@ fn gazetteer_fingerprint(gazetteer: &Gazetteer) -> u64 {
 // Resolution
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Resolution {
-    /// One or more countries. More than one means the footage crosses a border — a route video —
-    /// which is a normal outcome, not an error: the image simply belongs to both country sets.
-    Countries(Vec<String>),
-    /// A location line that names no geography ("a forest", "not specified").
-    Junk,
-    /// Real-looking but unplaceable. These become the gazetteer worklist.
-    Unresolved,
-}
-
 /// Lowercases and strips punctuation to a comparable form, keeping commas as part separators.
 ///
 /// Lowercases every script, as the worklist and the gazetteer keys do: a decision about "šiauliai" must reach
-/// "Šiauliai". The dot is what is left over when `İ` becomes an `i`.
+/// "Šiauliai". Then without the accents, which the tables here do not have: "São Paulo" is "sao paulo".
 fn normalize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last_space = true;
-    for ch in text.chars().flat_map(char::to_lowercase).filter(|ch| *ch != '\u{307}') {
+    for ch in text.chars().flat_map(char::to_lowercase).flat_map(without_accent) {
         let mapped = if ch.is_alphanumeric() {
             ch
         } else if ch == ',' {
@@ -1017,13 +791,41 @@ fn normalize(text: &str) -> String {
     out.trim().trim_end_matches(',').trim().to_string()
 }
 
-/// Word-boundary containment. Plain `contains` would match "chad" inside "chadwick" and "mali"
-/// inside "malignant", both of which turn up in description prose often enough to matter.
-fn contains_word(haystack: &str, needle: &str) -> bool {
-    word_spans(haystack, needle).next().is_some()
+/// A small letter as it is written without its accent; anything else as it is. An accent that is a character of
+/// its own, as in text copied from a Mac or left over when `İ` becomes an `i`, goes.
+fn without_accent(letter: char) -> impl Iterator<Item = char> {
+    const PLAIN: &[(&str, &str)] = &[
+        ("àáâãäåāăąǎạảấầẩẫậắằẳẵặ", "a"),
+        ("çćĉċč", "c"),
+        ("ďđð", "d"),
+        ("èéêëēĕėęěẹẻẽếềểễệ", "e"),
+        ("ĝğġģ", "g"),
+        ("ĥħ", "h"),
+        ("ìíîïĩīĭįıǐỉị", "i"),
+        ("ĵ", "j"),
+        ("ķ", "k"),
+        ("ĺļľŀł", "l"),
+        ("ñńņňŉ", "n"),
+        ("òóôõöøōŏőơǒọỏốồổỗộớờởỡợ", "o"),
+        ("ŕŗř", "r"),
+        ("śŝşšș", "s"),
+        ("ţťŧț", "t"),
+        ("ùúûüũūŭůűųưǔụủứừửữự", "u"),
+        ("ŵ", "w"),
+        ("ýÿŷỳỵỷỹ", "y"),
+        ("źżž", "z"),
+        ("æ", "ae"),
+        ("œ", "oe"),
+        ("ß", "ss"),
+        ("þ", "th"),
+    ];
+    let plain = if letter.is_ascii() { None } else { PLAIN.iter().find(|(letters, _)| letters.contains(letter)).map(|(_, plain)| *plain) };
+    let itself = (plain.is_none() && !('\u{300}'..='\u{36f}').contains(&letter)).then_some(letter);
+    plain.unwrap_or_default().chars().chain(itself)
 }
 
-/// Every place `needle` stands in `haystack` as whole words, as byte ranges.
+/// Every place `needle` stands in `haystack` as whole words, as byte ranges. Plain `contains` would find "chad"
+/// inside "chadwick" and "mali" inside "malignant".
 fn word_spans<'a>(haystack: &'a str, needle: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
     let h = haystack.as_bytes();
     haystack.match_indices(needle).map(|(at, found)| (at, at + found.len())).filter(move |(at, after)| {
@@ -1033,178 +835,160 @@ fn word_spans<'a>(haystack: &'a str, needle: &'a str) -> impl Iterator<Item = (u
     })
 }
 
-/// The built-in lookup tables, materialized once per derive rather than per image.
+/// What a title says about where its video was filmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TitlePlace {
+    /// More than one is a trip across a border, and the video belongs to each.
+    Countries(Vec<String>),
+    /// Decided by hand: this title names no place.
+    NotAPlace,
+    /// It names a country and is about it, not from it.
+    News,
+    /// It says it shows a place, and nothing here knows where that is. These become the worklist.
+    Unplaced,
+    Nothing,
+}
+
+/// The lookup tables, made once per derive.
 pub struct Resolver {
-    strong: HashMap<String, String>,
-    weak: HashMap<String, String>,
-    overrides: HashMap<String, Option<Vec<String>>>,
+    countries: Vec<(String, String)>,
+    places: Vec<(String, String)>,
+    ordinary: Vec<(String, String)>,
+    /// Decisions made by hand, about a whole title or a name inside one.
+    decided: Vec<(String, Vec<String>)>,
+    rejected: Vec<String>,
     fiction_patterns: Vec<String>,
     pub fingerprint: u64,
 }
 
+fn has_any(words: &[&str], of: &[&str]) -> bool {
+    words.iter().any(|word| of.contains(word))
+}
+
 impl Resolver {
     pub fn new(gazetteer: &Gazetteer) -> Self {
-        let mut strong = HashMap::new();
-        for (name, _iso, _cluster) in COUNTRIES {
-            strong.insert(name.to_lowercase(), name.to_string());
+        let mut countries: Vec<(String, String)> = Vec::new();
+        let mut ordinary: Vec<(String, String)> = Vec::new();
+        for (name, iso, _cluster) in COUNTRIES {
+            let written = normalize(name);
+            // A flag after the name is read as its two letters, and often stuck to it: "Colombiaco".
+            countries.push((format!("{written}{}", iso.to_lowercase()), name.to_string()));
+            let list = if ALSO_ORDINARY_WORDS.contains(&written.as_str()) { &mut ordinary } else { &mut countries };
+            list.push((written, name.to_string()));
         }
-        for (alias, country) in STRONG_ALIASES {
-            strong.insert(alias.to_string(), country.to_string());
+        for name in ALSO_ORDINARY_WORDS.iter().filter(|name| !ordinary.iter().any(|(known, _)| known == *name)).collect::<Vec<_>>() {
+            let mut letters = name.chars();
+            let country = letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default();
+            ordinary.push((name.to_string(), country));
         }
-        for alias in US_ALIASES {
-            strong.insert(alias.to_string(), "United States".to_string());
-        }
-        // Weak entries must not also sit in the strong table, or the precedence rule they exist for
-        // would never fire.
-        let mut weak = HashMap::new();
-        for (alias, country) in WEAK_ALIASES {
-            strong.remove(*alias);
-            weak.insert(alias.to_string(), country.to_string());
-        }
+        countries.extend(COUNTRY_FORMS.iter().map(|(form, country)| (form.to_string(), country.to_string())));
+        let places = PLACES
+            .iter()
+            .flat_map(|(country, names)| names.iter().map(|name| (name.to_string(), country.to_string())))
+            .collect();
 
-        let mut overrides = HashMap::new();
+        let mut decided = Vec::new();
+        let mut rejected = Vec::new();
         for (key, value) in &gazetteer.overrides {
-            let normalized = normalize(key);
-            match value {
-                None => {
-                    overrides.insert(normalized, None);
-                }
-                Some(raw) if raw.trim().is_empty() => {
-                    overrides.insert(normalized, None);
-                }
-                Some(raw) => {
-                    let countries: Vec<String> = raw
-                        .split(',')
-                        .map(|part| part.trim().to_string())
-                        .filter(|part| !part.is_empty())
-                        .collect();
-                    if countries.is_empty() {
-                        overrides.insert(normalized, None);
-                    } else {
-                        overrides.insert(normalized, Some(countries));
-                    }
-                }
+            let countries: Vec<String> =
+                value.iter().flat_map(|raw| raw.split(',')).map(|part| part.trim().to_string()).filter(|part| !part.is_empty()).collect();
+            match normalize(key) {
+                key if key.is_empty() => {}
+                key if countries.is_empty() => rejected.push(key),
+                key => decided.push((key, countries)),
             }
         }
 
-        let mut fiction_patterns: Vec<String> = DEFAULT_FICTION_TITLE_PATTERNS
+        let fiction_patterns = DEFAULT_FICTION_TITLE_PATTERNS
             .iter()
             .map(|pattern| pattern.to_string())
+            .chain(gazetteer.fiction_title_patterns.iter().map(|pattern| pattern.trim().to_lowercase()).filter(|pattern| !pattern.is_empty()))
             .collect();
-        for pattern in &gazetteer.fiction_title_patterns {
-            let trimmed = pattern.trim().to_lowercase();
-            if !trimmed.is_empty() {
-                fiction_patterns.push(trimmed);
-            }
-        }
 
-        Self {
-            strong,
-            weak,
-            overrides,
-            fiction_patterns,
-            fingerprint: gazetteer_fingerprint(gazetteer),
-        }
+        Self { countries, places, ordinary, decided, rejected, fiction_patterns, fingerprint: gazetteer_fingerprint(gazetteer) }
     }
 
-    /// True when a video title marks the whole group as game or fictional footage.
+    /// True when a video title marks it as game or fictional footage.
     pub fn is_fiction_title(&self, title: &str) -> bool {
         let lowered = title.to_lowercase();
-        self.fiction_patterns
+        self.fiction_patterns.iter().any(|pattern| lowered.contains(pattern.as_str()))
+    }
+
+    /// Where the title says its video was filmed.
+    pub fn place(&self, title: &str) -> TitlePlace {
+        let title = normalize(title);
+        // Hand decisions win outright: that is the point of the file.
+        if self.rejected.contains(&title) {
+            return TitlePlace::NotAPlace;
+        }
+        let decided = found_in(&title, self.decided.iter().map(|(name, countries)| (name.as_str(), countries)));
+        if !decided.is_empty() {
+            let countries: BTreeSet<String> = alone(&decided, &[]).flat_map(|countries| countries.iter().cloned()).collect();
+            return TitlePlace::Countries(countries.into_iter().collect());
+        }
+        if NOT_ONE_TITLE.iter().any(|mark| title.contains(mark)) {
+            return TitlePlace::Nothing;
+        }
+
+        let words: Vec<&str> = title.split([' ', ',']).filter(|word| !word.is_empty()).collect();
+        // "Norway Now" is a webcam.
+        let is_trip = has_any(&words, TRIP_WORDS) || (words.len() <= 3 && words.last() == Some(&"now"));
+        let countries = found_in(&title, self.countries.iter().map(|(name, country)| (name.as_str(), country)));
+        let places = found_in(&title, self.places.iter().map(|(name, country)| (name.as_str(), country)));
+        let ordinary = found_in(&title, self.ordinary.iter().map(|(name, country)| (name.as_str(), country)));
+        let blocked: Vec<(usize, usize)> = NOT_PLACES
             .iter()
-            .any(|pattern| lowered.contains(pattern.as_str()))
-    }
-
-    pub fn resolve(&self, raw: &str) -> Resolution {
-        let normalized = normalize(raw);
-        if normalized.is_empty() {
-            return Resolution::Junk;
-        }
-
-        // 1. Hand-written overrides win outright — that is the point of the file.
-        if let Some(entry) = self.overrides.get(&normalized) {
-            return match entry {
-                None => Resolution::Junk,
-                Some(countries) => Resolution::Countries(countries.clone()),
-            };
-        }
-
-        // 2. The model's polite non-answers, article-insensitive.
-        let dearticled = normalized
-            .strip_prefix("a ")
-            .or_else(|| normalized.strip_prefix("an "))
-            .or_else(|| normalized.strip_prefix("the "))
-            .unwrap_or(&normalized);
-        if JUNK_EXACT.iter().any(|entry| dearticled == *entry)
-            || JUNK_PREFIXES
-                .iter()
-                .any(|prefix| dearticled == *prefix || dearticled.starts_with(&format!("{prefix} ")))
-        {
-            return Resolution::Junk;
-        }
-
-        // 3. Exact match on a comma-separated part. "Mumbai, India" and "Sicily, Italy" land here,
-        //    and matching whole parts avoids the substring pass's appetite for stray tokens.
-        let parts: Vec<&str> = normalized
-            .split(',')
-            .map(|part| part.trim())
-            .filter(|part| !part.is_empty())
+            .copied()
+            .chain(self.rejected.iter().map(String::as_str))
+            .flat_map(|name| word_spans(&title, name))
             .collect();
-        let mut strong_hits: BTreeSet<String> = BTreeSet::new();
-        let mut weak_hits: BTreeSet<String> = BTreeSet::new();
-        for part in &parts {
-            if let Some(country) = self.strong.get(*part) {
-                strong_hits.insert(country.clone());
-            } else if let Some(country) = self.weak.get(*part) {
-                weak_hits.insert(country.clone());
-            }
+        // A name inside a longer one does not count: "North Korea" is not Korea, nor "South America" America.
+        let spans: Vec<(usize, usize)> =
+            countries.iter().chain(&places).chain(&ordinary).map(|(span, _)| *span).chain(blocked).collect();
+        let mut named: BTreeSet<String> = alone(&countries, &spans).cloned().collect();
+        let around: BTreeSet<String> = alone(&places, &spans).cloned().collect();
+        if is_trip && named.is_empty() && around.is_empty() {
+            named.extend(alone(&ordinary, &spans).cloned());
         }
-        if !strong_hits.is_empty() {
-            return Resolution::Countries(strong_hits.into_iter().collect());
-        }
-
-        // 4. Substring scan. This is what catches routes stated in prose — "on the France to Andorra
-        //    route" has no clean comma structure but names both countries.
-        //    A name inside a longer one does not count: "North Korea" is not Korea, nor is "South America"
-        //    America.
-        let strong = spans_of(&normalized, &self.strong);
-        let weak = spans_of(&normalized, &self.weak);
-        let none = NOT_COUNTRIES.iter().flat_map(|name| word_spans(&normalized, name));
-        let named: Vec<(usize, usize)> = strong.iter().chain(&weak).map(|(span, _)| *span).chain(none).collect();
-        let stands_alone = |(from, to): (usize, usize)| {
-            !named.iter().any(|(start, end)| *start <= from && to <= *end && end - start > to - from)
-        };
-        strong_hits.extend(strong.iter().filter(|(span, _)| stands_alone(*span)).map(|(_, country)| (*country).clone()));
-        if !strong_hits.is_empty() {
-            return Resolution::Countries(strong_hits.into_iter().collect());
-        }
-        weak_hits.extend(weak.iter().filter(|(span, _)| stands_alone(*span)).map(|(_, country)| (*country).clone()));
-        if !weak_hits.is_empty() {
-            return Resolution::Countries(weak_hits.into_iter().collect());
+        // Two countries named in full on a trip are its two ends.
+        let is_route = has_any(&words, ROUTE_WORDS) || (is_trip && named.len() > 1);
+        if named.is_empty() {
+            named = around;
+        } else {
+            // A city says less than a country beside it ("Yadan Grand Canyon, China"), unless the trip starts or ends there.
+            let ends = places.iter().filter(|((from, _), _)| ["from ", "to "].iter().any(|word| title[..*from].ends_with(word)));
+            named.extend(alone(&ends.copied().collect::<Vec<_>>(), &spans).cloned());
         }
 
-        Resolution::Unresolved
+        if named.is_empty() {
+            let shows_one = (is_trip || has_any(&words, PLACE_WORDS)) && title_tokens(&title).len() >= TITLE_MIN_TOKENS;
+            return if shows_one && !has_any(&words, NEWS_WORDS) { TitlePlace::Unplaced } else { TitlePlace::Nothing };
+        }
+        let in_the_news = named.iter().all(|country| IN_THE_NEWS.contains(&country.as_str())) || has_any(&words, NEWS_WORDS);
+        if (in_the_news && !is_trip) || title.contains("update from ukraine") {
+            return TitlePlace::News;
+        }
+        if named.len() > 1 && (!is_route || has_any(&words, FLIGHT_WORDS)) {
+            return TitlePlace::Nothing;
+        }
+        TitlePlace::Countries(named.into_iter().collect())
     }
 }
 
-/// Where each of `aliases` stands in `text`, and the country it means.
-fn spans_of<'a>(text: &str, aliases: &'a HashMap<String, String>) -> Vec<((usize, usize), &'a String)> {
-    aliases.iter().flat_map(|(alias, country)| word_spans(text, alias).map(move |span| (span, country))).collect()
+/// Where each of `names` stands in `title`, and what it stands for.
+fn found_in<'a, T>(title: &str, names: impl Iterator<Item = (&'a str, &'a T)>) -> Vec<((usize, usize), &'a T)> {
+    names.flat_map(|(name, of)| word_spans(title, name).map(|span| (span, of)).collect::<Vec<_>>()).collect()
 }
 
-/// True when a location line is a ship's port of registry read off its stern rather than the place
-/// the footage was shot. Needs both halves: the answer must be the bare port/flag *and* the
-/// description must be about a vessel.
-pub fn is_registry_port_reading(description: &str, raw: &str) -> bool {
-    let normalized = normalize(raw);
-    let dearticled = normalized
-        .strip_prefix("the ")
-        .unwrap_or(&normalized);
-    if !REGISTRY_PORTS.iter().any(|port| dearticled == *port) {
-        return false;
-    }
-    let lowered = description.to_lowercase();
-    VESSEL_WORDS.iter().any(|word| contains_word(&lowered, word))
+/// What is left of `found` without the names that stand inside a longer one, of theirs or of `others`.
+fn alone<'a, 'b, T>(found: &'b [((usize, usize), &'a T)], others: &'b [(usize, usize)]) -> impl Iterator<Item = &'a T> + 'b {
+    found
+        .iter()
+        .filter(move |((from, to), _)| {
+            let inside = |(start, end): &(usize, usize)| *start <= *from && to <= end && end - start > to - from;
+            !others.iter().any(inside) && !found.iter().any(|(span, _)| inside(span))
+        })
+        .map(|(_, of)| *of)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1374,24 +1158,6 @@ pub fn canonical_groups(titles: &[&str]) -> Vec<usize> {
     (0..titles.len()).map(|index| find(&mut parent, index)).collect()
 }
 
-/// Pulls the `Location:` line the describe prompt asks for out of a description.
-pub fn extract_location_line(description: &str) -> Option<String> {
-    const MARKER: &str = "location:";
-    for line in description.lines() {
-        let trimmed = line.trim();
-        // The model sometimes writes the marker mid-line after a sentence; take everything after it.
-        // Looked for in the line itself: lowercasing can change its length ("İ"), and the cut would be off.
-        if let Some(index) = trimmed.as_bytes().windows(MARKER.len()).position(|part| part.eq_ignore_ascii_case(MARKER.as_bytes())) {
-            let value = trimmed[index + MARKER.len()..].trim();
-            let value = value.trim_end_matches('.').trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------------------------
 // Derived records
 // ---------------------------------------------------------------------------------------------
@@ -1399,48 +1165,32 @@ pub fn extract_location_line(description: &str) -> Option<String> {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeoRecord {
-    /// More than one entry = a route video crossing a border. The image belongs to every one of
-    /// these country sets.
+    /// More than one entry = a trip across a border. The image belongs to every one of these country sets.
     pub countries: Vec<String>,
-    /// The `Location:` string this tag came from — this frame's own, or a sampled frame of its video.
-    /// Kept verbatim: it is the audit trail, and it is also the only place the sub-national detail
-    /// ("Skagway, Alaska") survives for a future admin-level breakdown.
-    pub raw: String,
-    /// `own` = this image's own description. `group` = propagated from its video's sampled frames.
-    pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The title that says so, as it was read.
+    pub title: String,
     pub source_group: Option<usize>,
-    /// `high` when the image speaks for itself or its whole video agreed; `medium` when propagated
-    /// from samples that disagreed.
-    pub confidence: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct GeoStats {
-    pub described: usize,
-    pub with_location: usize,
-    pub tagged_own: usize,
-    pub tagged_propagated: usize,
     pub tagged_total: usize,
-    pub rejected_junk: usize,
-    /// Location lines that were a ship's port of registry rather than a place — see
-    /// [`is_registry_port_reading`].
-    #[serde(default)]
-    pub rejected_registry_port: usize,
-    pub unresolved_images: usize,
-    pub unresolved_strings: usize,
+    /// Images in the library's videos, with a country or without.
+    pub titled: usize,
+    pub videos_placed: usize,
+    /// Videos about a country rather than from it.
+    pub news_skipped: usize,
     pub fiction_groups_skipped: usize,
+    /// Videos that say they show a place no table here knows: the worklist.
+    pub unplaced_videos: usize,
+    pub unplaced_images: usize,
     pub countries_seen: usize,
     /// Distinct videos after collapsing OCR readings of one title — the real denominator behind
     /// every "N videos" figure in the app.
-    #[serde(default)]
     pub sources: usize,
     /// How many chunk-plan groups those videos were spread across before merging. The gap is pure
     /// OCR jitter, and it is what used to be counted as variety.
-    #[serde(default)]
     pub source_groups: usize,
 }
 
@@ -1452,7 +1202,7 @@ pub struct GeoFile {
     pub gazetteer_fingerprint: String,
     pub stats: GeoStats,
     pub images: BTreeMap<String, GeoRecord>,
-    /// Location strings this derive could not place, and how many images each accounts for. Also
+    /// Titles this derive could not place, and how many images each accounts for. Also
     /// mirrored into the gazetteer as the hand-editable worklist — kept here too so the coverage
     /// view stays a pure function of this file rather than silently emptying when the gazetteer on
     /// disk is older than the records.
@@ -1470,19 +1220,15 @@ pub fn geo_path(root: &Path) -> PathBuf {
     root.join(GEO_FILE_NAME)
 }
 
+/// The records, unless they are from before version 2: those hold places a model took from the pictures.
 pub fn load_geo(root: &Path) -> Option<GeoFile> {
     std::fs::read_to_string(geo_path(root))
         .ok()
         .and_then(|text| serde_json::from_str::<GeoFile>(&text).ok())
+        .filter(|file| file.version >= GEO_RECORDS_VERSION)
 }
 
-/// One described image handed to the derive: its hash and the prose the vision model produced.
-pub struct DescribedImage {
-    pub hash: String,
-    pub description: String,
-}
-
-/// One video group from the chunk plan.
+/// One video group from the chunk plan: the title as it was read, and the images it was read from.
 pub struct SourceGroup<'a> {
     pub title: &'a str,
     pub member_hashes: &'a [String],
@@ -1491,180 +1237,87 @@ pub struct SourceGroup<'a> {
 /// Rebuilds the whole geo layer. Pure over its inputs, so it is safe to run after every scan.
 ///
 /// `now` is passed in rather than read from the clock so the derive stays deterministic and testable.
-pub fn derive(
-    descriptions: &[DescribedImage],
-    groups: &[SourceGroup<'_>],
-    gazetteer: &mut Gazetteer,
-    previous: Option<&GeoFile>,
-    now: String,
-) -> GeoFile {
+pub fn derive(groups: &[SourceGroup<'_>], gazetteer: &mut Gazetteer, previous: Option<&GeoFile>, now: String) -> GeoFile {
     let resolver = Resolver::new(gazetteer);
 
     // One video, one source — however many ways OCR read its title bar. Everything downstream
-    // (propagation, variety counts, set building) works on these merged sources, never on raw plan
+    // (variety counts, set building) works on these merged sources, never on raw plan
     // groups, because a raw group is a *title reading* and variety has to be counted in videos.
     let titles: Vec<&str> = groups.iter().map(|group| group.title).collect();
-    let canonical = canonical_groups(&titles);
-    // Within each cluster the group with the most frames speaks for it: its index is what records
-    // record, its title is what the fiction denylist and the `via` audit trail see.
-    let mut representative: HashMap<usize, usize> = HashMap::new();
-    for (index, root) in canonical.iter().enumerate() {
-        let entry = representative.entry(*root).or_insert(index);
-        if groups[index].member_hashes.len() > groups[*entry].member_hashes.len() {
-            *entry = index;
-        }
-    }
-    // Cluster root -> (representative group index, every member hash in the cluster).
-    let mut clusters: Vec<(usize, Vec<&str>)> = Vec::new();
-    let mut cluster_of_root: HashMap<usize, usize> = HashMap::new();
-    for (index, root) in canonical.iter().enumerate() {
-        let slot = *cluster_of_root.entry(*root).or_insert_with(|| {
-            clusters.push((representative[root], Vec::new()));
-            clusters.len() - 1
-        });
-        for hash in groups[index].member_hashes {
-            clusters[slot].1.push(hash.as_str());
-        }
+    let mut videos: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (index, video) in canonical_groups(&titles).into_iter().enumerate() {
+        videos.entry(video).or_default().push(index);
     }
 
-    let mut hash_to_cluster: HashMap<&str, usize> = HashMap::new();
-    for (index, (_representative, members)) in clusters.iter().enumerate() {
-        for hash in members {
-            hash_to_cluster.insert(hash, index);
-        }
-    }
-
-    let mut stats = GeoStats {
-        described: descriptions.len(),
-        source_groups: groups.len(),
-        sources: clusters.len(),
-        ..GeoStats::default()
-    };
+    let mut stats = GeoStats { source_groups: groups.len(), sources: videos.len(), ..GeoStats::default() };
     let mut unresolved: BTreeMap<String, u32> = BTreeMap::new();
     let mut records: BTreeMap<String, GeoRecord> = BTreeMap::new();
-    // What each described frame resolved to, so group propagation can reuse it.
-    let mut own: HashMap<&str, (Vec<String>, String)> = HashMap::new();
 
-    for image in descriptions {
-        let Some(raw) = extract_location_line(&image.description) else {
-            continue;
-        };
-        stats.with_location += 1;
-        // A flag of convenience read off a stern is not a location. Rejected before resolution so
-        // the reading never seeds its group either — one such frame used to tag a whole video, and
-        // through propagation an entire country.
-        if is_registry_port_reading(&image.description, &raw) {
-            stats.rejected_registry_port += 1;
-            continue;
-        }
-        match resolver.resolve(&raw) {
-            Resolution::Countries(countries) => {
-                own.insert(image.hash.as_str(), (countries.clone(), raw.clone()));
-            }
-            Resolution::Junk => stats.rejected_junk += 1,
-            Resolution::Unresolved => {
-                stats.unresolved_images += 1;
-                *unresolved.entry(raw.to_lowercase()).or_insert(0) += 1;
-            }
-        }
-    }
-
-    // Own-description tags first — they always beat a propagated guess.
-    for image in descriptions {
-        if let Some((countries, raw)) = own.get(image.hash.as_str()) {
-            let cluster = hash_to_cluster.get(image.hash.as_str()).copied();
-            let group_index = cluster.map(|index| clusters[index].0);
-            // A frame from a fictional video is fictional even when it describes a real-looking place.
-            if let Some(index) = group_index {
-                if resolver.is_fiction_title(groups[index].title) {
-                    continue;
-                }
-            }
-            records.insert(
-                image.hash.clone(),
-                GeoRecord {
-                    countries: countries.clone(),
-                    raw: raw.clone(),
-                    source: "own".to_string(),
-                    via: None,
-                    source_group: group_index,
-                    confidence: "high".to_string(),
-                },
-            );
-        }
-    }
-    stats.tagged_own = records.len();
-
-    // Then propagate each video's resolved countries onto its unsampled frames. Merged sources pay
-    // off twice here: a reading that got its own fragment group now inherits from the sampled
-    // frames of the rest of its video instead of going untagged.
-    for (index, members) in clusters.iter() {
-        let index = *index;
-        let group = &groups[index];
-        if resolver.is_fiction_title(group.title) {
+    for readings in videos.values() {
+        let frames = |index: usize| groups[index].member_hashes.len();
+        let images: usize = readings.iter().map(|&index| frames(index)).sum();
+        stats.titled += images;
+        // The reading with the most frames speaks for the video: its number is what the records
+        // record, its title is what the worklist shows.
+        let Some(speaker) = readings.iter().copied().max_by_key(|&index| (frames(index), std::cmp::Reverse(index))) else { continue };
+        if resolver.is_fiction_title(groups[speaker].title) {
             stats.fiction_groups_skipped += 1;
             continue;
         }
-        let mut countries: BTreeSet<String> = BTreeSet::new();
-        let mut representative: Option<String> = None;
-        let mut distinct_answers = 0usize;
-        for hash in members {
-            if let Some((resolved, raw)) = own.get(*hash) {
-                distinct_answers += 1;
-                if representative.is_none() {
-                    representative = Some(raw.clone());
-                }
-                for country in resolved {
-                    countries.insert(country.clone());
-                }
-            }
-        }
-        if countries.is_empty() {
+
+        let places: Vec<(usize, TitlePlace)> = readings.iter().map(|&index| (index, resolver.place(groups[index].title))).collect();
+        if places.iter().any(|(_, place)| *place == TitlePlace::NotAPlace) {
             continue;
         }
-        // One country across every sampled frame is a confident read of the whole video. A spread
-        // means either a genuine border crossing or a shaky sample; either way the union is right,
-        // but it should not claim the same confidence.
-        let confidence = if countries.len() == 1 && distinct_answers > 0 {
-            "high"
-        } else {
-            "medium"
-        };
-        let countries: Vec<String> = countries.into_iter().collect();
-        let raw = representative.unwrap_or_default();
-        for hash in members {
-            if records.contains_key(*hash) {
-                continue;
+        // One reading may miss a name and another misread one, so a country counts when a quarter of the frames
+        // whose title names any name it.
+        let mut naming = 0;
+        let mut named: BTreeMap<&String, usize> = BTreeMap::new();
+        for (index, place) in &places {
+            if let TitlePlace::Countries(countries) = place {
+                naming += frames(*index);
+                for country in countries {
+                    *named.entry(country).or_insert(0) += frames(*index);
+                }
             }
-            records.insert(
-                (*hash).to_string(),
-                GeoRecord {
-                    countries: countries.clone(),
-                    raw: raw.clone(),
-                    source: "group".to_string(),
-                    via: Some(group.title.to_string()),
-                    source_group: Some(index),
-                    confidence: confidence.to_string(),
-                },
-            );
+        }
+        let countries: Vec<String> = named.iter().filter(|(_, by)| **by * 4 >= naming).map(|(country, _)| (*country).clone()).collect();
+        let about = places.iter().any(|(_, place)| *place == TitlePlace::News);
+        if about && naming * 2 < images {
+            stats.news_skipped += 1;
+            continue;
+        }
+        if countries.is_empty() {
+            if places.iter().any(|(index, place)| *index == speaker && *place == TitlePlace::Unplaced) {
+                stats.unplaced_videos += 1;
+                stats.unplaced_images += images;
+                *unresolved.entry(groups[speaker].title.to_string()).or_insert(0) += images as u32;
+            }
+            continue;
+        }
+        stats.videos_placed += 1;
+        // Shown as the reason, so a reading that names them.
+        let because = places
+            .iter()
+            .filter(|(_, place)| matches!(place, TitlePlace::Countries(of) if of.iter().any(|country| countries.contains(country))))
+            .max_by_key(|(index, _)| (frames(*index), std::cmp::Reverse(*index)))
+            .map_or(speaker, |(index, _)| *index);
+        for hash in readings.iter().flat_map(|&index| groups[index].member_hashes) {
+            let record = GeoRecord { countries: countries.clone(), title: groups[because].title.to_string(), source_group: Some(speaker) };
+            records.insert(hash.clone(), record);
         }
     }
 
     stats.tagged_total = records.len();
-    stats.tagged_propagated = stats.tagged_total.saturating_sub(stats.tagged_own);
-    stats.unresolved_strings = unresolved.len();
-
     let coverage = source_counts(&records);
     stats.countries_seen = coverage.len();
 
     // The worklist is regenerated wholesale; the hand-written overrides are untouched.
     gazetteer.unresolved = unresolved.clone();
-    if gazetteer.note.is_empty() {
-        gazetteer.note = GAZETTEER_NOTE.to_string();
-    }
+    gazetteer.note = GAZETTEER_NOTE.to_string();
 
     GeoFile {
-        version: GEO_SCHEMA_VERSION,
+        version: GEO_RECORDS_VERSION,
         generated_at: now,
         gazetteer_fingerprint: format!("{:016x}", resolver.fingerprint),
         stats,
@@ -1673,6 +1326,17 @@ pub fn derive(
         coverage,
         previous_coverage: previous.map(|file| file.coverage.clone()).unwrap_or_default(),
     }
+}
+
+/// Every image of the video that `title` belongs to, whichever way its title was read.
+pub fn images_of_video(groups: &[SourceGroup<'_>], title: &str) -> Vec<String> {
+    let title = title.trim().to_lowercase();
+    let titles: Vec<&str> = groups.iter().map(|group| group.title).collect();
+    let videos = canonical_groups(&titles);
+    let Some(video) = titles.iter().position(|other| other.trim().to_lowercase() == title).map(|index| videos[index]) else {
+        return Vec::new();
+    };
+    (0..groups.len()).filter(|&index| videos[index] == video).flat_map(|index| groups[index].member_hashes.iter().cloned()).collect()
 }
 
 /// The source key an image counts under for variety purposes: its video, or itself when it is a
@@ -1754,7 +1418,7 @@ pub struct ClusterCoverage {
     pub countries: Vec<CountryCoverage>,
 }
 
-/// One line of the gazetteer worklist: a location string the resolver could not place, and how many
+/// One line of the gazetteer worklist: a title the resolver could not place, and how many
 /// images placing it would tag. Sorted by payoff so the top of the list is always the best next fix.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1770,7 +1434,7 @@ pub struct CoverageView {
     pub clusters: Vec<ClusterCoverage>,
     pub tiers: BTreeMap<String, usize>,
     pub stats: GeoStats,
-    /// Highest-payoff unresolved strings, straight from the gazetteer.
+    /// Highest-payoff unplaced titles, straight from the gazetteer.
     pub worklist: Vec<WorklistEntry>,
     /// Countries tagged that are not in the reference list — usually a gazetteer override naming a
     /// country outside the 109, worth surfacing rather than silently dropping.
@@ -2241,78 +1905,245 @@ pub fn status(input: &StatusInput<'_>) -> GeoStatus {
 mod tests {
     use super::*;
 
-    fn resolver() -> Resolver {
-        Resolver::new(&Gazetteer::default())
+    /// What the built-in tables make of a title.
+    fn place(title: &str) -> TitlePlace {
+        Resolver::new(&Gazetteer::default()).place(title)
+    }
+
+    fn only(country: &str) -> TitlePlace {
+        TitlePlace::Countries(vec![country.to_string()])
+    }
+
+    fn both(one: &str, other: &str) -> TitlePlace {
+        TitlePlace::Countries(vec![one.to_string(), other.to_string()])
+    }
+
+    /// The images of one video per title, ten frames each, and what the derive makes of them.
+    fn derived(titles: &[&str]) -> GeoFile {
+        let members: Vec<Vec<String>> = (0..titles.len()).map(|video| (0..10).map(|frame| format!("v{video}f{frame}")).collect()).collect();
+        let groups: Vec<SourceGroup> = titles.iter().zip(&members).map(|(title, member_hashes)| SourceGroup { title, member_hashes }).collect();
+        derive(&groups, &mut Gazetteer::default(), None, "now".into())
+    }
+
+    fn record(country: &str, video: usize) -> GeoRecord {
+        GeoRecord { countries: vec![country.into()], title: format!("Driving in {country}"), source_group: Some(video) }
+    }
+
+    fn file_of(images: BTreeMap<String, GeoRecord>) -> GeoFile {
+        GeoFile {
+            version: GEO_RECORDS_VERSION,
+            generated_at: "now".into(),
+            gazetteer_fingerprint: "0".into(),
+            stats: GeoStats::default(),
+            unresolved: BTreeMap::new(),
+            coverage: source_counts(&images),
+            previous_coverage: BTreeMap::new(),
+            images,
+        }
+    }
+
+    // Titles as they were read in the library this was made for, mistakes of the reader included.
+
+    #[test]
+    fn a_title_names_a_country_a_city_or_a_railway() {
+        for (title, country) in [
+            ("Driving in Serbia RS I Sremska Mitrovica Belgrade (4K Real Time) I Road Trip 7,om km", "Serbia"),
+            ("Mumbai's Gritty Streets I Raw Street Life in India 4K", "India"),
+            ("NLEX to EVIA Lifestyle Center, Cavite I [2K] POV Drive", "Philippines"),
+            ("Cab Ride Santana d0 Livramento Palomas (Trem do Pampa) train driver•s", "Brazil"),
+            ("Discover Lesotho by Car: Stunning Maseru to Maputsoe Road Trip Experience", "Lesotho"),
+            ("9 This Town Has THE BEST QUALITY of LIFE in Colombiaco", "Colombia"),
+            ("- Railway, BIH, Juty 2025) tram drive€s view 4K", "Bosnia and Herzegovina"),
+            ("The Zimbabwe Nobody Talks About", "Zimbabwe"),
+            ("Norway Now", "Norway"),
+            ("Something Strange, a walk in Moscow", "Russia"),
+            ("Kharkiv UA I The Old City That Refuses to Disappear 1 4K Driving POV I No Talking", "Ukraine"),
+        ] {
+            assert_eq!(place(title), only(country), "{title}");
+        }
     }
 
     #[test]
-    fn resolves_country_and_city_country_forms() {
-        let r = resolver();
-        assert_eq!(r.resolve("Germany"), Resolution::Countries(vec!["Germany".into()]));
-        assert_eq!(r.resolve("Mumbai, India"), Resolution::Countries(vec!["India".into()]));
-        assert_eq!(r.resolve("Sicily, Italy"), Resolution::Countries(vec!["Italy".into()]));
-    }
-
-    #[test]
-    fn resolves_bare_city_and_region_without_a_country() {
-        let r = resolver();
-        assert_eq!(r.resolve("Istanbul"), Resolution::Countries(vec!["Turkey".into()]));
-        assert_eq!(r.resolve("Yorkshire Dales"), Resolution::Countries(vec!["United Kingdom".into()]));
-        assert_eq!(r.resolve("Bangkok"), Resolution::Countries(vec!["Thailand".into()]));
+    fn a_title_without_a_known_place_is_never_guessed_at() {
+        for title in ["Unbelievable Train Moments Caught on Camera", "Peaceful Sunny Day Drive I Real Driving Sounds"] {
+            assert_eq!(place(title), TitlePlace::Unplaced, "worth asking about: {title}");
+        }
+        for title in ["ARTMS 'Icarus' Official MV", "People are Creating INSANE Things with GPT-6 Astra", "Tour 4K)", ""] {
+            assert_eq!(place(title), TitlePlace::Nothing, "{title}");
+        }
     }
 
     #[test]
     fn a_country_named_inside_a_longer_name_does_not_count() {
-        let r = resolver();
-        let only = |country: &str| Resolution::Countries(vec![country.to_string()]);
-        for korea in [
-            "Pyongyang, North Korea",
-            "Pyongui Line, North Korea",
-            "Pyongui Line, DPRK / North Korea",
-            "Pyongui Line, DPRK/North Korea",
-            "DPRK / North Korea",
-            "North Korea",
-            "the border area of North Korea",
-        ] {
-            assert_eq!(r.resolve(korea), only("North Korea"), "{korea}");
+        for title in ["Pyongyang, North Korea", "Pyongui Line, DPRK / North Korea (1)", "the border area of North Korea"] {
+            assert_eq!(place(title), only("North Korea"), "{title}");
         }
-        for no_country in [
-            "South America",
-            "South America and surrounding regions",
-            "Africa, South America",
-            "North America, Central America, and South America",
-            "Global view including South America and Africa",
-        ] {
-            assert_eq!(r.resolve(no_country), Resolution::Unresolved, "{no_country}");
+        for title in ["Best drives of South America", "North America, Central America, and South America"] {
+            assert!(!matches!(place(title), TitlePlace::Countries(_)), "{title}");
         }
-        assert_eq!(r.resolve("coast road in Northern Ireland"), only("United Kingdom"), "not Ireland as well");
-        assert_eq!(r.resolve("desert highway in New Mexico"), only("United States"), "not Mexico as well");
-        assert_eq!(r.resolve("Newcastle in New South Wales"), only("Australia"));
-        assert_eq!(r.resolve("Inner Mongolia, China"), only("China"));
+        assert_eq!(place("coast road in Northern Ireland"), only("United Kingdom"), "not Ireland as well");
+        assert_eq!(place("desert highway in New Mexico"), only("United States"), "not Mexico as well");
+        assert_eq!(place("Newcastle in New South Wales"), only("Australia"));
+        assert_eq!(place("Inner Mongolia, China"), only("China"));
         // Beside the longer name, not inside it, a country still counts.
-        assert_eq!(r.resolve("a road through America"), only("United States"));
-        assert_eq!(
-            r.resolve("bridge between North Korea and South Korea"),
-            Resolution::Countries(vec!["North Korea".into(), "South Korea".into()])
-        );
+        assert_eq!(place("a road through America"), only("United States"));
+        assert_eq!(place("bridge between North Korea and South Korea"), both("North Korea", "South Korea"));
     }
 
     #[test]
-    fn a_decision_reaches_a_name_with_a_non_ascii_capital() {
+    fn a_trip_across_a_border_belongs_to_both_and_a_comparison_to_none() {
+        for (title, one, other) in [
+            ("Driving across the Pyrenees mountains from France FR to Andorra AD", "Andorra", "France"),
+            ("Mountain Railway to ALASKA I White Pass & Yukon Route Driver•s Vlew to Skagway", "Canada", "United States"),
+            ("9 Driving Karakoram Highway I Pakistan PK to China CN I Epic Border Drive in 4K", "China", "Pakistan"),
+            ("Freight Train Cab Ride I Kork (Germany) Muttenz Cargo Yard (Switzerland) 2026 4K", "Germany", "Switzerland"),
+            ("Driving from Vilnius to Poland", "Lithuania", "Poland"),
+        ] {
+            assert_eq!(place(title), both(one, other), "{title}");
+        }
+        assert_eq!(place("How China Overtook Australia in Autonomous Mining in One Year"), TitlePlace::Nothing);
+        assert_eq!(place("TRIPREPORT I Finnair AYI* Helsinki to Dallas Fort Worth I Airbus A350 1 OH-LWN"), TitlePlace::Nothing);
+        // A city name beside a country is that country's, or no city at all.
+        assert_eq!(place("Driving Along Japan•s Tropical Coast I Nichinan Phoenix Road Scenic Drive 4K"), only("Japan"));
+        assert_eq!(place("Mumbai 4K - Driving Downtown - New York City Vibe - India"), only("India"));
+        assert_eq!(place("Epic Drive Through an Alien Landscape 4K HDR I Hami's Yadan Grand Canyon, China"), only("China"));
+    }
+
+    #[test]
+    fn a_name_that_is_also_a_word_needs_the_title_to_show_a_place() {
+        assert_eq!(place("Crazy Road Trip in Jordan"), only("Jordan"));
+        assert_eq!(place("How Jubilee Accidentally EXPOSED Jordan Peterson's 1 Trick"), TitlePlace::Nothing);
+        assert_eq!(place("Driving in Georgia, 4K"), only("Georgia"));
+        assert_eq!(place("Relaxing Drive. Subotica City Tour & Road to Mali Beograd 4K #serbia #"), only("Serbia"));
+        assert_eq!(place("Crazy Road Trip To Petra, Jordan OJO IJordan Road Tripl"), only("Jordan"));
+        for title in ["Atlanta, Georgia driving tour", "scenic Blue Ridge to Carters Lake I North Georgia Road Trip"] {
+            assert_eq!(place(title), only("United States"), "{title}");
+        }
+        for title in ["• (2) Olho de Shiva - Acid Goa Trance (Old School)", "Nice view of the river from my window"] {
+            assert!(!matches!(place(title), TitlePlace::Countries(_)), "{title}");
+        }
+    }
+
+    #[test]
+    fn a_video_about_a_country_is_not_a_picture_of_it() {
+        for title in [
+            "Why Russia Fears Europe•s Most Dangerous New Canal",
+            "• (2) Update from Ukraine I Crazy! Kerch Bridge Damage is Worse than I thought",
+            "China•s Military 1snt Ready for Combat",
+            "RUSSIA IS BURNING: Putin's War Comes Home - VisualPolitik EN",
+        ] {
+            assert_eq!(place(title), TitlePlace::News, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_strip_of_browser_tabs_is_not_a_title() {
+        for title in [
+            "Update from Ukraine I Big History Context Ø https://www.youtube.com/watch?v = -009GdTIPMQ Earth Now",
+            "YouTube History Context Denmark Now",
+            "9 File Edit Selection View Go Run Argentina driving",
+        ] {
+            assert_eq!(place(title), TitlePlace::Nothing, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_place_is_known_with_and_without_its_accents() {
+        for (title, country) in [("São Paulo", "Brazil"), ("Zürich", "Switzerland"), ("Sa\u{303}o Paulo", "Brazil"), ("Carreteras del PERÚ", "Peru")] {
+            assert_eq!(place(title), only(country), "{title}");
+        }
+        assert_eq!(normalize("Đà Nẵng, Straße Ærø"), "da nang, strasse aero");
+        assert_eq!(normalize("東京, Київ"), "東京, київ", "other scripts stay as they are");
+    }
+
+    #[test]
+    fn decisions_reach_whole_titles_and_names_inside_them() {
         let mut gazetteer = Gazetteer::default();
-        // As the worklist offers it and `set_override` stores it: lowercased.
-        gazetteer.overrides.insert("Šiauliai bus station".to_lowercase(), Some("Lithuania".into()));
-        gazetteer.overrides.insert("İzmit Körfez".to_lowercase(), Some("Turkey".into()));
+        for (key, country) in [
+            ("apache canyon", Some("United States")),
+            ("Šiauliai bus station", Some("Lithuania")),
+            ("île de ré", Some("France")),
+            ("border run", Some("Finland, Sweden")),
+            ("unbelievable train moments caught on camera", None),
+            ("the hidden valley", None),
+            ("georgia aquarium", Some("")),
+        ] {
+            // As the worklist stores it: lowercased.
+            gazetteer.overrides.insert(key.to_lowercase(), country.map(String::from));
+        }
         let r = Resolver::new(&gazetteer);
-        assert_eq!(r.resolve("Šiauliai bus station"), Resolution::Countries(vec!["Lithuania".into()]));
-        assert_eq!(r.resolve("İzmit Körfez"), Resolution::Countries(vec!["Turkey".into()]));
+        assert_eq!(r.place("A hike in Apache Canyon"), only("United States"));
+        assert_eq!(r.place("ŠIAULIAI bus station"), only("Lithuania"));
+        assert_eq!(r.place("Ile de Re by bike"), only("France"));
+        assert_eq!(r.place("Border run 4K"), both("Finland", "Sweden"));
+        assert_eq!(r.place("Unbelievable Train Moments Caught on Camera"), TitlePlace::NotAPlace);
+        // Rejected inside a title, a name says nothing; the rest of the title still does.
+        assert_eq!(r.place("The Hidden Valley: a walk in Norway"), only("Norway"));
+        assert!(!matches!(r.place("Georgia Aquarium walking tour"), TitlePlace::Countries(_)));
+        // A decision about a title the rules call news.
+        gazetteer.overrides.insert("what kyiv looks like during the war".into(), Some("Ukraine".into()));
+        assert_eq!(Resolver::new(&gazetteer).place("What Kyiv looks like during the war"), only("Ukraine"));
     }
 
     #[test]
-    fn a_location_is_cut_right_after_letters_that_grow_in_lowercase() {
-        // "İ" is two bytes and its lowercase three. The cut used to land inside the next letter and panic.
-        assert_eq!(extract_location_line("İİİ sokak. Location:ÇŞğ köyü.").as_deref(), Some("ÇŞğ köyü"));
-        assert_eq!(extract_location_line("A street. LOCATION: Oslo, Norway.").as_deref(), Some("Oslo, Norway"));
+    fn a_video_takes_its_country_from_all_the_readings_of_its_title() {
+        let geo = derived(&[
+            "Mountain Railway to Kyoto Driver's View in Japan",
+            "(1) Mountain Rail-way to Kyoto Driver's Vlew in Japan",
+            "Exploring Empty BF4 Maps China",
+            "Update from Ukraine I Great! Ukraine Strikes Russian Supplies",
+            "Unbelievable Train Moments Caught on Camera",
+        ]);
+        assert_eq!((geo.stats.source_groups, geo.stats.sources), (5, 4), "two readings of one title are one video");
+        assert_eq!(geo.coverage, BTreeMap::from([("Japan".to_string(), 1)]), "counted once however its title was read");
+        assert_eq!((geo.images.len(), geo.stats.tagged_total, geo.stats.titled), (20, 20, 50));
+        assert!(geo.images.values().all(|image| image.countries == ["Japan"] && image.title.contains("Kyoto")));
+        assert_eq!((geo.stats.fiction_groups_skipped, geo.stats.news_skipped, geo.stats.videos_placed), (1, 1, 1));
+        assert_eq!(geo.unresolved, BTreeMap::from([("Unbelievable Train Moments Caught on Camera".to_string(), 10)]));
+        assert_eq!((geo.stats.unplaced_videos, geo.stats.unplaced_images), (1, 10));
+    }
+
+    #[test]
+    fn one_misread_title_does_not_give_its_country_to_the_video() {
+        let frames = |name: &str, count: usize| (0..count).map(|index| format!("{name}{index}")).collect::<Vec<_>>();
+        let (good, bad) = (frames("good", 20), frames("bad", 2));
+        let groups = [
+            SourceGroup { title: "Evening walk along the river in Nigeria", member_hashes: &good },
+            SourceGroup { title: "Evening walk along the river in Niger", member_hashes: &bad },
+        ];
+        let geo = derive(&groups, &mut Gazetteer::default(), None, "now".into());
+        assert_eq!(geo.stats.sources, 1, "the test needs them to be one video");
+        assert_eq!(geo.images["bad0"].countries, ["Nigeria"]);
+        assert_eq!(images_of_video(&groups, "evening walk along the river in niger").len(), 22);
+        assert!(images_of_video(&groups, "another title").is_empty());
+    }
+
+    #[test]
+    fn a_decision_about_one_reading_holds_for_the_video() {
+        let members: Vec<Vec<String>> = vec![vec!["a".into(), "b".into()], vec!["c".into()]];
+        let groups = [
+            SourceGroup { title: "Peaceful Sunny Day Drive Rio Bueno", member_hashes: &members[0] },
+            SourceGroup { title: "(1) Peaceful Sunny Day Drlve Rio Bueno", member_hashes: &members[1] },
+        ];
+        let mut gazetteer = Gazetteer::default();
+        assert_eq!(derive(&groups, &mut gazetteer, None, "now".into()).unresolved.len(), 1);
+        gazetteer.overrides.insert("peaceful sunny day drive rio bueno".into(), Some("Chile".into()));
+        assert_eq!(derive(&groups, &mut gazetteer, None, "now".into()).images["c"].countries, ["Chile"]);
+        gazetteer.overrides.insert("peaceful sunny day drive rio bueno".into(), None);
+        let rejected = derive(&groups, &mut gazetteer, None, "now".into());
+        assert!(rejected.images.is_empty() && rejected.unresolved.is_empty(), "and it stops asking");
+    }
+
+    #[test]
+    fn records_from_before_titles_are_not_used() {
+        let dir = library("old-records");
+        let old = r#"{"version":1,"generatedAt":"x","gazetteerFingerprint":"0","stats":{"described":3},"coverage":{},
+            "images":{"h":{"countries":["China"],"raw":"China","source":"own","title":"t","confidence":"high"}}}"#;
+        std::fs::write(geo_path(&dir), old).unwrap();
+        assert!(load_geo(&dir).is_none(), "a set must not be built from what a model said");
+        std::fs::write(geo_path(&dir), serde_json::to_string(&derived(&["Driving in Norway 4K"])).unwrap()).unwrap();
+        assert_eq!(load_geo(&dir).unwrap().images.len(), 10);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A folder of its own under the temporary folder, empty.
@@ -2330,7 +2161,7 @@ mod tests {
         std::fs::write(gazetteer_path(&dir), broken).unwrap();
         let mut gazetteer = load_gazetteer(&dir);
         assert!(gazetteer.unreadable.is_some());
-        derive(&[], &[], &mut gazetteer, None, "now".into());
+        derive(&[], &mut gazetteer, None, "now".into());
         let error = save_gazetteer(&dir, &gazetteer).unwrap_err();
         assert!(error.contains("Nothing was saved") && error.contains(GEO_GAZETTEER_FILE_NAME), "{error}");
         assert!(set_override(&dir, "somewhere", "reject", None).is_err());
@@ -2364,95 +2195,10 @@ mod tests {
 
     #[test]
     fn the_most_frames_from_one_video_is_counted_not_averaged() {
-        let record = |group: usize| GeoRecord {
-            countries: vec!["Peru".into()],
-            raw: "Peru".into(),
-            source: "own".into(),
-            via: None,
-            source_group: Some(group),
-            confidence: "high".into(),
-        };
         // One frame each from three videos and seven from a fourth: ten frames, four videos.
-        let images: BTreeMap<String, GeoRecord> =
-            (0..10).map(|index| (format!("h{index}"), record(if index < 3 { index } else { 3 }))).collect();
-        let geo = GeoFile {
-            version: 1,
-            generated_at: String::new(),
-            gazetteer_fingerprint: String::new(),
-            stats: GeoStats::default(),
-            images,
-            unresolved: BTreeMap::new(),
-            coverage: BTreeMap::new(),
-            previous_coverage: BTreeMap::new(),
-        };
+        let geo = file_of((0..10).map(|index| (format!("h{index}"), record("Peru", index.min(3)))).collect());
         let built = build_sets(&geo, 10, &BTreeMap::new(), &BTreeMap::new(), &[], String::new());
         assert_eq!((built.sets[0].sources, built.sets[0].max_per_source), (4, 7));
-    }
-
-    #[test]
-    fn route_prose_yields_both_countries() {
-        let r = resolver();
-        let resolved = r.resolve("Pyrenees mountains, on the France to Andorra route");
-        match resolved {
-            Resolution::Countries(countries) => {
-                assert!(countries.contains(&"France".to_string()));
-                assert!(countries.contains(&"Andorra".to_string()));
-            }
-            other => panic!("expected a route, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn strong_match_beats_an_ambiguous_one() {
-        // "Georgia" alone is the country; next to a US city it is the state, and the whole point of
-        // the weak table is that the second case must not produce Caucasus footage.
-        let r = resolver();
-        assert_eq!(r.resolve("Georgia"), Resolution::Countries(vec!["Georgia".into()]));
-        assert_eq!(
-            r.resolve("Atlanta, Georgia"),
-            Resolution::Countries(vec!["United States".into()])
-        );
-    }
-
-    #[test]
-    fn non_geographic_answers_are_junk_not_worklist() {
-        let r = resolver();
-        assert_eq!(r.resolve("A marble quarry"), Resolution::Junk);
-        assert_eq!(r.resolve("Not specified"), Resolution::Junk);
-        assert_eq!(r.resolve("a forest clearing"), Resolution::Junk);
-        // The model is inconsistent about articles; all three forms must reject together or each
-        // variant sits in the worklist as its own unfixable line.
-        assert_eq!(r.resolve("military truck factory"), Resolution::Junk);
-        assert_eq!(r.resolve("The marble quarry"), Resolution::Junk);
-        assert_eq!(r.resolve("N/A"), Resolution::Junk);
-        // ...but a generic noun must not swallow a real place that merely begins with it.
-        assert_eq!(
-            r.resolve("Port of Rotterdam, Netherlands"),
-            Resolution::Countries(vec!["Netherlands".into()])
-        );
-        assert_eq!(r.resolve("Port"), Resolution::Junk);
-    }
-
-    #[test]
-    fn unplaceable_but_real_looking_goes_to_the_worklist() {
-        let r = resolver();
-        assert_eq!(r.resolve("Vitoria-Minas Railway"), Resolution::Countries(vec!["Brazil".into()]));
-        assert_eq!(r.resolve("Zzyzx Sector 9"), Resolution::Unresolved);
-    }
-
-    #[test]
-    fn overrides_win_and_support_routes_and_rejection() {
-        let mut gazetteer = Gazetteer::default();
-        gazetteer.overrides.insert("apache canyon".into(), Some("United States".into()));
-        gazetteer.overrides.insert("the hidden valley".into(), None);
-        gazetteer.overrides.insert("border run".into(), Some("Finland, Sweden".into()));
-        let r = Resolver::new(&gazetteer);
-        assert_eq!(r.resolve("Apache Canyon"), Resolution::Countries(vec!["United States".into()]));
-        assert_eq!(r.resolve("The Hidden Valley"), Resolution::Junk);
-        assert_eq!(
-            r.resolve("Border run"),
-            Resolution::Countries(vec!["Finland".into(), "Sweden".into()])
-        );
     }
 
     #[test]
@@ -2483,15 +2229,9 @@ mod tests {
 
         // And the resolver reads back exactly what the UI wrote — the point of the whole loop.
         let resolver = Resolver::new(&after);
-        assert_eq!(
-            resolver.resolve("Skagway, Alaska"),
-            Resolution::Countries(vec!["United States".into()])
-        );
-        assert_eq!(
-            resolver.resolve("Border run"),
-            Resolution::Countries(vec!["Finland".into(), "Sweden".into()])
-        );
-        assert_eq!(resolver.resolve("A marble quarry"), Resolution::Junk);
+        assert_eq!(resolver.place("Skagway, Alaska"), only("United States"));
+        assert_eq!(resolver.place("Border run"), both("Finland", "Sweden"));
+        assert_eq!(resolver.place("A marble quarry"), TitlePlace::NotAPlace);
 
         // Undo deletes the line rather than recording a decision of its own.
         set_override(&dir, "Skagway, Alaska", "clear", None).unwrap();
@@ -2504,19 +2244,6 @@ mod tests {
         assert!(!load_gazetteer(&dir).overrides.contains_key("somewhere"));
 
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_registry_port_only_rejects_when_there_is_a_ship_in_frame() {
-        let ship = "A container ship rounds a tight river bend, MONROVIA painted on her stern.";
-        let street = "A busy street in Monrovia with market stalls along the roadside.";
-        assert!(is_registry_port_reading(ship, "Monrovia"));
-        assert!(is_registry_port_reading(ship, "Panama"));
-        // No vessel in the description: the place is taken at its word.
-        assert!(!is_registry_port_reading(street, "Monrovia"));
-        // A real place that merely contains the flag word survives even with ships around.
-        assert!(!is_registry_port_reading(ship, "Panama Canal"));
-        assert!(!is_registry_port_reading(ship, "Colón, Panama"));
     }
 
     #[test]
@@ -2554,74 +2281,11 @@ mod tests {
     }
 
     #[test]
-    fn merged_titles_count_as_one_video_and_propagate_across_fragments() {
-        // Two fragment groups of one video; only the first has a described frame.
-        let a: Vec<String> = (0..4).map(|i| format!("a{i}")).collect();
-        let b: Vec<String> = (0..3).map(|i| format!("b{i}")).collect();
-        let descriptions = vec![DescribedImage {
-            hash: "a0".into(),
-            description: "Location: Kyoto, Japan".into(),
-        }];
-        let groups = vec![
-            SourceGroup { title: "Mountain Railway to Kyoto Driver's View", member_hashes: &a },
-            SourceGroup { title: "(1) Mountain Rail-way to Kyoto Driver's Vlew", member_hashes: &b },
-        ];
-        let mut gazetteer = Gazetteer::default();
-        let geo = derive(&descriptions, &groups, &mut gazetteer, None, "now".into());
-
-        assert_eq!(geo.stats.source_groups, 2);
-        assert_eq!(geo.stats.sources, 1, "two readings of one title are one video");
-        // The second fragment's frames inherit too — that only works because they share a source.
-        assert_eq!(geo.images.len(), 7);
-        assert_eq!(
-            geo.coverage.get("Japan"),
-            Some(&1),
-            "one video must count once however many ways its title was read"
-        );
-    }
-
-    #[test]
     fn fiction_titles_are_detected_from_the_group_title() {
-        let r = resolver();
+        let r = Resolver::new(&Gazetteer::default());
         assert!(r.is_fiction_title("Exploring Empty BF4 Maps"));
         assert!(r.is_fiction_title("Exploring Halo 3 Maps"));
         assert!(!r.is_fiction_title("Driving across the Pyrenees - YouTube"));
-    }
-
-    #[test]
-    fn extracts_the_location_line() {
-        assert_eq!(
-            extract_location_line("Some prose.\nLocation: Jeju, South Korea"),
-            Some("Jeju, South Korea".to_string())
-        );
-        assert_eq!(extract_location_line("No marker here"), None);
-    }
-
-    #[test]
-    fn propagation_fills_unsampled_frames_and_skips_fiction() {
-        let members: Vec<String> = (0..5).map(|i| format!("h{i}")).collect();
-        let fiction: Vec<String> = (0..3).map(|i| format!("f{i}")).collect();
-        let descriptions = vec![
-            DescribedImage { hash: "h0".into(), description: "Location: Kyoto, Japan".into() },
-            DescribedImage { hash: "f0".into(), description: "Location: China".into() },
-        ];
-        let groups = vec![
-            SourceGroup { title: "Walking in Kyoto - YouTube", member_hashes: &members },
-            SourceGroup { title: "Exploring Empty BF4 Maps", member_hashes: &fiction },
-        ];
-        let mut gazetteer = Gazetteer::default();
-        let geo = derive(&descriptions, &groups, &mut gazetteer, None, "now".into());
-
-        // All five frames of the real video are tagged from one described frame.
-        assert_eq!(geo.images.len(), 5);
-        assert!(geo.images.values().all(|r| r.countries == vec!["Japan".to_string()]));
-        assert_eq!(geo.images["h0"].source, "own");
-        assert_eq!(geo.images["h1"].source, "group");
-        // The game video contributes nothing despite resolving to a real country.
-        assert!(!geo.images.contains_key("f0"));
-        assert_eq!(geo.stats.fiction_groups_skipped, 1);
-        // One video is one source however many frames it has.
-        assert_eq!(geo.coverage.get("Japan"), Some(&1));
     }
 
     #[test]
@@ -2630,45 +2294,16 @@ mod tests {
         let mut images = BTreeMap::new();
         for video in 0..20 {
             for frame in 0..3 {
-                images.insert(
-                    format!("rich{video}_{frame}"),
-                    GeoRecord {
-                        countries: vec!["Japan".into()],
-                        raw: "Japan".into(),
-                        source: "group".into(),
-                        via: None,
-                        source_group: Some(video),
-                        confidence: "high".into(),
-                    },
-                );
+                images.insert(format!("rich{video}_{frame}"), record("Japan", video));
             }
         }
         // 2 videos, 30 frames each -> the Canada shape.
         for video in 100..102 {
             for frame in 0..30 {
-                images.insert(
-                    format!("thin{video}_{frame}"),
-                    GeoRecord {
-                        countries: vec!["Canada".into()],
-                        raw: "Canada".into(),
-                        source: "group".into(),
-                        via: None,
-                        source_group: Some(video),
-                        confidence: "high".into(),
-                    },
-                );
+                images.insert(format!("thin{video}_{frame}"), record("Canada", video));
             }
         }
-        let geo = GeoFile {
-            version: 1,
-            generated_at: "now".into(),
-            gazetteer_fingerprint: "0".into(),
-            stats: GeoStats::default(),
-            unresolved: BTreeMap::new(),
-            coverage: source_counts(&images),
-            previous_coverage: BTreeMap::new(),
-            images,
-        };
+        let geo = file_of(images);
         let built = build_sets(&geo, 16, &BTreeMap::new(), &BTreeMap::new(), &[], "now".into());
 
         let japan = built.sets.iter().find(|s| s.country == "Japan").unwrap();
@@ -2704,30 +2339,7 @@ mod tests {
 
     #[test]
     fn scene_kinds_filter_set_membership_but_only_once_classified() {
-        let mut images = BTreeMap::new();
-        for video in 0..20 {
-            images.insert(
-                format!("h{video}"),
-                GeoRecord {
-                    countries: vec!["Japan".into()],
-                    raw: "Japan".into(),
-                    source: "group".into(),
-                    via: None,
-                    source_group: Some(video),
-                    confidence: "high".into(),
-                },
-            );
-        }
-        let geo = GeoFile {
-            version: 1,
-            generated_at: "now".into(),
-            gazetteer_fingerprint: "0".into(),
-            stats: GeoStats::default(),
-            unresolved: BTreeMap::new(),
-            coverage: source_counts(&images),
-            previous_coverage: BTreeMap::new(),
-            images,
-        };
+        let geo = file_of((0..20).map(|video| (format!("h{video}"), record("Japan", video))).collect());
         let allowed = vec!["outdoor".to_string()];
 
         // Nothing classified yet: the filter must not empty the set — an optional pass that has

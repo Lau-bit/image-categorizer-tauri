@@ -22,15 +22,16 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::redact;
 use crate::text_index::{self, QueryOptions, TextIndex};
 use crate::{
-    apply_idle_ttl, build_text_index_for, commit_extraction_results, indexed_categories,
-    load_library_config, now_iso, pending_text_extraction, save_library_config, scan_and_reconcile,
-    text_dir_path, text_index_staleness, vision_api_key, vision_endpoint, vision_model, topics,
-    find_images, records, search, search_sources, vision, AppSettings, SidecarLock,
+    apply_idle_ttl, build_text_index_for, check_readable, commit_extraction_results, history, indexed_categories, kpop,
+    learn_from_hand_sorting, load_library_config, now_iso, pending_text_extraction, plural, read_app_settings,
+    save_library_config, scan_and_reconcile, text_coverage, text_dir_path, TextCoverage, text_index_staleness, vision_api_key, vision_endpoint,
+    vision_model, topics, find_images, records, search, search_sources, vision, AppSettings, LibraryConfig, SidecarLock,
 };
 
 const USAGE: &str = r#"icat — find images in the Image Categorizer library, and read what is on them
@@ -110,8 +111,9 @@ TOPICS OPTIONS
 CATEGORIZE OPTIONS
   --to <category>     required; must already exist, so a typo cannot fork the taxonomy
   --hash <h>          repeatable, or comma-separated
-  --query <q>         categorize everything the query matches — ALL of it, not a page.
-                      Pass -k <n> to cap it deliberately.
+  --query <q>         categorize everything the query matches — ALL of it, not a page, exact
+                      duplicates included. Several words go in quotes. Pass -k <n> to cap it
+                      deliberately.
   --from / --until    bound the query by time. The upper bound is `--until` here,
                       because `--to` already names the category.
 
@@ -128,7 +130,7 @@ EXAMPLES
   icat topics --vocabulary
   icat history                              versions, runs and what they take in space
   icat history a3f9c2b1d4e5f607             everything one image has been labelled
-  icat history --back 2026-12-23T03:00Z     what going back would change; --apply does it
+  icat history --back 2026-12-23T03:00Z     what going back would change (time in UTC); --apply does it
   icat history --newest                     let the rules decide again after going back
   icat sort -k 100                          title, type, topic, place and people from the stored text
   icat sort --status                        what sorting has come to so far; --use puts it in force
@@ -153,7 +155,8 @@ pub fn run() -> i32 {
         return 0;
     }
 
-    let args = match Args::parse(&argv) {
+    end_quietly_when_nobody_reads();
+    let args = match Args::parse(&argv).and_then(|args| args.check().map(|()| args)) {
         Ok(args) => args,
         Err(error) => {
             eprintln!("icat: {error}");
@@ -191,6 +194,17 @@ pub fn run() -> i32 {
     }
 }
 
+/// `icat … | head` closes the pipe while there is more to print, and `println!` panics on that.
+fn end_quietly_when_nobody_reads() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if panic.payload().downcast_ref::<String>().is_some_and(|message| message.starts_with("failed printing to stdout")) {
+            std::process::exit(0);
+        }
+        usual(panic);
+    }));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Argument parsing
 // ---------------------------------------------------------------------------------------------
@@ -199,10 +213,66 @@ pub fn run() -> i32 {
 /// swallows the next token unless that token starts with `--`" — cannot tell a switch from a value
 /// flag when a bare word follows, and silently eats it: `icat search --full tauri webview2` searched
 /// for `webview2` alone and dropped `tauri` without a word, returning a confident wrong answer.
-/// Anything not named here keeps the old heuristic, so an unknown flag still behaves sensibly.
+/// Any other flag takes a value and is an error without one.
 const SWITCHES: &[&str] = &[
     "json", "raw", "no-build", "all", "dupes", "full", "force", "group", "hashes", "vocabulary",
     "all-categories", "help", "apply", "allow-milder", "newest", "status", "use", "undo", "try", "list", "private",
+];
+
+/// Flags every command takes.
+const COMMON: &[&str] = &["root", "json", "raw", "no-build", "private"];
+
+/// What may stand after a command besides flags.
+#[derive(Clone, Copy, PartialEq)]
+enum Words {
+    Nothing,
+    OneImage,
+    Query,
+}
+
+/// The flags a command reads, apart from [`COMMON`], and what else it takes. Anything not listed here is an
+/// error: an ignored `--dry-run` files images for real, and an ignored `--form 7d` does it to the whole library.
+fn accepts(command: &str) -> Option<(&'static [&'static str], Words)> {
+    Some(match command {
+        "status" | "index" | "faces" | "blank" => (&[], Words::Nothing),
+        "find" => (&["rating", "category", "folder", "from", "to", "limit", "budget", "full"], Words::Query),
+        "image" => (&[], Words::OneImage),
+        "search" | "timeline" => (
+            &["from", "to", "budget", "limit", "snippet", "bucket", "folder", "category", "min-chars", "all", "dupes", "full", "hashes"],
+            if command == "search" { Words::Query } else { Words::Nothing },
+        ),
+        "show" => (&["group"], Words::OneImage),
+        "categorize" => {
+            (&["to", "hash", "query", "from", "until", "limit", "folder", "category", "min-chars", "all", "dupes"], Words::Nothing)
+        }
+        "extract" => (&["force", "limit", "all-categories"], Words::Nothing),
+        "topics" => (&["bucket", "from", "to", "force", "limit", "vocabulary"], Words::Nothing),
+        "folders" => (&["add", "exclude", "include"], Words::Nothing),
+        "history" => (&["back", "newest", "apply", "allow-milder"], Words::OneImage),
+        "sort" => (&["use", "merge", "status", "limit", "begin-with"], Words::Nothing),
+        "types" => (&["rename", "merge", "add", "undo", "covers", "from", "topic", "try"], Words::Nothing),
+        "private" => (&["list"], Words::Nothing),
+        _ => return None,
+    })
+}
+
+/// Flags that add up when given more than once. Of any other, all but the last would be dropped without a word.
+const REPEATABLE: &[&str] = &["rating", "category", "folder", "hash"];
+
+/// Flags that only mean something beside another one: `(command, flags, any of these)`.
+const ONLY_WITH: &[(&str, &[&str], &[&str])] = &[
+    ("categorize", &["from", "until", "limit", "folder", "category", "min-chars", "all"], &["query"]),
+    ("history", &["apply", "allow-milder"], &["back"]),
+    ("types", &["try", "from", "topic"], &["add"]),
+    ("types", &["covers"], &["add", "rename"]),
+];
+
+/// Flags that each say what to do. Of two, one would be dropped without a word.
+const ONE_OF: &[(&str, &[&str])] = &[
+    ("folders", &["add", "exclude", "include"]),
+    ("history", &["back", "newest"]),
+    ("sort", &["use", "merge", "status"]),
+    ("types", &["rename", "merge", "add", "undo"]),
 ];
 
 struct Args {
@@ -221,30 +291,39 @@ impl Args {
         let mut index = 1usize;
         while index < argv.len() {
             let token = &argv[index];
+            if token == "--" {
+                // Everything after it is words, whatever it looks like.
+                args.positional.extend(argv[index + 1..].iter().cloned());
+                break;
+            }
             if let Some(rest) = token.strip_prefix("--") {
                 let (name, inline) = match rest.split_once('=') {
                     Some((name, value)) => (name.to_string(), Some(value.to_string())),
                     None => (rest.to_string(), None),
                 };
-                let value = match inline {
-                    // `--json=false` is still honoured for anything that reads the value back.
-                    Some(value) => value,
+                let value = match (inline, SWITCHES.contains(&name.as_str())) {
+                    (Some(value), true) => match value.to_lowercase().as_str() {
+                        "true" | "yes" | "on" | "1" => "true".to_string(),
+                        "false" | "no" | "off" | "0" => "false".to_string(),
+                        _ => return Err(format!("--{name} is a switch: true or false, not `{value}`")),
+                    },
+                    (Some(value), false) => value,
                     // A known switch never consumes what follows it, so a query word after one
                     // stays part of the query.
-                    None if SWITCHES.contains(&name.as_str()) => "true".to_string(),
-                    None => {
-                        // Anything else takes the next token as its value unless that token is
-                        // itself a flag.
-                        match argv.get(index + 1) {
-                            Some(next) if !next.starts_with("--") && !is_short_flag(next) => {
-                                index += 1;
-                                next.clone()
-                            }
-                            _ => "true".to_string(),
+                    (None, true) => "true".to_string(),
+                    // An unknown flag is `check`'s to name; its value does not matter.
+                    (None, false) if !args.takes(&name) => String::new(),
+                    (None, false) => match argv.get(index + 1) {
+                        Some(next) if !next.starts_with("--") && !is_short_flag(next) => {
+                            index += 1;
+                            next.clone()
                         }
-                    }
+                        _ => return Err(format!("--{name} needs a value")),
+                    },
                 };
                 args.flags.entry(name).or_default().push(value);
+            } else if let Some(value) = token.strip_prefix("-k").map(|rest| rest.trim_start_matches('=')).filter(|value| is_number(value)) {
+                args.flags.entry("limit".to_string()).or_default().push(value.to_string());
             } else if token == "-k" {
                 let value = argv
                     .get(index + 1)
@@ -259,6 +338,65 @@ impl Args {
         Ok(args)
     }
 
+    /// Whether the command reads this flag. An unknown command is named by `run`.
+    fn takes(&self, name: &str) -> bool {
+        COMMON.contains(&name) || accepts(&self.command).is_none_or(|(flags, _)| flags.contains(&name))
+    }
+
+    /// Refuses what the command would otherwise ignore.
+    fn check(&self) -> Result<(), String> {
+        let command = self.command.as_str();
+        let Some((flags, words)) = accepts(command) else { return Ok(()) };
+        let mut unknown: Vec<&String> = self.flags.keys().filter(|name| !self.takes(name)).collect();
+        unknown.sort();
+        if let Some(name) = unknown.first() {
+            let known: Vec<String> = flags.iter().chain(COMMON).map(|name| if *name == "limit" { "-k".to_string() } else { format!("--{name}") }).collect();
+            return Err(format!("`icat {command}` has no --{name}. It takes {}.", known.join(", ")));
+        }
+        let mut twice: Vec<&String> = self
+            .flags
+            .iter()
+            .filter(|(name, values)| values.len() > 1 && !REPEATABLE.contains(&name.as_str()) && !SWITCHES.contains(&name.as_str()))
+            .map(|(name, _)| name)
+            .collect();
+        twice.sort();
+        if let Some(name) = twice.first() {
+            return Err(format!("--{name} was given more than once, and only one can count."));
+        }
+        for (_, some, with) in ONLY_WITH.iter().filter(|(of, ..)| *of == command) {
+            if let Some(name) = some.iter().find(|name| self.flags.contains_key(**name) && !with.iter().any(|with| self.flags.contains_key(*with))) {
+                return Err(format!("--{name} only goes with --{}.", with.join(" or --")));
+            }
+        }
+        for (_, actions) in ONE_OF.iter().filter(|(of, _)| *of == command) {
+            let given: Vec<String> = actions.iter().filter(|name| self.flags.contains_key(**name)).map(|name| format!("--{name}")).collect();
+            if given.len() > 1 {
+                return Err(format!("One at a time, please: {}.", given.join(" or ")));
+            }
+        }
+        if words == Words::Query {
+            return Ok(());
+        }
+        if let Some(option) = self.positional.iter().find(|word| word.starts_with('-')) {
+            return Err(format!("`icat {command}` has no option `{option}`."));
+        }
+        let going_back = command == "history" && ["back", "newest"].iter().any(|name| self.flags.contains_key(*name));
+        match (words, self.positional.as_slice()) {
+            (_, []) => Ok(()),
+            (_, [word, ..]) if going_back => {
+                Err(format!("Going back is for the whole library, not for one image (`{word}`)."))
+            }
+            (Words::OneImage, [_]) => Ok(()),
+            (Words::OneImage, several) => {
+                Err(format!("`icat {command}` takes one hash or path, not {}. Put a path with spaces in quotes.", several.len()))
+            }
+            (_, [word, ..]) if flags.contains(&word.as_str()) => Err(format!("Did you mean `icat {command} --{word}`?")),
+            (_, [word, ..]) => {
+                Err(format!("`icat {command}` does not know what to do with `{word}`. A value of several words goes in quotes."))
+            }
+        }
+    }
+
     fn flag(&self, name: &str) -> Option<&str> {
         self.flags.get(name).and_then(|values| values.last()).map(String::as_str)
     }
@@ -268,7 +406,7 @@ impl Args {
     }
 
     fn is_set(&self, name: &str) -> bool {
-        self.flags.contains_key(name)
+        self.flag(name).is_some_and(|value| value != "false")
     }
 
     fn number(&self, name: &str, default: usize) -> Result<usize, String> {
@@ -293,6 +431,10 @@ fn is_short_flag(token: &str) -> bool {
     token == "-k"
 }
 
+fn is_number(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Root and settings
 // ---------------------------------------------------------------------------------------------
@@ -310,28 +452,61 @@ fn app_settings_path() -> Option<PathBuf> {
 }
 
 fn resolve_root(args: &Args) -> Result<PathBuf, String> {
-    let candidate = args
-        .flag("root")
-        .map(str::to_string)
-        .or_else(|| std::env::var("ICAT_ROOT").ok())
-        .or_else(|| {
-            let path = app_settings_path()?;
-            let settings: AppSettings = fs::read_to_string(path)
-                .ok()
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .unwrap_or_default();
-            settings.last_root
-        })
-        .ok_or_else(|| {
+    let named = args.flag("root").map(str::to_string).or_else(|| std::env::var("ICAT_ROOT").ok());
+    let candidate = match named {
+        Some(root) => root,
+        None => load_cli_settings()?.last_root.ok_or_else(|| {
             "no library root. Pass --root <path>, set ICAT_ROOT, or open a root in the app once."
                 .to_string()
-        })?;
+        })?,
+    };
 
-    let path = PathBuf::from(&candidate);
+    // Windows' text recognition takes no path with a forward slash in it, and says it is "too long".
+    let path = PathBuf::from(candidate.replace('/', "\\"));
     if !path.is_dir() {
         return Err(format!("library root does not exist: {candidate}"));
     }
     Ok(path)
+}
+
+/// The library, or why it cannot be read. An unreadable one must not pass for an empty one: "0 matched" would be
+/// a lie, and the search index would be emptied to match.
+fn library(root: &Path) -> Result<LibraryConfig, String> {
+    let config = load_library_config(root);
+    check_readable(root, &config)?;
+    Ok(config)
+}
+
+/// The image `target` names by its path: the path in the library, the end of one, or an absolute one. A file name
+/// that stands in several folders is an error that lists them, not whichever comes first.
+fn named_by_path<'a, T: Copy>(images: impl Iterator<Item = (T, &'a str)>, target: &str) -> Result<T, String> {
+    let needle = target.replace('\\', "/").to_lowercase();
+    let mut inside: Option<(T, usize)> = None;
+    let mut ending: Vec<(T, &str)> = Vec::new();
+    for (image, path) in images {
+        let lower = path.replace('\\', "/").to_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if lower == needle {
+            return Ok(image);
+        }
+        if lower.ends_with(&format!("/{needle}")) {
+            ending.push((image, path));
+        } else if needle.ends_with(&format!("/{lower}")) && inside.is_none_or(|(_, longest)| lower.len() > longest) {
+            inside = Some((image, lower.len()));
+        }
+    }
+    match (inside, ending.as_mut_slice()) {
+        (Some((image, _)), _) => Ok(image),
+        (None, []) => Err(format!("no image matches `{target}`")),
+        (None, [(image, _)]) => Ok(*image),
+        (None, several) => {
+            several.sort_by_key(|(_, path)| *path);
+            let paths: Vec<&str> = several.iter().take(5).map(|(_, path)| *path).collect();
+            Err(format!("`{target}` is the name of {} images. Give the path or the hash: {}", several.len(), paths.join(", ")))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -341,7 +516,6 @@ fn resolve_root(args: &Args) -> Result<PathBuf, String> {
 /// Loads the index, building it when it is missing or stale. Building is allowed without asking —
 /// it is derived from files already on disk. Running OCR is not, and never happens here.
 fn load_or_build(root: &Path, args: &Args) -> Result<TextIndex, String> {
-    let config = load_library_config(root);
     let existing = text_index::load(root);
 
     let reason = match &existing {
@@ -364,7 +538,7 @@ fn load_or_build(root: &Path, args: &Args) -> Result<TextIndex, String> {
     }
 
     eprintln!("icat: building index ({reason})…");
-    let index = build_text_index_for(root, &config);
+    let index = build_text_index_for(root)?;
     text_index::save(root, &index)?;
     eprintln!(
         "icat: indexed {} documents, {} terms, {} ms",
@@ -412,45 +586,91 @@ fn parse_when(value: &str, end_of_day: bool) -> Result<i64, String> {
     }
 
     // Relative windows: `7d`, `36h`, `90m` all mean "that long ago".
-    if let Some(rest) = value.strip_suffix(|c| c == 'd' || c == 'h' || c == 'm') {
-        if let Ok(count) = rest.parse::<i64>() {
-            let unit = value.chars().last().unwrap_or('d');
-            let seconds = match unit {
-                'd' => 86_400,
-                'h' => 3_600,
+    if let Some(rest) = value.strip_suffix(['d', 'h', 'm']) {
+        if let Ok(count) = rest.parse::<u32>() {
+            let seconds = match value.chars().last() {
+                Some('d') => 86_400,
+                Some('h') => 3_600,
                 _ => 60,
             };
-            return Ok(now - count * seconds);
+            return Ok(now - i64::from(count) * seconds);
         }
     }
 
-    let (date_part, time_part) = match value.split_once(['T', ' ']) {
+    let (date, time) = date_and_time(value).ok_or_else(|| {
+        format!(
+            "cannot read `{value}` as a time. Use 2026-08-03, 2026-08-03T14:00 (local time, no Z), 7d, today or \
+             yesterday."
+        )
+    })?;
+    Ok(match time {
+        Some(time) => date + time.seconds,
+        None if end_of_day => date + 86_399,
+        None => date,
+    })
+}
+
+/// A time of day as typed.
+struct Clock {
+    seconds: i64,
+    /// `HH:MM`, or `HH:MM:SS` with its fraction when it was given one.
+    text: String,
+}
+
+/// `2026-08-03`, with or without `T14:00` or ` 14:00:30.5` after it: the day's first second and the time. `None`
+/// for anything else, a 31st of February and a 14:60 included.
+fn date_and_time(value: &str) -> Option<(i64, Option<Clock>)> {
+    let (date, time) = match value.split_once(['T', ' ']) {
         Some((date, time)) => (date, Some(time)),
         None => (value, None),
     };
-    let fields: Vec<&str> = date_part.split('-').collect();
-    if fields.len() != 3 {
-        return Err(format!(
-            "cannot read `{value}` as a time. Use 2026-08-03, 2026-08-03T14:00, 7d, today or yesterday."
-        ));
+    let [year, month, day] = date.split('-').collect::<Vec<_>>()[..] else { return None };
+    if ![year, month, day].into_iter().all(is_number) || year.len() != 4 {
+        return None;
     }
-    let year: i64 = fields[0].parse().map_err(|_| format!("bad year in `{value}`"))?;
-    let month: u32 = fields[1].parse().map_err(|_| format!("bad month in `{value}`"))?;
-    let day: u32 = fields[2].parse().map_err(|_| format!("bad day in `{value}`"))?;
+    let (year, month, day) = (year.parse().ok()?, month.parse().ok()?, day.parse().ok()?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let date = text_index::civil_to_secs(year, month, day, 0, 0, 0);
+    // A day the month does not have comes back as one of the next.
+    if text_index::format_date(date) != format!("{year:04}-{month:02}-{day:02}") {
+        return None;
+    }
+    time.map_or(Some((date, None)), |time| Some((date, Some(clock(time)?))))
+}
 
-    let (hour, minute, second) = match time_part {
-        Some(time) => {
-            let parts: Vec<&str> = time.split(':').collect();
-            let hour: u32 = parts.first().unwrap_or(&"0").parse().unwrap_or(0);
-            let minute: u32 = parts.get(1).map(|v| v.parse().unwrap_or(0)).unwrap_or(0);
-            let second: u32 = parts.get(2).map(|v| v.parse().unwrap_or(0)).unwrap_or(0);
-            (hour, minute, second)
-        }
-        None if end_of_day => (23, 59, 59),
-        None => (0, 0, 0),
+fn clock(time: &str) -> Option<Clock> {
+    let (whole, fraction) = match time.split_once('.') {
+        Some((whole, fraction)) if is_number(fraction) => (whole, format!(".{fraction}")),
+        Some(_) => return None,
+        None => (time, String::new()),
     };
+    let parts: Vec<&str> = whole.split(':').collect();
+    if parts.len() > 3 || !parts.iter().all(|part| is_number(part) && part.len() <= 2) || (parts.len() < 3 && !fraction.is_empty()) {
+        return None;
+    }
+    let part = |at: usize| parts.get(at).map_or(Some(0), |part| part.parse::<i64>().ok());
+    let (hour, minute, second) = (part(0)?, part(1)?, part(2)?);
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let mut text = format!("{hour:02}:{minute:02}");
+    if parts.len() == 3 {
+        text.push_str(&format!(":{second:02}{fraction}"));
+    }
+    Some(Clock { seconds: hour * 3600 + minute * 60 + second, text })
+}
 
-    Ok(text_index::civil_to_secs(year, month, day, hour, minute, second))
+/// `--back`'s moment, in the form the history is written in: UTC, and compared letter by letter. A time given to
+/// the minute takes that whole minute in; a bare date is the start of it.
+fn utc_moment(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    let (date, time) = date_and_time(value.strip_suffix('Z').unwrap_or(value)).ok_or_else(|| {
+        format!("cannot read `{value}` as a moment to go back to. Use 2026-12-23 or 2026-12-23T03:00Z, in UTC, as `icat history` lists them.")
+    })?;
+    let date = text_index::format_date(date);
+    Ok(time.map_or(date.clone(), |time| format!("{date}T{}Z", time.text)))
 }
 
 fn query_options(args: &Args, query: String) -> Result<QueryOptions, String> {
@@ -501,6 +721,16 @@ fn words(list: &[String], raw: bool) -> Vec<String> {
     }
 }
 
+/// The keywords of one image whose cleaned text is at hand. A short password looks like a word, and only the text
+/// says what it was.
+fn keywords(terms: &[String], clean_text: &str, raw: bool) -> Vec<String> {
+    if raw {
+        terms.to_vec()
+    } else {
+        redact::plain_words_in(terms, clean_text)
+    }
+}
+
 fn maybe_redact(text: &str, raw: bool) -> String {
     if raw {
         text.to_string()
@@ -515,22 +745,12 @@ fn maybe_redact(text: &str, raw: bool) -> String {
 
 fn cmd_status(args: &Args) -> Result<(), String> {
     let root = resolve_root(args)?;
-    let config = load_library_config(&root);
+    let config = library(&root)?;
     let categories = indexed_categories(&config);
 
     // Coverage is counted off the records, which is exact and needs no scan.
-    let mut in_scope = 0usize;
-    let mut extracted = 0usize;
-    for record in config.images.values() {
-        let category = record.category.clone().unwrap_or_default();
-        if !categories.contains(&category) {
-            continue;
-        }
-        in_scope += 1;
-        if record.ocr_text_chars.is_some() {
-            extracted += 1;
-        }
-    }
+    let TextCoverage { in_scope, extracted, reachable_pending, .. } = text_coverage(&root, &config);
+    let pending = in_scope.saturating_sub(extracted);
 
     let index = text_index::load(&root);
     let stale = index.as_ref().and_then(|index| text_index_staleness(&root, index));
@@ -541,7 +761,8 @@ fn cmd_status(args: &Args) -> Result<(), String> {
             "categories": categories,
             "inScope": in_scope,
             "extracted": extracted,
-            "pendingExtraction": in_scope.saturating_sub(extracted),
+            "pendingExtraction": pending,
+            "pendingLeftOutOfAnalysis": pending - reachable_pending,
             "index": index.as_ref().map(|index| serde_json::json!({
                 "builtAt": index.built_at,
                 "docs": index.report.docs,
@@ -591,25 +812,31 @@ fn cmd_status(args: &Args) -> Result<(), String> {
         }
         None => println!("Index     none yet — any query builds one"),
     }
-    let pending = in_scope.saturating_sub(extracted);
-    println!(
-        "Coverage  {extracted}/{in_scope} extracted{}",
-        if pending == 0 {
-            String::new()
-        } else {
-            format!(" · {pending} pending — `icat extract` when you want them")
-        }
-    );
+    println!("Coverage  {extracted}/{in_scope} extracted{}", pending_text(pending, reachable_pending));
     if !config.text_index_excluded_folders.is_empty() {
         println!("Excluded  {}", config.text_index_excluded_folders.join(", "));
     }
     Ok(())
 }
 
+/// What is not read yet, and how much of it `icat extract` would do. hermes-tools reads the number before "pending":
+/// how many images a text search cannot see.
+fn pending_text(pending: usize, reachable: usize) -> String {
+    match (pending, pending - reachable) {
+        (0, _) => String::new(),
+        (_, 0) => format!(" · {pending} pending — `icat extract` when you want them"),
+        (_, left_out) if left_out == pending => {
+            format!(" · {pending} pending, all in folders or categories left out of analysis, which `icat extract` skips")
+        }
+        (_, left_out) => format!(
+            " · {pending} pending — `icat extract` does {reachable}; {left_out} are in folders or categories left out of analysis"
+        ),
+    }
+}
+
 fn cmd_index(args: &Args) -> Result<(), String> {
     let root = resolve_root(args)?;
-    let config = load_library_config(&root);
-    let index = build_text_index_for(&root, &config);
+    let index = build_text_index_for(&root)?;
     text_index::save(&root, &index)?;
 
     if args.json() {
@@ -646,8 +873,9 @@ fn cmd_index(args: &Args) -> Result<(), String> {
 }
 
 /// Brings the image search index up to date, saying so when it takes a while. Unlike OCR or the model
-/// this only reads files already on disk, so it never needs asking for.
-fn ensure_search_index(root: &Path, config: &crate::LibraryConfig, args: &Args) -> Result<(), String> {
+/// this only reads files already on disk, so it never needs asking for. `as_of` is [`search::stamp`] from before
+/// `config` was loaded.
+fn ensure_search_index(root: &Path, as_of: &str, config: &LibraryConfig, args: &Args) -> Result<(), String> {
     if search::is_current(root) {
         return Ok(());
     }
@@ -655,7 +883,7 @@ fn ensure_search_index(root: &Path, config: &crate::LibraryConfig, args: &Args) 
         return Err("the search index is missing or out of date, and --no-build was given".to_string());
     }
     let mut said = false;
-    search::sync(root, &search_sources(config), |done, total| {
+    search::sync(root, as_of, &search_sources(config), |done, total| {
         if total > 2000 && (!said || done == total) {
             said = true;
             eprintln!("indexing images: {done} of {total}");
@@ -716,6 +944,11 @@ fn withhold(entry: &mut serde_json::Value, reason: &str) {
             entry[key] = serde_json::json!([]);
         }
     }
+    for key in ["app", "location", "visible"] {
+        if entry.get(key).is_some() {
+            entry[key] = serde_json::Value::Null;
+        }
+    }
     entry["private"] = serde_json::json!(reason);
 }
 
@@ -749,8 +982,9 @@ fn cmd_find(args: &Args) -> Result<(), String> {
         return Err("find needs something to look for. `icat find \"beach sunset\"`".to_string());
     }
     let root = resolve_root(args)?;
-    let config = load_library_config(&root);
-    ensure_search_index(&root, &config, args)?;
+    let as_of = search::stamp(&root);
+    let config = library(&root)?;
+    ensure_search_index(&root, &as_of, &config, args)?;
 
     let limit = match args.number("limit", 20)? {
         0 => usize::MAX,
@@ -812,7 +1046,8 @@ fn cmd_find(args: &Args) -> Result<(), String> {
         } else {
             let mut whole = fs::read_to_string(text_index::text_file_path(&text_dir_path(&root), &hit.hash)).unwrap_or_default();
             if let Some(record) = known.get(&hit.hash) {
-                whole = format!("{}\n{}\n{}\n{}\n{whole}\n{}", record.title, record.app_or_site, record.location, record.description, record.tags.join(" "));
+                // The tags as the search index has them, or every word before a comma is one the whole does not hold.
+                whole = format!("{}\n{}\n{}\n{}\n{whole}\n{}", record.title, record.app_or_site, record.location, record.description, record.tags.join(", "));
             } else {
                 whole.push_str(&fs::read_to_string(descriptions.join(format!("{}.txt", hit.hash))).unwrap_or_default());
             }
@@ -878,18 +1113,11 @@ fn cmd_find(args: &Args) -> Result<(), String> {
 fn cmd_image(args: &Args) -> Result<(), String> {
     let target = args.positional.first().ok_or_else(|| "image needs a hash or a path".to_string())?;
     let root = resolve_root(args)?;
-    let config = load_library_config(&root);
-    let needle = target.replace('\\', "/").to_lowercase();
-    let (hash, image) = config
-        .images
-        .get_key_value(target.as_str())
-        .or_else(|| {
-            config.images.iter().find(|(_, image)| {
-                let path = image.last_known_path.to_lowercase();
-                !path.is_empty() && (path == needle || path.ends_with(&format!("/{needle}")) || needle.ends_with(&format!("/{path}")))
-            })
-        })
-        .ok_or_else(|| format!("no image matches `{target}`"))?;
+    let config = library(&root)?;
+    let (hash, image) = match config.images.get_key_value(target.as_str()) {
+        Some(found) => found,
+        None => named_by_path(config.images.iter().map(|(hash, image)| ((hash, image), image.last_known_path.as_str())), target)?,
+    };
     let raw = args.raw();
     let record = records::by_hash(&root, [hash.as_str()]).remove(hash);
     let rating = records::shared(&root).get(hash).map(|rated| rated.rating);
@@ -973,19 +1201,20 @@ fn cmd_search(args: &Args) -> Result<(), String> {
 
     let mut used = 0usize;
     let mut shown = 0usize;
-    let mut rendered: Vec<(usize, String)> = Vec::new();
+    let mut rendered: Vec<(usize, String, Vec<String>)> = Vec::new();
 
     for (position, hit) in outcome.hits.iter().enumerate() {
         let text = fs::read_to_string(text_index::text_file_path(&texts, &hit.hash)).unwrap_or_default();
         // The whole is cleaned before it is cut: an excerpt can lose the "password:" that a rule goes by.
         let text = privacy.clean(&hit.hash, maybe_redact(&text, raw));
+        let keywords = keywords(&hit.terms, &text, raw);
         let body = if full { text } else { text_index::snippet(&text, &collect_terms(&options.query), snippet_width) };
         if budget > 0 && used + body.chars().count() > budget && shown > 0 {
             break;
         }
         used += body.chars().count();
         shown += 1;
-        rendered.push((position, body));
+        rendered.push((position, body, keywords));
     }
 
     let dropped = outcome.hits.len() - shown;
@@ -993,7 +1222,7 @@ fn cmd_search(args: &Args) -> Result<(), String> {
     if args.json() {
         let hits: Vec<serde_json::Value> = rendered
             .iter()
-            .map(|(position, body)| {
+            .map(|(position, body, keywords)| {
                 let hit = &outcome.hits[*position];
                 serde_json::json!({
                     "hash": hit.hash,
@@ -1002,7 +1231,7 @@ fn cmd_search(args: &Args) -> Result<(), String> {
                     "score": hit.score,
                     "chars": hit.chars,
                     "rank": rank_name(hit.rank),
-                    "keywords": words(&hit.terms, raw),
+                    "keywords": keywords,
                     "exactDupes": hit.exact_dupes,
                     "nearDupes": hit.near_dupes,
                     "text": body,
@@ -1056,7 +1285,7 @@ fn cmd_search(args: &Args) -> Result<(), String> {
     }
     println!();
 
-    for (position, body) in rendered {
+    for (position, body, keywords) in rendered {
         let hit = &outcome.hits[position];
         let mut badges = Vec::new();
         if hit.rank == text_index::RANK_NEAR_DUPE {
@@ -1081,8 +1310,8 @@ fn cmd_search(args: &Args) -> Result<(), String> {
             }
         );
         println!("     {}", hit.path);
-        if !hit.terms.is_empty() {
-            println!("     kw: {}", words(&hit.terms, raw).join(", "));
+        if !keywords.is_empty() {
+            println!("     kw: {}", keywords.join(", "));
         }
         println!("     {body}");
         println!();
@@ -1194,10 +1423,14 @@ fn cmd_timeline(args: &Args) -> Result<(), String> {
 fn cmd_topics(args: &Args) -> Result<(), String> {
     let root = resolve_root(args)?;
     let width = args.number("bucket", text_index::DEFAULT_BUCKET_HOURS as usize)? as u32;
-    let mut file = topics::load(&root);
+    let file = topics::load(&root);
 
     if args.is_set("vocabulary") {
         let (topic_list, notable) = topics::vocabulary(&file, width);
+        let clean = |names: Vec<(String, usize)>| -> Vec<(String, usize)> {
+            names.into_iter().filter_map(|(name, count)| Some((words(&[name], args.raw()).pop()?, count))).collect()
+        };
+        let (topic_list, notable) = (clean(topic_list), clean(notable));
         if args.json() {
             println!(
                 "{}",
@@ -1248,14 +1481,27 @@ fn cmd_topics(args: &Args) -> Result<(), String> {
         pending.truncate(limit);
     }
 
+    // With `--json` the answer is all there is on stdout, and how it is getting on goes beside it.
+    let say = |line: String| if args.json() { eprintln!("{line}") } else { println!("{line}") };
+    let report = |named: usize, failed: usize, left: usize| {
+        if args.json() {
+            let counts = serde_json::json!({ "bucketHours": width, "named": named, "failed": failed, "stillPending": left });
+            println!("{}", serde_json::to_string_pretty(&counts).unwrap_or_default());
+        }
+    };
     if pending.is_empty() {
-        println!("Every bucket at {width}h already has topics.");
+        say(format!("Every bucket at {width}h already has topics."));
+        report(0, 0, 0);
         return Ok(());
+    }
+    if file.unreadable.is_some() {
+        // Refused, and says why — before a model call is spent on an answer that could not be saved.
+        topics::save(&root, &file)?;
     }
 
     // Settings are read the same way the GUI reads them, so the CLI cannot end up talking to a
     // different endpoint or model than the panel does.
-    let settings = load_cli_settings();
+    let settings = load_cli_settings()?;
     let endpoint = vision_endpoint(&settings);
     let model = vision_model(&settings);
     let api_key = vision_api_key(&settings);
@@ -1264,10 +1510,7 @@ fn cmd_topics(args: &Args) -> Result<(), String> {
     // need an app handle and a live window); a CLI run is short-lived and wants exactly this.
     apply_idle_ttl(&settings);
 
-    println!(
-        "Naming {} of {total_pending} buckets at {width}h with {model}…",
-        pending.len()
-    );
+    say(format!("Naming {} of {total_pending} buckets at {width}h with {model}…", pending.len()));
 
     let agent = vision::build_agent();
     let total = pending.len();
@@ -1294,18 +1537,11 @@ fn cmd_topics(args: &Args) -> Result<(), String> {
 
         match topics::ask(&agent, &endpoint, &model, api_key.as_deref(), &prompt) {
             Ok((topic_list, notable)) => {
-                println!(
-                    "  [{}/{total}] {}  {}",
-                    position + 1,
-                    bucket.id,
-                    topic_list.join(" · ")
-                );
-                topics::record(
-                    &mut file, width, bucket, topic_list, notable, sampled, &model, &now_iso(),
-                );
+                let line = format!("  [{}/{total}] {}  {}", position + 1, bucket.id, words(&topic_list, args.raw()).join(" · "));
                 // Per bucket, not at the end: each one cost a model call, and a run interrupted at
-                // forty should keep forty.
-                topics::save(&root, &file)?;
+                // forty should keep forty. Before the line is printed, which is where a closed pipe ends it.
+                topics::keep(&root, width, bucket, topic_list, notable, sampled, &model, &now_iso())?;
+                say(line);
             }
             Err(error) => {
                 failures += 1;
@@ -1314,24 +1550,27 @@ fn cmd_topics(args: &Args) -> Result<(), String> {
         }
     }
 
-    println!(
+    say(format!(
         "Named {} of {total}{}.",
         total - failures,
         if failures > 0 { format!(", {failures} failed") } else { String::new() }
-    );
+    ));
     if limit > 0 && total_pending > total {
-        println!("{} buckets still pending — run again to continue.", total_pending - total);
+        say(format!("{} buckets still pending — run again to continue.", total_pending - total));
     }
-    Ok(())
+    report(total - failures, failures, total_pending - total + failures);
+    if failures == total { Err("No bucket was named.".to_string()) } else { Ok(()) }
 }
 
 /// The app's settings, read from disk. The GUI gets these through Tauri's app handle; with the
 /// window closed there is no handle, and this is the same file it would have read.
-fn load_cli_settings() -> AppSettings {
-    app_settings_path()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+fn load_cli_settings() -> Result<AppSettings, String> {
+    let Some(path) = app_settings_path() else { return Ok(AppSettings::default()) };
+    let settings = read_app_settings(&path);
+    match &settings.unreadable {
+        Some(error) => Err(format!("the app's settings cannot be read: {} ({error})", path.display())),
+        None => Ok(settings),
+    }
 }
 
 fn cmd_show(args: &Args) -> Result<(), String> {
@@ -1345,17 +1584,8 @@ fn cmd_show(args: &Args) -> Result<(), String> {
 
     let (doc_index, doc) = match index.doc_by_hash(target) {
         Some(found) => found,
-        None => {
-            let needle = target.replace('\\', "/").to_lowercase();
-            index
-                .docs
-                .iter()
-                .enumerate()
-                .find(|(_, doc)| {
-                    doc.path.to_lowercase().ends_with(&needle) || doc.name.to_lowercase() == needle
-                })
-                .ok_or_else(|| format!("no indexed document matches `{target}`"))?
-        }
+        None => named_by_path(index.docs.iter().enumerate().map(|(at, doc)| ((at, doc), doc.path.as_str())), target)
+            .map_err(|error| format!("{error} (among the images with extracted text)"))?,
     };
 
     let raw = args.raw();
@@ -1363,27 +1593,25 @@ fn cmd_show(args: &Args) -> Result<(), String> {
         .map_err(|error| format!("no extracted text for {}: {error}", doc.hash))?;
     let privacy = Privacy::load(&root, args)?;
     let private = privacy.reason(&root, &doc.hash);
-    let body = private.as_deref().map_or_else(|| privacy.clean(&doc.hash, maybe_redact(&text, raw)), withheld);
+    // Whole, before anything is cut out of it: a value on the line under "Password:" is only one beside it.
+    let clean = |hash: &str, text: &str| privacy.clean(hash, maybe_redact(text, raw));
+    let body = private.as_deref().map_or_else(|| clean(&doc.hash, &text), withheld);
+    let keywords = if private.is_some() { Vec::new() } else { keywords(&doc.terms, &body, raw) };
 
     let members = index.group_members(doc_index);
     let mut deltas: Vec<(String, Vec<String>)> = Vec::new();
     if args.is_set("group") {
-        let representative =
-            fs::read_to_string(text_index::text_file_path(&texts, &index.docs[members[0]].hash))
-                .unwrap_or_default();
+        let read = |hash: &str| fs::read_to_string(text_index::text_file_path(&texts, hash)).unwrap_or_default();
+        let first = &index.docs[members[0]].hash;
+        let representative = clean(first, &read(first));
         for member in members.iter().skip(1) {
             let member_doc = &index.docs[*member];
             if privacy.reason(&root, &member_doc.hash).is_some() {
                 continue;
             }
-            let member_text =
-                fs::read_to_string(text_index::text_file_path(&texts, &member_doc.hash)).unwrap_or_default();
-            let novel = text_index::novel_lines(&representative, &member_text);
+            let novel = text_index::novel_lines(&representative, &clean(&member_doc.hash, &read(&member_doc.hash)));
             if !novel.is_empty() {
-                deltas.push((
-                    member_doc.hash.clone(),
-                    novel.into_iter().map(|line| privacy.clean(&member_doc.hash, maybe_redact(&line, raw))).collect(),
-                ));
+                deltas.push((member_doc.hash.clone(), novel));
             }
         }
     }
@@ -1397,7 +1625,7 @@ fn cmd_show(args: &Args) -> Result<(), String> {
             "folder": doc.folder,
             "chars": doc.chars,
             "rank": rank_name(doc.rank),
-            "keywords": words(&doc.terms, raw),
+            "keywords": keywords,
             "groupSize": members.len(),
             "redacted": !raw,
             "text": body,
@@ -1426,8 +1654,8 @@ fn cmd_show(args: &Args) -> Result<(), String> {
             String::new()
         }
     );
-    if !doc.terms.is_empty() {
-        println!("kw: {}", doc.terms.join(", "));
+    if !keywords.is_empty() {
+        println!("kw: {}", keywords.join(", "));
     }
     println!("{}", "-".repeat(72));
     println!("{body}");
@@ -1460,13 +1688,15 @@ fn cmd_categorize(args: &Args) -> Result<(), String> {
         .filter(|value| !value.is_empty())
         .collect();
 
-    let mut matched = 0usize;
+    let (mut matched, mut taken) = (0usize, 0usize);
     if let Some(query) = args.flag("query") {
         let index = load_or_build(&root, args)?;
         let mut options = query_options_for(args, query.to_string(), "until")?;
         options.limit = write_limit(args)?;
-        let outcome = text_index::search(&index, &options, Some(&text_dir_path(&root)));
-        matched = outcome.matched;
+        // A copy left behind in the old category is not "everything the query matches".
+        options.include_dupes = true;
+        let outcome = text_index::search_all(&index, &options, Some(&text_dir_path(&root)));
+        (matched, taken) = (outcome.matched, outcome.hits.len());
         hashes.extend(outcome.hits.iter().map(|hit| hit.hash.clone()));
     }
 
@@ -1479,7 +1709,7 @@ fn cmd_categorize(args: &Args) -> Result<(), String> {
     // Cross-process: the GUI and image-viewer-tauri write this same sidecar. Held across the whole
     // read-modify-write, exactly as `assign_category` does.
     let _lock = SidecarLock::acquire(&root);
-    let mut config = load_library_config(&root);
+    let mut config = library(&root)?;
     if !config.categories.iter().any(|item| item == &category) {
         return Err(format!(
             "category `{category}` does not exist. Create it in the app first — the CLI does not \
@@ -1497,13 +1727,20 @@ fn cmd_categorize(args: &Args) -> Result<(), String> {
                     continue;
                 }
                 record.category = Some(category.clone());
-                record.classified_by = Some("cli".to_string());
+                // The one mark the rules leave alone: any other is decided again at the next scan.
+                record.classified_by = Some(history::BY_HAND.to_string());
                 record.classified_at = Some(stamp.clone());
                 changed += 1;
             }
             None => missing += 1,
         }
     }
+    if missing == hashes.len() {
+        return Err(format!("none of the {missing} hashes is in this library"));
+    }
+    // As the app does: a frame filed under K-pop teaches its title, and the rest of that video follows.
+    let (learned, joined) =
+        if category == kpop::KPOP_CATEGORY { learn_from_hand_sorting(&root, &mut config)? } else { Default::default() };
     save_library_config(&root, &config)?;
 
     if args.json() {
@@ -1512,16 +1749,21 @@ fn cmd_categorize(args: &Args) -> Result<(), String> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "category": category,
                 "queryMatched": matched,
+                "queryTaken": taken,
                 "requested": hashes.len(),
                 "changed": changed,
                 "unchanged": hashes.len() - changed - missing,
                 "unknownHashes": missing,
+                "learnedTitles": learned,
+                "joinedKpop": joined,
             }))
             .unwrap_or_default()
         );
     } else {
-        if matched > 0 {
-            println!("`--query` matched {matched} images; all of them are being categorized.");
+        if matched > taken {
+            println!("`--query` matched {matched} images; the best {taken} were taken.");
+        } else if matched > 0 {
+            println!("`--query` matched {matched} images; all of them were taken.");
         }
         println!(
             "{changed} of {} images set to `{category}`{}",
@@ -1532,6 +1774,14 @@ fn cmd_categorize(args: &Args) -> Result<(), String> {
                 String::new()
             }
         );
+        if !learned.is_empty() {
+            println!(
+                "Learned {} from them, and {} followed into `{category}`: {}",
+                plural(learned.len(), "title", "titles"),
+                plural(joined.len(), "more image", "more images"),
+                learned.join(" · ")
+            );
+        }
         println!("The index now describes the previous categories — rerun `icat index` to refresh it.");
     }
     Ok(())
@@ -1542,8 +1792,17 @@ fn cmd_extract(args: &Args) -> Result<(), String> {
     let force = args.is_set("force");
     let limit = args.number("limit", 0)?;
 
+    // With `--json` the answer is all there is on stdout, and how it is getting on goes beside it.
+    let say = |line: String| if args.json() { eprintln!("{line}") } else { println!("{line}") };
+    let report = |extracted: usize, failed: usize, documents: Option<usize>| {
+        if args.json() {
+            let counts = serde_json::json!({ "extracted": extracted, "failed": failed, "indexed": documents });
+            println!("{}", serde_json::to_string_pretty(&counts).unwrap_or_default());
+        }
+    };
+
     let view = scan_and_reconcile(&root)?;
-    let config = load_library_config(&root);
+    let config = library(&root)?;
     let texts = text_dir_path(&root);
     fs::create_dir_all(&texts).map_err(|error| format!("Failed to create text folder: {error}"))?;
 
@@ -1569,11 +1828,12 @@ fn cmd_extract(args: &Args) -> Result<(), String> {
     }
 
     if pending.is_empty() {
-        println!("Nothing to extract.");
+        say("Nothing to extract.".to_string());
+        report(0, 0, None);
         return Ok(());
     }
 
-    println!("Extracting text from {} images…", pending.len());
+    say(format!("Extracting text from {}…", plural(pending.len(), "image", "images")));
     let total = pending.len();
     let mut results: Vec<(String, u32)> = Vec::new();
     let mut failures = 0usize;
@@ -1604,18 +1864,22 @@ fn cmd_extract(args: &Args) -> Result<(), String> {
     }
     commit_extraction_results(&root, &mut results)?;
 
-    println!(
+    say(format!(
         "Extracted {} of {total}{}.",
         total - failures,
         if failures > 0 { format!(", {failures} failed") } else { String::new() }
-    );
+    ));
+    if failures == total {
+        report(0, failures, None);
+        return Err("No text was extracted.".to_string());
+    }
 
     // The new text makes the index stale by construction; rebuilding here rather than on the next
     // query keeps the cost inside the run that caused it.
-    let config = load_library_config(&root);
-    let index = build_text_index_for(&root, &config);
+    let index = build_text_index_for(&root)?;
     text_index::save(&root, &index)?;
-    println!("Index rebuilt: {} documents.", index.report.docs);
+    say(format!("Index rebuilt: {} documents.", index.report.docs));
+    report(total - failures, failures, Some(index.report.docs));
     Ok(())
 }
 
@@ -1630,17 +1894,18 @@ fn reporter(what: &'static str) -> impl Fn(usize, usize) + Sync {
         }
         *said = std::time::Instant::now();
         let minutes = started.elapsed().as_secs_f64() / 60.0;
-        println!("{} {what} {done}/{total}  {:.0}/min", now_iso(), done as f64 / minutes.max(0.001));
+        // Not `println!`: a run of hours does not end because nobody reads how it is getting on.
+        let _ = writeln!(std::io::stdout(), "{} {what} {done}/{total}  {:.0}/min", now_iso(), done as f64 / minutes.max(0.001));
     }
 }
 
 /// `icat sort`: the second step of analysis, over everything Describe has written.
 fn cmd_sort(args: &Args) -> Result<(), String> {
     let root = resolve_root(args)?;
-    let images = crate::images_by_age(&crate::load_library_config(&root));
+    let images = crate::images_by_age(&library(&root)?);
     if args.is_set("use") {
         // Text amount, levels, marks and where each image is come from the library's own file.
-        crate::note_history(&root, &crate::load_library_config(&root))?;
+        crate::note_history(&root, &library(&root)?)?;
         println!("{} labels changed.", crate::sorting::use_answers(&root)?);
         return Ok(());
     }
@@ -1665,7 +1930,7 @@ fn cmd_sort(args: &Args) -> Result<(), String> {
         println!("{} topics: {}", overview.topics.len(), top.join(", "));
         return Ok(());
     }
-    let settings = load_cli_settings();
+    let settings = load_cli_settings()?;
     apply_idle_ttl(&settings);
     let server = crate::sorting::Server { endpoint: vision_endpoint(&settings), model: vision_model(&settings), api_key: vision_api_key(&settings) };
     let begin_with = match args.flag("begin-with") {
@@ -1697,7 +1962,7 @@ fn cmd_types(args: &Args) -> Result<(), String> {
         let from = args.flag("from").unwrap_or_default().split(',').filter(|name| !name.trim().is_empty()).map(key).collect::<Result<Vec<_>, _>>()?;
         let (covers, topic) = (args.flag("covers").unwrap_or_default(), args.flag("topic").unwrap_or_default());
         if args.is_set("try") {
-            let settings = load_cli_settings();
+            let settings = load_cli_settings()?;
             apply_idle_ttl(&settings);
             let server = crate::sorting::Server { endpoint: vision_endpoint(&settings), model: vision_model(&settings), api_key: vision_api_key(&settings) };
             let tried = type_edits::try_type(&root, &server, name, covers, topic, &from)?;
@@ -1729,7 +1994,7 @@ fn cmd_faces(args: &Args) -> Result<(), String> {
     let model = app_settings_path().and_then(|path| Some(path.parent()?.join("320n.onnx"))).filter(|path| path.exists());
     let model = model.ok_or("The NudeNet model is not downloaded (Settings in the app).")?;
     let mut images: Vec<(String, PathBuf)> =
-        crate::load_library_config(&root).images.iter().map(|(hash, record)| (hash.clone(), root.join(&record.last_known_path))).collect();
+        library(&root)?.images.iter().map(|(hash, record)| (hash.clone(), root.join(&record.last_known_path))).collect();
     images.sort();
     let (measured, unreadable) = crate::sorting::measure_faces(&root, &images, &model, &|| false, &reporter("faces"))?;
     println!("{measured} measured, {unreadable} could not be read.");
@@ -1739,7 +2004,7 @@ fn cmd_faces(args: &Args) -> Result<(), String> {
 /// `icat blank`: marks the images with nothing in them, as every scan does, and lists all that are marked.
 fn cmd_blank(args: &Args) -> Result<(), String> {
     let root = resolve_root(args)?;
-    let config = crate::load_library_config(&root);
+    let config = library(&root)?;
     let thumbnails = root.join(crate::THUMBNAIL_DIR_NAME);
     let pictures: Vec<crate::blank::Picture> = config
         .images
@@ -1773,7 +2038,7 @@ fn cmd_private(args: &Args) -> Result<(), String> {
     let trouble = if args.is_set("list") {
         None
     } else {
-        let settings = load_cli_settings();
+        let settings = load_cli_settings()?;
         apply_idle_ttl(&settings);
         let server = crate::sorting::Server { endpoint: vision_endpoint(&settings), model: vision_model(&settings), api_key: vision_api_key(&settings) };
         let outcome = private_info::run(&root, &server, &|| false, &reporter("asked"))?;
@@ -1810,7 +2075,8 @@ fn cmd_history(args: &Args) -> Result<(), String> {
         return Ok(());
     }
     if let Some(at) = args.flag("back") {
-        let plan = crate::go_back_to(&root, at, args.is_set("allow-milder"), args.is_set("apply"))?;
+        let at = utc_moment(at)?;
+        let plan = crate::go_back_to(&root, &at, args.is_set("allow-milder"), args.is_set("apply"))?;
         if args.json() {
             print(serde_json::to_value(&plan).map_err(to_json)?);
             return Ok(());
@@ -2084,5 +2350,230 @@ mod tests {
     #[test]
     fn an_unreadable_time_is_an_error_not_a_silent_zero() {
         assert!(parse_when("last tuesday", false).is_err());
+    }
+
+    fn checked(line: &[&str]) -> Result<Args, String> {
+        let args = Args::parse(&line.iter().map(|word| word.to_string()).collect::<Vec<_>>())?;
+        args.check().map(|()| args)
+    }
+
+    /// Everything the help shows has to work, whatever the checks refuse.
+    #[test]
+    fn every_example_and_option_in_the_help_is_accepted() {
+        let mut examples = 0;
+        for line in USAGE.lines().map(str::trim).filter(|line| line.starts_with("icat ") && !line.starts_with("icat <") && !line.contains('—')) {
+            // As a shell takes it apart. What follows two spaces outside quotes says what the command does.
+            let (mut words, mut word, mut quoted, mut escaped, mut spaces) = (Vec::new(), String::new(), false, false, 0);
+            for c in line.chars() {
+                spaces = if c == ' ' && !quoted { spaces + 1 } else { 0 };
+                match c {
+                    _ if escaped => {
+                        word.push(c);
+                        escaped = false;
+                    }
+                    '\\' => escaped = true,
+                    '"' => quoted = !quoted,
+                    ' ' if !quoted => {
+                        if !word.is_empty() {
+                            words.push(std::mem::take(&mut word));
+                        }
+                    }
+                    c => word.push(c),
+                }
+                if spaces == 2 {
+                    break;
+                }
+            }
+            if !word.is_empty() {
+                words.push(word);
+            }
+            let words: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+            checked(&words).map(|_| ()).unwrap_or_else(|error| panic!("{line}\n{words:?}: {error}"));
+            examples += 1;
+        }
+        assert!(examples >= 24, "only {examples} examples were found");
+
+        let read = ["--from", "7d", "--to", "today", "--budget", "0", "-k", "5", "--snippet", "80", "--bucket", "24", "--folder", "A", "--folder", "B", "--category", "C", "--min-chars", "9", "--all", "--dupes", "--full"];
+        checked(&[&["search", "x"][..], &read].concat()).unwrap();
+        checked(&[&["timeline", "--hashes"][..], &read].concat()).unwrap();
+        checked(&["topics", "--bucket", "48", "--from", "7d", "--to", "today", "--force", "--limit", "3"]).unwrap();
+        checked(&["categorize", "--to", "A", "--query", "x", "--from", "7d", "--until", "today", "-k", "3", "--folder", "F"]).unwrap();
+        checked(&["categorize", "--to", "A", "--hash", "1,2", "--hash", "3", "--root", "D:/x", "--json"]).unwrap();
+        // As hermes-tools calls it.
+        checked(&["find", "-night beach", "--json", "--budget", "0", "-k", "8", "--from", "7d", "--to", "today", "--category", "C", "--rating", "safe", "--private"]).unwrap();
+        checked(&["image", "a3f9", "--json", "--private"]).unwrap();
+    }
+
+    #[test]
+    fn what_a_command_would_ignore_is_refused() {
+        for (line, says) in [
+            (&["categorize", "--query", "x", "--to", "A", "--dry-run"][..], "--dry-run"),
+            (&["categorize", "--query", "x", "--to", "A", "--form", "7d"], "--form"),
+            (&["extract", "--folder", "A"], "--folder"),
+            (&["search", "x", "--rating", "safe"], "--rating"),
+            (&["sort", "status"], "icat sort --status"),
+            (&["private", "list"], "icat private --list"),
+            (&["sort", "-x"], "-x"),
+            (&["categorize", "--query", "foo", "bar", "--to", "A"], "quotes"),
+            (&["categorize", "--hash", "a", "--to", "A", "--folder", "F"], "--query"),
+            (&["types", "--rename", "A=B", "--try"], "--add"),
+            (&["types", "--rename", "A=B", "--merge", "C=D"], "One at a time"),
+            (&["history", "a3f9", "--back", "2026-12-23", "--apply"], "whole library"),
+            (&["history", "--newest", "a3f9"], "whole library"),
+            (&["history", "--apply"], "--back"),
+            (&["show", "a", "b"], "one hash or path"),
+            (&["categorize", "--query", "--to", "A"], "--query needs a value"),
+            (&["search", "x", "--folder"], "--folder needs a value"),
+            (&["search", "x", "--json=maybe"], "switch"),
+            (&["folders", "--exclude", "A", "--exclude", "B"], "more than once"),
+            (&["search", "x", "-k", "5", "--limit", "9"], "more than once"),
+        ] {
+            let error = checked(line).err().unwrap_or_else(|| panic!("{line:?} was accepted"));
+            assert!(error.contains(says), "{line:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn switches_can_be_off_and_words_can_look_like_flags() {
+        let args = checked(&["types", "--add", "X", "--try=false", "--json=true"]).unwrap();
+        assert!(!args.is_set("try") && args.json());
+        assert_eq!(checked(&["search", "--", "--full", "bar"]).unwrap().positional, ["--full", "bar"]);
+        for short in [&["sort", "-k100"][..], &["sort", "-k=100"], &["sort", "-k", "100"]] {
+            assert_eq!(checked(short).unwrap().number("limit", 0).unwrap(), 100);
+        }
+        assert_eq!(checked(&["find", "beach", "-kpop"]).unwrap().positional, ["beach", "-kpop"]);
+    }
+
+    #[test]
+    fn a_time_that_is_not_one_is_an_error() {
+        for wrong in ["2026-08-03T1400", "2026-08-03T14:30Z", "2026-08-03T9am", "2026-08-03T24:00", "2026-08-03T10:60", "2026-02-31", "2026-13-01", "2026-00-10", "26-08-03", "2026-08", "-7d", "7w"] {
+            assert!(parse_when(wrong, false).is_err(), "{wrong}");
+        }
+        assert_eq!(text_index::format_datetime(parse_when("2028-02-29T9", false).unwrap()), "2028-02-29 09:00");
+    }
+
+    #[test]
+    fn going_back_takes_the_form_the_history_is_written_in() {
+        for (typed, moment) in [
+            ("2026-12-23T03:00Z", "2026-12-23T03:00Z"),
+            ("2026-12-23 14:00", "2026-12-23T14:00Z"),
+            ("2026-12-23 9:05:07", "2026-12-23T09:05:07Z"),
+            ("2026-12-23T03:00:21.250Z", "2026-12-23T03:00:21.250Z"),
+            ("2026-12-23", "2026-12-23"),
+        ] {
+            assert_eq!(utc_moment(typed).unwrap(), moment);
+        }
+        for wrong in ["yesterday", "7d", "2026-12-32", "2026-12-23T25:00Z", ""] {
+            assert!(utc_moment(wrong).is_err(), "{wrong}");
+        }
+        assert!("2026-12-23T14:00:59.999Z" < utc_moment("2026-12-23 14:00").unwrap().as_str(), "the whole minute counts");
+    }
+
+    #[test]
+    fn a_name_that_stands_for_several_images_is_not_guessed() {
+        let images = [(1, "2026-01/1.png"), (2, "2026-01/11.png"), (3, "2026-02/1.png"), (4, "1.png"), (5, "2026-02/b.png")];
+        let find = |target: &str| named_by_path(images.into_iter(), target);
+        assert_eq!(find("11.png").unwrap(), 2);
+        assert_eq!(find("2026-01\\1.PNG").unwrap(), 1);
+        assert_eq!(find("1.png").unwrap(), 4, "that is its whole path");
+        assert_eq!(find("D:\\Pictures\\2026-02\\1.png").unwrap(), 3, "not the 1.png in the root");
+        assert!(find("nothing.png").unwrap_err().contains("no image matches"));
+        let error = named_by_path(images[..3].iter().copied(), "1.png").unwrap_err();
+        assert!(error.contains("2 images") && error.contains("2026-02/1.png"), "{error}");
+    }
+
+    #[test]
+    fn what_extract_would_skip_is_not_offered_as_its_work() {
+        assert_eq!(pending_text(0, 0), "");
+        assert_eq!(pending_text(5, 5), " · 5 pending — `icat extract` when you want them");
+        assert!(pending_text(5, 0).contains("5 pending, all in"));
+        let some = pending_text(5, 2);
+        assert!(some.contains("5 pending") && some.contains("does 2; 3 are"), "{some}");
+
+        let mut config = LibraryConfig { excluded_analysis_folders: vec!["Old".into()], ..Default::default() };
+        for (hash, path, read) in [("a", "New/a.png", Some(9)), ("b", "New/b.png", None), ("c", "Old/c.png", None)] {
+            let image = crate::ImageRecord { last_known_path: path.into(), category: Some("High Text".into()), ocr_text_chars: read, ..Default::default() };
+            config.images.insert(hash.into(), image);
+        }
+        let root = std::env::temp_dir().join(format!("icat-cli-coverage-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let seen = text_coverage(&root, &config);
+        assert_eq!((seen.in_scope, seen.extracted, seen.reachable_pending), (3, 1, 1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_keyword_that_the_cleaned_text_hides_is_not_printed() {
+        let terms = ["hunter22".to_string(), "router".to_string()];
+        let clean = redact::redact_text("router page\nPassword: hunter22");
+        assert_eq!(keywords(&terms, &clean, false), ["router"]);
+        assert_eq!(keywords(&terms, &clean, true).len(), 2);
+    }
+
+    #[test]
+    fn what_is_withheld_does_not_say_where_or_in_what() {
+        let mut entry = serde_json::json!({ "title": "t", "app": "Nordea", "location": "Oulu", "visible": { "people": 1 }, "tags": ["bank"], "path": "a.png" });
+        withhold(&mut entry, "banking");
+        assert!(["app", "location", "visible"].iter().all(|key| entry[key].is_null()), "{entry}");
+        assert_eq!((entry["title"].as_str(), entry["path"].as_str()), (Some("[withheld: banking]"), Some("a.png")));
+    }
+
+    /// A library with two images of the same video in Low Text, and a third apart.
+    fn small_library(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("icat-cli-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut config = LibraryConfig { categories: vec!["Low Text".into(), "Archive".into(), "K-pop".into()], ..Default::default() };
+        for (at, title) in ["Poppy Fill The Crown official premiere", "Poppy Fill The Crown official premiere", ""].iter().enumerate() {
+            let file = format!("{at}.png");
+            image::RgbImage::from_pixel(2, 2 + at as u32, image::Rgb([9u8, 9, 9])).save(root.join(&file)).unwrap();
+            config.images.insert(
+                format!("h{at}"),
+                crate::ImageRecord {
+                    last_known_path: file,
+                    category: Some("Low Text".into()),
+                    classified_by: Some("auto".into()),
+                    ocr_word_count: Some(1),
+                    ocr_text_area_ratio: Some(0.0),
+                    video_title: Some(title.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
+        save_library_config(&root, &config).unwrap();
+        root
+    }
+
+    fn category_of(root: &Path, hash: &str) -> String {
+        load_library_config(root).images[hash].category.clone().unwrap_or_default()
+    }
+
+    #[test]
+    fn what_icat_files_stays_filed() {
+        let root = small_library("files");
+        let run = |hashes: &str, to: &str| cmd_categorize(&checked(&["categorize", "--root", &root.to_string_lossy(), "--hash", hashes, "--to", to]).unwrap());
+        run("h2", "Archive").unwrap();
+        // What every pass does after its results: the rules decide again for all that is not settled.
+        crate::commit_analysis(&root, |_| {}).unwrap();
+        assert_eq!(category_of(&root, "h2"), "Archive");
+
+        assert!(run("nope,neither", "Archive").unwrap_err().contains("none of the 2 hashes"));
+        assert!(run("h2", "Archve").is_err());
+
+        // A frame filed under K-pop teaches its title, as in the app.
+        run("h0", "K-pop").unwrap();
+        assert_eq!(category_of(&root, "h1"), "K-pop", "the other frame of the same video");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_library_that_cannot_be_read_does_not_pass_for_an_empty_one() {
+        let root = small_library("unreadable");
+        fs::write(crate::sidecar_path(&root), "{ \"images\": ").unwrap();
+        let args = |line: &[&str]| checked(&[line, &["--root", &root.to_string_lossy()]].concat()).unwrap();
+        assert!(cmd_find(&args(&["find", "beach"])).unwrap_err().contains("cannot be read"));
+        assert!(cmd_status(&args(&["status"])).is_err());
+        assert!(cmd_index(&args(&["index"])).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

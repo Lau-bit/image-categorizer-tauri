@@ -235,6 +235,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AppSettings {
+    /// Why the file on disk could not be read, when it exists and could not. Such settings are the defaults,
+    /// and `write_app_settings` refuses them: saving would wipe the real ones.
+    #[serde(skip)]
+    unreadable: Option<String>,
     last_root: Option<String>,
     tile_size: Option<u32>,
     dark_mode: Option<bool>,
@@ -766,22 +770,39 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn load_app_settings(app: &AppHandle) -> AppSettings {
-    settings_path(app)
-        .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|data| serde_json::from_str::<AppSettings>(&data).ok())
-        .unwrap_or_default()
+    settings_path(app).map(|path| read_app_settings(&path)).unwrap_or_default()
 }
 
-fn save_app_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
-    let path = settings_path(app)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to create settings directory: {error}"))?;
+/// The settings in `path`. No file yet is the defaults; one that is there and cannot be read comes back as the
+/// defaults too, but marked `unreadable`.
+fn read_app_settings(path: &Path) -> AppSettings {
+    match geo::read_sidecar(path) {
+        Ok(file) => file.unwrap_or_default(),
+        Err(error) => AppSettings { unreadable: Some(error), ..AppSettings::default() },
     }
+}
+
+fn write_app_settings(path: &Path, settings: &AppSettings) -> Result<(), String> {
     let data = serde_json::to_string_pretty(settings)
         .map_err(|error| format!("Failed to serialize settings: {error}"))?;
-    fs::write(path, data).map_err(|error| format!("Failed to save settings: {error}"))
+    geo::write_sidecar(path, &data, settings.unreadable.as_ref())
+}
+
+/// Changes the settings and returns them as they are now. The one way to write them.
+fn change_app_settings(app: &AppHandle, change: impl FnOnce(&mut AppSettings)) -> Result<AppSettings, String> {
+    change_settings_file(&settings_path(app)?, change)
+}
+
+/// Reads, changes and writes under a lock: the nightly run is another process and writes the same file, and
+/// of two that read it before either has written, the later would take the other's change back.
+fn change_settings_file(path: &Path, change: impl FnOnce(&mut AppSettings)) -> Result<AppSettings, String> {
+    let folder = path.parent().ok_or_else(|| "The settings file has no folder.".to_string())?;
+    fs::create_dir_all(folder).map_err(|error| format!("Failed to create settings directory: {error}"))?;
+    let _lock = SidecarLock::acquire(folder);
+    let mut settings = read_app_settings(path);
+    change(&mut settings);
+    write_app_settings(path, &settings)?;
+    Ok(settings)
 }
 
 fn clamp_tile_size(size: u32) -> u32 {
@@ -932,19 +953,17 @@ fn save_window_defaults(
     window: WebviewWindow,
 ) -> Result<WindowDefaultsView, String> {
     let maximized = window.is_maximized().unwrap_or(false);
-    let mut settings = load_app_settings(&app);
     // A minimized window reports a junk rect, and a maximized one reports the whole screen — neither
     // is the size to come back to, so in both cases the previously saved rect is kept and only the
     // maximized flag moves. With nothing saved yet, the current rect is still better than nothing.
     let usable = !maximized && !window.is_minimized().unwrap_or(false);
-    if usable || settings.window_bounds.is_none() {
-        let bounds = window_bounds_of(&window)?;
-        if bounds.width > 0 && bounds.height > 0 {
+    let bounds = window_bounds_of(&window)?;
+    change_app_settings(&app, |settings| {
+        if (usable || settings.window_bounds.is_none()) && bounds.width > 0 && bounds.height > 0 {
             settings.window_bounds = Some(bounds);
         }
-    }
-    settings.window_maximized = maximized;
-    save_app_settings(&app, &settings)?;
+        settings.window_maximized = maximized;
+    })?;
     Ok(window_defaults_view(&app, Some(&window)))
 }
 
@@ -953,16 +972,25 @@ fn clear_window_defaults(
     app: AppHandle,
     window: WebviewWindow,
 ) -> Result<WindowDefaultsView, String> {
-    let mut settings = load_app_settings(&app);
-    settings.window_bounds = None;
-    settings.window_maximized = false;
-    save_app_settings(&app, &settings)?;
+    change_app_settings(&app, |settings| {
+        settings.window_bounds = None;
+        settings.window_maximized = false;
+    })?;
     Ok(window_defaults_view(&app, Some(&window)))
 }
 
 fn remember_known_root(settings: &mut AppSettings, root: &str) {
     settings.known_roots.retain(|item| item != root);
     settings.known_roots.insert(0, root.to_string());
+}
+
+fn open_as_last_root(app: &AppHandle, root: &Path) -> Result<(), String> {
+    let root = root.to_string_lossy();
+    change_app_settings(app, |settings| {
+        settings.last_root = Some(root.to_string());
+        remember_known_root(settings, &root);
+    })?;
+    Ok(())
 }
 
 fn sidecar_path(root: &Path) -> PathBuf {
@@ -1022,18 +1050,21 @@ fn refresh_desc_cues(root: &Path, config: &mut LibraryConfig, persist: bool) {
     config.desc_cues = Some(cues);
 }
 
+/// An error when the library file exists and could not be read. `config` is an empty stand-in then, and nothing
+/// may be concluded or saved from it.
+fn check_readable(root: &Path, config: &LibraryConfig) -> Result<(), String> {
+    config.unreadable.as_ref().map_or(Ok(()), |error| {
+        Err(format!("{} exists but cannot be read ({error}). Restore it from a .bak copy beside it.", sidecar_path(root).display()))
+    })
+}
+
 /// Writes the library through a temporary file and a rename, so a reader sees the old file or the new
 /// one and never half of either, and a crash part-way leaves the old one.
 fn save_library_config(root: &Path, config: &LibraryConfig) -> Result<(), String> {
     static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let path = sidecar_path(root);
-    if let Some(error) = &config.unreadable {
-        return Err(format!(
-            "Nothing was saved: {} exists but cannot be read ({error}). Saving now would replace the \
-             whole library with an empty one. Restore it from a .bak copy beside it.",
-            path.display()
-        ));
-    }
+    check_readable(root, config)
+        .map_err(|error| format!("Nothing was saved: {error} Saving now would replace the whole library with an empty one."))?;
     let data = serde_json::to_string_pretty(config)
         .map_err(|error| format!("Failed to serialize library data: {error}"))?;
     let failed = |error: io::Error| format!("Failed to save library data: {error}");
@@ -1083,7 +1114,9 @@ fn note_history(root: &Path, config: &LibraryConfig) -> Result<(), String> {
     let levels = content_levels(config);
     history::note(&mut db, history::LEVEL, "library", levels.into_iter().map(|(hash, label)| (hash, label, None)))?;
     history::note(&mut db, "text", "library", text_amounts(config).into_iter().map(|(hash, label)| (hash, label, None)))?;
-    history::note(&mut db, "mark", "library", marks(config).into_iter().map(|(hash, label)| (hash, label, None)))?;
+    let gone = marks_left_behind(config, history::marks_from_categories(&db)?);
+    let gone = gone.iter().map(|hash| (hash.as_str(), (None, None), None));
+    history::note(&mut db, "mark", "library", marks(config).into_iter().map(|(hash, label)| (hash, label, None)).chain(gone))?;
     drop(db);
     history::upkeep(root, second_backup_folder(root).as_deref())
 }
@@ -1156,13 +1189,29 @@ fn text_amounts(config: &LibraryConfig) -> Vec<(&str, history::Label)> {
         .collect()
 }
 
+/// Images that were moved out of the category their mark came from, so the mark goes as well: it is what keeps
+/// them out of every analysis pass. Not when the category itself is gone, renamed or deleted — nobody took those
+/// images out of it — nor when the image is.
+fn marks_left_behind(config: &LibraryConfig, marked: Vec<(String, String)>) -> Vec<String> {
+    let moved_out = |(hash, mark): &(String, String)| {
+        config.categories.iter().any(|name| is_mark_category(name) && name.eq_ignore_ascii_case(mark))
+            // In the other mark category it has that one's mark, which `marks` sees to.
+            && config.images.get(hash).is_some_and(|record| !record.category.as_deref().is_some_and(is_mark_category))
+    };
+    marked.into_iter().filter(moved_out).map(|(hash, _)| hash).collect()
+}
+
+fn is_mark_category(name: &str) -> bool {
+    matches!(name, "Low quality" | "Previously pinned")
+}
+
 /// The categories that say neither what an image shows nor how revealing it is: marks of their own.
 fn marks(config: &LibraryConfig) -> Vec<(&str, history::Label)> {
     config
         .images
         .iter()
         .map(|(hash, record)| {
-            let mark = record.category.as_deref().filter(|name| matches!(*name, "Low quality" | "Previously pinned"));
+            let mark = record.category.as_deref().filter(|name| is_mark_category(name));
             (hash.as_str(), (mark.map(str::to_ascii_lowercase), mark.and(record.classified_by.clone())))
         })
         .filter(|(_, label)| label.0.is_some())
@@ -1367,31 +1416,40 @@ fn build_hash_index(config: &LibraryConfig) -> HashIndex {
 /// the file we hashed last time (same path, size and mtime). Hashing reads 64KB off disk per image,
 /// so on a large library skipping it is the difference between a refresh costing a gigabyte of
 /// reads and costing a directory listing.
-fn scanned_image(
+///
+/// A file that cannot be read goes into `unread` instead: one of them used to end the whole scan.
+fn scan_image(
     root: &Path,
     source_folder: &str,
     path: PathBuf,
-    metadata: &fs::Metadata,
     hash_index: &HashIndex,
-) -> Result<ScannedImage, String> {
+    images: &mut Vec<ScannedImage>,
+    unread: &mut HashSet<String>,
+) {
     let name = path_name(&path);
-    let size = metadata.len();
-    let modified_ms = metadata.modified().map(system_time_ms).unwrap_or_default();
     let relative_path = path
         .strip_prefix(root)
         .map(|value| value.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| name.clone());
-
-    let cached = hash_index
-        .get(&relative_path)
-        .filter(|(_, cached_size, cached_modified)| *cached_size == size && *cached_modified == modified_ms)
-        .map(|(hash, _, _)| hash.clone());
-    let hash = match cached {
-        Some(hash) => hash,
-        None => hash_file(&path, size)?,
+    let read = fs::metadata(&path).map_err(|error| format!("Failed to read {}: {error}", path.display())).and_then(|metadata| {
+        let size = metadata.len();
+        let modified_ms = metadata.modified().map(system_time_ms).unwrap_or_default();
+        let cached = hash_index
+            .get(&relative_path)
+            .filter(|(_, cached_size, cached_modified)| *cached_size == size && *cached_modified == modified_ms)
+            .map(|(hash, _, _)| hash.clone());
+        Ok((size, modified_ms, cached.map_or_else(|| hash_file(&path, size), Ok)?))
+    });
+    let (size, modified_ms, hash) = match read {
+        Ok(read) => read,
+        Err(error) => {
+            eprintln!("{error}");
+            unread.insert(relative_path);
+            return;
+        }
     };
 
-    Ok(ScannedImage {
+    images.push(ScannedImage {
         relative_path,
         absolute_path: path,
         name,
@@ -1399,11 +1457,12 @@ fn scanned_image(
         size,
         modified_ms,
         hash,
-    })
+    });
 }
 
 /// Returns `Ok(false)` when `is_cancelled` went true part-way through — the caller throws the
 /// half-built image list away, so an interrupted walk records nothing.
+#[allow(clippy::too_many_arguments)]
 fn collect_images_in_folder(
     root: &Path,
     source_folder: &str,
@@ -1411,6 +1470,7 @@ fn collect_images_in_folder(
     depth: usize,
     hash_index: &HashIndex,
     images: &mut Vec<ScannedImage>,
+    unread: &mut HashSet<String>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<bool, String> {
     let entries = fs::read_dir(folder).map_err(|error| format!("Failed to read folder {}: {error}", folder.display()))?;
@@ -1426,11 +1486,10 @@ fn collect_images_in_folder(
             continue;
         }
         if path.is_file() && is_image_path(&path) {
-            let metadata = fs::metadata(&path).map_err(|error| format!("Failed to read metadata: {error}"))?;
-            images.push(scanned_image(root, source_folder, path, &metadata, hash_index)?);
+            scan_image(root, source_folder, path, hash_index, images, unread);
         } else if path.is_dir()
             && depth < MAX_SCAN_DEPTH
-            && !collect_images_in_folder(root, source_folder, &path, depth + 1, hash_index, images, is_cancelled)?
+            && !collect_images_in_folder(root, source_folder, &path, depth + 1, hash_index, images, unread, is_cancelled)?
         {
             return Ok(false);
         }
@@ -1444,6 +1503,7 @@ fn collect_direct_images_in_folder(
     folder: &Path,
     hash_index: &HashIndex,
     images: &mut Vec<ScannedImage>,
+    unread: &mut HashSet<String>,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<bool, String> {
     let entries = fs::read_dir(folder).map_err(|error| format!("Failed to read folder {}: {error}", folder.display()))?;
@@ -1456,8 +1516,7 @@ fn collect_direct_images_in_folder(
         if name.starts_with('.') || !path.is_file() || !is_image_path(&path) {
             continue;
         }
-        let metadata = fs::metadata(&path).map_err(|error| format!("Failed to read metadata: {error}"))?;
-        images.push(scanned_image(root, source_folder, path, &metadata, hash_index)?);
+        scan_image(root, source_folder, path, hash_index, images, unread);
     }
     Ok(true)
 }
@@ -1951,6 +2010,22 @@ fn learn_kpop_titles(
     Ok(added)
 }
 
+/// Changes something the library file holds, then looks through the folders again. The lock covers the change
+/// alone; the scan takes it for its own save.
+fn change_and_rescan(root: &Path, change: impl FnOnce(&mut LibraryConfig) -> Result<(), String>) -> Result<LibraryView, String> {
+    change_library(root, change)?;
+    scan_and_reconcile(root)
+}
+
+/// Cross-process: image-viewer-tauri writes this same sidecar, and so does a second instance of this app. The
+/// lock is held for the whole read-modify-write.
+fn change_library(root: &Path, change: impl FnOnce(&mut LibraryConfig) -> Result<(), String>) -> Result<(), String> {
+    let _sidecar_lock = SidecarLock::acquire(root);
+    let mut config = load_library_config(root);
+    change(&mut config)?;
+    save_library_config(root, &config)
+}
+
 fn scan_and_reconcile(root: &Path) -> Result<LibraryView, String> {
     // No cancel source: the sync commands behind this one are short user-driven reads, and the CLI
     // has no Stop button to press. The passes call the cancellable form below instead.
@@ -1969,15 +2044,17 @@ fn scan_and_reconcile_cancellable(
     root: &Path,
     is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<LibraryView>, String> {
-    // Cross-process: image-viewer-tauri writes this same sidecar, and so does
-    // a second instance of this app. Held for the whole read-modify-write.
-    let _sidecar_lock = SidecarLock::acquire(root);
-    let mut config = load_library_config(root);
-    let source_folders = detect_source_folders(root, &config)?;
+    // Looked through without the lock: on a cold cache this takes minutes, others wait 15 s for the lock and then
+    // write without it, and saving this copy afterwards would take their edits back.
+    let before = load_library_config(root);
+    check_readable(root, &before)?;
+    let source_folders = detect_source_folders(root, &before)?;
 
-    let hash_index = build_hash_index(&config);
+    let hash_index = build_hash_index(&before);
     let mut all_images: Vec<ScannedImage> = Vec::new();
-    if !collect_direct_images_in_folder(root, ROOT_SOURCE_FOLDER, root, &hash_index, &mut all_images, is_cancelled)? {
+    // Files there is no opening right now — still being written, say. Not shown this time, and not forgotten.
+    let mut unread: HashSet<String> = HashSet::new();
+    if !collect_direct_images_in_folder(root, ROOT_SOURCE_FOLDER, root, &hash_index, &mut all_images, &mut unread, is_cancelled)? {
         return Ok(None);
     }
     for (folder_name, _) in &source_folders {
@@ -1988,6 +2065,7 @@ fn scan_and_reconcile_cancellable(
             0,
             &hash_index,
             &mut all_images,
+            &mut unread,
             is_cancelled,
         )? {
             return Ok(None);
@@ -2013,9 +2091,26 @@ fn scan_and_reconcile_cancellable(
         return Ok(None);
     }
 
+    // Cross-process: image-viewer-tauri writes this same sidecar, and so does a second instance of this app.
+    // From here to the save, on the library as it is by now.
+    let sidecar_lock = SidecarLock::acquire(root);
+    let mut config = load_library_config(root);
+    // An image another program moved or added since `before`: where it is now is what that program wrote, not
+    // what this scan saw or missed.
+    let moved_meanwhile: HashSet<String> = config
+        .images
+        .iter()
+        .filter(|(hash, record)| before.images.get(*hash).map(|old| &old.last_known_path) != Some(&record.last_known_path))
+        .map(|(hash, _)| hash.clone())
+        .collect();
+    drop(before);
+
     let mut seen_hashes = std::collections::HashSet::new();
     for image in &all_images {
         seen_hashes.insert(image.hash.clone());
+        if moved_meanwhile.contains(&image.hash) {
+            continue;
+        }
         let record = config.images.entry(image.hash.clone()).or_default();
         record.last_known_path = image.relative_path.clone();
         record.size = Some(image.size);
@@ -2039,7 +2134,7 @@ fn scan_and_reconcile_cancellable(
         .chain(source_folders.iter().map(|(name, _)| name.as_str()))
         .collect();
     config.images.retain(|hash, record| {
-        if seen_hashes.contains(hash) {
+        if seen_hashes.contains(hash) || moved_meanwhile.contains(hash) || unread.contains(&record.last_known_path) {
             return true;
         }
         if record.last_known_path.is_empty() {
@@ -2068,6 +2163,7 @@ fn scan_and_reconcile_cancellable(
     }
 
     save_library_config(root, &config)?;
+    drop(sidecar_lock);
     // After the save: the history takes in the older copies of the library only while it is still empty.
     let pictures: Vec<blank::Picture> = all_images
         .iter()
@@ -2251,87 +2347,66 @@ fn get_app_settings(app: AppHandle) -> AppSettingsView {
 
 #[tauri::command]
 fn set_tile_size(app: AppHandle, tile_size: u32) -> Result<AppSettingsView, String> {
-    let mut settings = load_app_settings(&app);
-    settings.tile_size = Some(clamp_tile_size(tile_size));
-    save_app_settings(&app, &settings)?;
+    change_app_settings(&app, |settings| settings.tile_size = Some(clamp_tile_size(tile_size)))?;
     Ok(app_settings_view(&app))
 }
 
 #[tauri::command]
 fn set_dark_mode(app: AppHandle, dark_mode: bool) -> Result<AppSettingsView, String> {
-    let mut settings = load_app_settings(&app);
-    settings.dark_mode = Some(dark_mode);
-    save_app_settings(&app, &settings)?;
+    change_app_settings(&app, |settings| settings.dark_mode = Some(dark_mode))?;
     Ok(app_settings_view(&app))
 }
 
 #[tauri::command]
 fn set_blur_hover_reveal(app: AppHandle, reveal: bool) -> Result<AppSettingsView, String> {
-    let mut settings = load_app_settings(&app);
-    settings.blur_hover_reveal = reveal;
-    save_app_settings(&app, &settings)?;
+    change_app_settings(&app, |settings| settings.blur_hover_reveal = reveal)?;
     Ok(app_settings_view(&app))
 }
 
 #[tauri::command]
 fn set_blur_unchecked(app: AppHandle, blur: bool) -> Result<AppSettingsView, String> {
-    let mut settings = load_app_settings(&app);
-    settings.blur_unchecked = Some(blur);
-    save_app_settings(&app, &settings)?;
+    change_app_settings(&app, |settings| settings.blur_unchecked = Some(blur))?;
     Ok(app_settings_view(&app))
 }
 
 #[tauri::command]
 fn set_blur_nsfw(app: AppHandle, blur_nsfw: bool) -> Result<AppSettingsView, String> {
-    let mut settings = load_app_settings(&app);
-    settings.blur_nsfw = blur_nsfw;
-    save_app_settings(&app, &settings)?;
+    change_app_settings(&app, |settings| settings.blur_nsfw = blur_nsfw)?;
     Ok(app_settings_view(&app))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn choose_root_folder(app: AppHandle, folder_path: String) -> Result<LibraryView, String> {
     let root = root_path(&folder_path)?;
-    let root_str = root.to_string_lossy().to_string();
-    let mut settings = load_app_settings(&app);
-    settings.last_root = Some(root_str.clone());
-    remember_known_root(&mut settings, &root_str);
-    save_app_settings(&app, &settings)?;
+    open_as_last_root(&app, &root)?;
     scan_and_reconcile(&root)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn select_root_folder(app: AppHandle, root: String) -> Result<LibraryView, String> {
     let root_buf = root_path(&root)?;
-    let root_str = root_buf.to_string_lossy().to_string();
-    let mut settings = load_app_settings(&app);
-    settings.last_root = Some(root_str.clone());
-    remember_known_root(&mut settings, &root_str);
-    save_app_settings(&app, &settings)?;
+    open_as_last_root(&app, &root_buf)?;
     scan_and_reconcile(&root_buf)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn scan_library(root: String) -> Result<LibraryView, String> {
     let root = root_path(&root)?;
     scan_and_reconcile(&root)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_source_pattern(
     root: String,
     preset: Option<String>,
     regex: Option<String>,
 ) -> Result<LibraryView, String> {
     let root = root_path(&root)?;
-    // Cross-process: image-viewer-tauri writes this same sidecar, and so does
-    // a second instance of this app. Held for the whole read-modify-write.
-    let _sidecar_lock = SidecarLock::acquire(&root);
-    let mut config = load_library_config(&root);
-    config.source_pattern_preset = preset;
-    config.source_pattern_regex = regex.filter(|value| !value.trim().is_empty());
-    save_library_config(&root, &config)?;
-    scan_and_reconcile(&root)
+    change_and_rescan(&root, |config| {
+        config.source_pattern_preset = preset;
+        config.source_pattern_regex = regex.filter(|value| !value.trim().is_empty());
+        Ok(())
+    })
 }
 
 // ==============================
@@ -2499,6 +2574,15 @@ fn pending_chunk<'a>(view: &'a LibraryView, config: &LibraryConfig, force: bool)
                     .unwrap_or(true)
         })
         .collect()
+}
+
+/// The video title in the picture's title bar, or "" when there is none. The band comes first: videos are grouped
+/// by its exact reading, and everything read so far came from it.
+fn read_title(engine: &windows::Media::Ocr::OcrEngine, path: &Path) -> Result<String, String> {
+    if let Some(title) = clean_title(&ocr::extract_title_band_with(engine, path, TITLE_STRIP_TOP_FRACTION)?) {
+        return Ok(title);
+    }
+    Ok(clean_title(&ocr::extract_title_bar_with(engine, path)?).unwrap_or_default())
 }
 
 fn title_reading_pending(record: &ImageRecord, korean: bool) -> bool {
@@ -2716,7 +2800,8 @@ fn cancel_text_analysis(control: tauri::State<'_, AnalysisControl>) -> Result<()
 // Runs on a detached background thread so `analyze_text` returns immediately and the UI stays
 // responsive. Only the images present at scan time are ever touched: anything added to the
 // library mid-run is picked up by the next scan, never by this one.
-fn run_text_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunScope) {
+/// Returns what went wrong when the pass ended with an error: the nightly run has nobody to hear its event.
+fn run_text_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunScope) -> Option<String> {
     let control = app.state::<AnalysisControl>();
     let is_cancelled = || control.cancel.load(Ordering::SeqCst);
 
@@ -2786,21 +2871,20 @@ fn run_text_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunS
         Ok((status, message)) => (status.to_string(), message),
         Err(error) => ("error".to_string(), Some(error)),
     };
+    let trouble = (status == "error").then(|| message.clone().unwrap_or_default());
     let _ = app.emit("text-analysis-finished", TextAnalysisFinished { status, message });
+    trouble
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_text_thresholds(root: String, word_threshold: u32, area_threshold: f32) -> Result<LibraryView, String> {
     let root_buf = root_path(&root)?;
-    // Cross-process: image-viewer-tauri writes this same sidecar, and so does
-    // a second instance of this app. Held for the whole read-modify-write.
-    let _sidecar_lock = SidecarLock::acquire(&root_buf);
-    let mut config = load_library_config(&root_buf);
-    config.ocr_word_threshold = Some(word_threshold);
-    config.ocr_area_threshold = Some(area_threshold.clamp(0.0, 1.0));
-    reclassify_text_categories(&mut config);
-    save_library_config(&root_buf, &config)?;
-    scan_and_reconcile(&root_buf)
+    change_and_rescan(&root_buf, |config| {
+        config.ocr_word_threshold = Some(word_threshold);
+        config.ocr_area_threshold = Some(area_threshold.clamp(0.0, 1.0));
+        reclassify_text_categories(config);
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -2852,7 +2936,8 @@ fn cancel_text_extraction(control: tauri::State<'_, OcrTextControl>) -> Result<(
 // false — it means "extract everything outstanding" and always has. The Extracted Text panel passes
 // true, because the number it offers to act on is a High Text number: running the other 783 images
 // as well would do work the panel never mentioned and finish reporting a count nobody asked about.
-fn run_text_extraction(app: &AppHandle, root_buf: &Path, force: bool, indexed_only: bool, scope: &RunScope) {
+/// Returns what went wrong when the pass ended with an error: the nightly run has nobody to hear its event.
+fn run_text_extraction(app: &AppHandle, root_buf: &Path, force: bool, indexed_only: bool, scope: &RunScope) -> Option<String> {
     let control = app.state::<OcrTextControl>();
     let is_cancelled = || control.cancel.load(Ordering::SeqCst);
 
@@ -2939,10 +3024,12 @@ fn run_text_extraction(app: &AppHandle, root_buf: &Path, force: bool, indexed_on
         Ok((status, message)) => (status.to_string(), message),
         Err(error) => ("error".to_string(), Some(error)),
     };
+    let trouble = (status == "error").then(|| message.clone().unwrap_or_default());
     let _ = app.emit("text-extraction-finished", TextAnalysisFinished { status, message });
+    trouble
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn add_manual_source_folder(root: String, folder_path: String) -> Result<LibraryView, String> {
     let root = root_path(&root)?;
     let folder = PathBuf::from(&folder_path);
@@ -2959,15 +3046,12 @@ fn add_manual_source_folder(root: String, folder_path: String) -> Result<Library
     }
     let name = relative.to_string_lossy().to_string();
 
-    // Cross-process: image-viewer-tauri writes this same sidecar, and so does
-    // a second instance of this app. Held for the whole read-modify-write.
-    let _sidecar_lock = SidecarLock::acquire(&root);
-    let mut config = load_library_config(&root);
-    if !config.manual_source_folders.iter().any(|item| item == &name) {
-        config.manual_source_folders.push(name);
-        save_library_config(&root, &config)?;
-    }
-    scan_and_reconcile(&root)
+    change_and_rescan(&root, |config| {
+        if !config.manual_source_folders.contains(&name) {
+            config.manual_source_folders.push(name);
+        }
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3063,18 +3147,18 @@ fn text_index_staleness(root: &Path, index: &text_index::TextIndex) -> Option<St
     None
 }
 
-fn build_text_index_for(root: &Path, config: &LibraryConfig) -> text_index::TextIndex {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default();
-    text_index::build(
-        &text_index_sources(config),
+fn build_text_index_for(root: &Path) -> Result<text_index::TextIndex, String> {
+    // Before the library is loaded: what is saved after that has to leave the index out of date.
+    let as_of = system_time_ms(SystemTime::now());
+    let config = load_library_config(root);
+    check_readable(root, &config)?;
+    Ok(text_index::build(
+        &text_index_sources(&config),
         &text_dir_path(root),
-        &indexed_categories(config),
-        now_ms,
+        &indexed_categories(&config),
+        as_of,
         &now_iso(),
-    )
+    ))
 }
 
 /// The parsed index, kept in memory between commands. Reparsing a multi-megabyte postings table on
@@ -3083,12 +3167,17 @@ fn build_text_index_for(root: &Path, config: &LibraryConfig) -> text_index::Text
 #[derive(Default)]
 struct TextIndexCache {
     inner: std::sync::Mutex<Option<(PathBuf, text_index::TextIndex)>>,
+    building: std::sync::Mutex<()>,
 }
 
 /// Loads the index, building it when missing or stale. Building is allowed unprompted — it is
 /// derived wholly from files already on disk. Running OCR is NOT, and never happens here: an
 /// implicit extraction is thousands of model-free but minutes-long OCR calls nobody asked for.
+///
+/// One at a time: the panel asks for its hits, its timeline and its topics at once, and a build takes 10 s on
+/// 30,000 texts. Whoever waited finds it done.
 fn text_index_for(root: &Path, cache: &TextIndexCache) -> Result<text_index::TextIndex, String> {
+    let _building = cache.building.lock();
     if let Ok(guard) = cache.inner.lock() {
         if let Some((cached_root, index)) = guard.as_ref() {
             if cached_root == root && text_index_staleness(root, index).is_none() {
@@ -3106,8 +3195,7 @@ fn text_index_for(root: &Path, cache: &TextIndexCache) -> Result<text_index::Tex
     let index = match fresh {
         Some(index) => index,
         None => {
-            let config = load_library_config(root);
-            let built = build_text_index_for(root, &config);
+            let built = build_text_index_for(root)?;
             text_index::save(root, &built)?;
             built
         }
@@ -3153,15 +3241,20 @@ struct TextStatusView {
     span_to: Option<String>,
 }
 
-#[tauri::command]
-fn get_text_status(root: String, cache: tauri::State<'_, TextIndexCache>) -> Result<TextStatusView, String> {
-    let root = root_path(&root)?;
-    let config = load_library_config(&root);
-    let categories = indexed_categories(&config);
+/// How much of what the text index covers has been read, and how much of the rest a run could reach.
+struct TextCoverage {
+    in_scope: usize,
+    extracted: usize,
+    /// Not read yet, and in no folder or category that is left out of analysis.
+    reachable_pending: usize,
+    blocked_folders: std::collections::BTreeSet<String>,
+}
 
-    // Mirrors `AnalysisScope` deliberately, off the stored records rather than a scan — the panel
-    // must not pay for a rescan to answer "how much of this could I actually run".
-    let excluded_categories = excluded_analysis_categories(&config);
+/// Mirrors `AnalysisScope` deliberately, off the stored records rather than a scan — neither the panel nor `icat`
+/// should pay for a rescan to answer "how much of this could I actually run".
+fn text_coverage(root: &Path, config: &LibraryConfig) -> TextCoverage {
+    let categories = indexed_categories(config);
+    let excluded_categories = excluded_analysis_categories(config);
     let excluded_folders: std::collections::HashSet<&str> = config
         .excluded_analysis_folders
         .iter()
@@ -3173,7 +3266,7 @@ fn get_text_status(root: String, cache: tauri::State<'_, TextIndexCache>) -> Res
     let mut reachable_pending = 0usize;
     let mut blocked_folders: std::collections::BTreeSet<String> = Default::default();
 
-    let marked = marked_images(&root);
+    let marked = marked_images(root);
     for (hash, record) in &config.images {
         let category = record.category.clone().unwrap_or_default();
         if !categories.contains(&category) {
@@ -3201,6 +3294,17 @@ fn get_text_status(root: String, cache: tauri::State<'_, TextIndexCache>) -> Res
         }
         reachable_pending += 1;
     }
+
+    TextCoverage { in_scope, extracted, reachable_pending, blocked_folders }
+}
+
+#[tauri::command(async)]
+fn get_text_status(root: String, cache: tauri::State<'_, TextIndexCache>) -> Result<TextStatusView, String> {
+    let root = root_path(&root)?;
+    let config = load_library_config(&root);
+    let categories = indexed_categories(&config);
+    let TextCoverage { in_scope, extracted, reachable_pending, blocked_folders } = text_coverage(&root, &config);
+    let excluded_categories = excluded_analysis_categories(&config);
 
     let blocked_categories: Vec<String> = categories
         .iter()
@@ -3243,14 +3347,14 @@ fn get_text_status(root: String, cache: tauri::State<'_, TextIndexCache>) -> Res
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn build_text_index(
     root: String,
     cache: tauri::State<'_, TextIndexCache>,
 ) -> Result<text_index::BuildReport, String> {
     let root = root_path(&root)?;
-    let config = load_library_config(&root);
-    let index = build_text_index_for(&root, &config);
+    let _building = cache.building.lock();
+    let index = build_text_index_for(&root)?;
     text_index::save(&root, &index)?;
     let report = index.report.clone();
     if let Ok(mut guard) = cache.inner.lock() {
@@ -3321,7 +3425,7 @@ impl TextQueryArgs {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn search_text(
     root: String,
     args: TextQueryArgs,
@@ -3368,7 +3472,7 @@ fn search_text(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_text_timeline(
     root: String,
     args: TextQueryArgs,
@@ -3409,7 +3513,7 @@ struct TopicStatusView {
     top_notable: Vec<(String, usize)>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_topic_status(
     root: String,
     bucket_hours: u32,
@@ -3488,7 +3592,7 @@ fn run_topic_generation(app: &AppHandle, root: &Path, width_hours: u32, force: b
 
         let texts = text_dir_path(root);
         let buckets = text_index::timeline(&index, &text_index::QueryOptions::default(), width_hours, true);
-        let mut file = topics::load(root);
+        let file = topics::load(root);
         let pending: Vec<text_index::Bucket> =
             topics::pending(&buckets, &file, width_hours, force).into_iter().cloned().collect();
 
@@ -3499,6 +3603,11 @@ fn run_topic_generation(app: &AppHandle, root: &Path, width_hours: u32, force: b
             ));
         }
 
+        if file.unreadable.is_some() {
+            // Refused, and says why — before a model call is spent on an answer that could not be saved.
+            topics::save(root, &file)?;
+        }
+
         let agent = vision::build_agent();
         let total = pending.len();
         let mut processed = 0usize;
@@ -3507,13 +3616,11 @@ fn run_topic_generation(app: &AppHandle, root: &Path, width_hours: u32, force: b
         // One bucket per step of `processed`; an interrupted one is asked again.
         while let Some(bucket) = pending.get(processed) {
             if is_cancelled() {
-                topics::save(root, &file)?;
                 return Ok(("cancelled", Some(format!("Stopped after {processed} of {total}."))));
             }
             // One bucket is one model call, so an unheeded brake here is one aborted load per
             // remaining bucket. Same check, same reason, as Describe's loop.
             if let Some(brake) = llm_brake::held() {
-                topics::save(root, &file)?;
                 match llm_brake::wait_out(brake, &is_cancelled, &|_| {}) {
                     llm_brake::Waited::Released => {}
                     llm_brake::Waited::Cancelled => continue,
@@ -3566,7 +3673,6 @@ fn run_topic_generation(app: &AppHandle, root: &Path, width_hours: u32, force: b
             let reply = match reply {
                 Interrupted::Done(reply) => reply,
                 Interrupted::Cancelled => {
-                    topics::save(root, &file)?;
                     return Ok(("cancelled", Some(format!("Stopped after {processed} of {total}."))));
                 }
                 Interrupted::Lost => Err(format!("Topic worker for {} ended without a result.", bucket.id)),
@@ -3583,9 +3689,9 @@ fn run_topic_generation(app: &AppHandle, root: &Path, width_hours: u32, force: b
                             topics: topic_list.clone(),
                         },
                     );
-                    topics::record(
-                        &mut file, width_hours, bucket, topic_list, notable, sampled, &model, &now_iso(),
-                    );
+                    // Kept per bucket rather than at the end. A bucket costs a model call; losing forty of them
+                    // to a crash on the forty-first is not a trade worth making for one write of a small file.
+                    topics::keep(root, width_hours, bucket, topic_list, notable, sampled, &model, &now_iso())?;
                 }
                 Err(error) => {
                     // Uncached, for the reason Describe's failure path gives: the likeliest
@@ -3610,10 +3716,6 @@ fn run_topic_generation(app: &AppHandle, root: &Path, width_hours: u32, force: b
             }
 
             processed += 1;
-            // Checkpointed per bucket rather than at the end. A bucket costs a model call; losing
-            // forty of them to a crash on the forty-first is not a trade worth making for one write
-            // of a file this small.
-            topics::save(root, &file)?;
         }
 
         let message = if failures > 0 {
@@ -3659,7 +3761,7 @@ struct TextDocumentView {
     members: Vec<TextGroupMemberView>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_image_text(
     root: String,
     hash: String,
@@ -3719,7 +3821,7 @@ fn get_image_text(
 
 /// Assigns a category to every hash given. Separate from `assign_category` because the panel acts
 /// on a whole result set, and doing that one IPC call at a time would rewrite the sidecar per image.
-#[tauri::command]
+#[tauri::command(async)]
 fn categorize_images(root: String, hashes: Vec<String>, category: String) -> Result<usize, String> {
     let root = root_path(&root)?;
     // Cross-process: image-viewer-tauri writes this same sidecar, and so does a second instance of
@@ -3750,7 +3852,7 @@ fn categorize_images(root: String, hashes: Vec<String>, category: String) -> Res
     Ok(changed)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_text_index_folder_included(root: String, folder_name: String, included: bool) -> Result<(), String> {
     let root = root_path(&root)?;
     let _sidecar_lock = SidecarLock::acquire(&root);
@@ -3763,46 +3865,37 @@ fn set_text_index_folder_included(root: String, folder_name: String, included: b
     save_library_config(&root, &config)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_manual_source_folder(root: String, folder_name: String) -> Result<LibraryView, String> {
     let root = root_path(&root)?;
-    // Cross-process: image-viewer-tauri writes this same sidecar, and so does
-    // a second instance of this app. Held for the whole read-modify-write.
-    let _sidecar_lock = SidecarLock::acquire(&root);
-    let mut config = load_library_config(&root);
-    config.manual_source_folders.retain(|item| item != &folder_name);
-    save_library_config(&root, &config)?;
-    scan_and_reconcile(&root)
+    change_and_rescan(&root, |config| {
+        config.manual_source_folders.retain(|item| item != &folder_name);
+        Ok(())
+    })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_folder_analysis_included(root: String, folder_name: String, included: bool) -> Result<LibraryView, String> {
     let root = root_path(&root)?;
-    // Cross-process: image-viewer-tauri writes this same sidecar, and so does
-    // a second instance of this app. Held for the whole read-modify-write.
-    let _sidecar_lock = SidecarLock::acquire(&root);
-    let mut config = load_library_config(&root);
-    config.excluded_analysis_folders.retain(|item| item != &folder_name);
-    if !included {
-        config.excluded_analysis_folders.push(folder_name);
-    }
-    save_library_config(&root, &config)?;
-    scan_and_reconcile(&root)
+    change_and_rescan(&root, |config| {
+        config.excluded_analysis_folders.retain(|item| item != &folder_name);
+        if !included {
+            config.excluded_analysis_folders.push(folder_name);
+        }
+        Ok(())
+    })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_category_analysis_included(root: String, category_name: String, included: bool) -> Result<LibraryView, String> {
     let root = root_path(&root)?;
-    // Cross-process: image-viewer-tauri writes this same sidecar, and so does
-    // a second instance of this app. Held for the whole read-modify-write.
-    let _sidecar_lock = SidecarLock::acquire(&root);
-    let mut config = load_library_config(&root);
-    config.excluded_analysis_categories.retain(|item| item != &category_name);
-    if !included {
-        config.excluded_analysis_categories.push(category_name);
-    }
-    save_library_config(&root, &config)?;
-    scan_and_reconcile(&root)
+    change_and_rescan(&root, |config| {
+        config.excluded_analysis_categories.retain(|item| item != &category_name);
+        if !included {
+            config.excluded_analysis_categories.push(category_name);
+        }
+        Ok(())
+    })
 }
 
 /// The set of categories switched OFF for analysis. Images whose current category is in this set are
@@ -3841,75 +3934,69 @@ fn category_is_excluded(
             .unwrap_or(false)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_category(root: String, name: String) -> Result<LibraryView, String> {
     let root = root_path(&root)?;
     let name = validate_child_name(&name, "Category")?;
-    // Cross-process: image-viewer-tauri writes this same sidecar, and so does
-    // a second instance of this app. Held for the whole read-modify-write.
-    let _sidecar_lock = SidecarLock::acquire(&root);
-    let mut config = load_library_config(&root);
-    if config.categories.iter().any(|item| item.eq_ignore_ascii_case(&name)) {
-        return Err("A category with that name already exists.".to_string());
-    }
-    config.categories.push(name);
-    save_library_config(&root, &config)?;
-    scan_and_reconcile(&root)
+    change_and_rescan(&root, |config| {
+        if config.categories.iter().any(|item| item.eq_ignore_ascii_case(&name)) {
+            return Err("A category with that name already exists.".to_string());
+        }
+        config.categories.push(name);
+        Ok(())
+    })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rename_category(root: String, old_name: String, new_name: String) -> Result<LibraryView, String> {
     let root = root_path(&root)?;
     let new_name = validate_child_name(&new_name, "Category")?;
-    // Cross-process: image-viewer-tauri writes this same sidecar, and so does
-    // a second instance of this app. Held for the whole read-modify-write.
-    let _sidecar_lock = SidecarLock::acquire(&root);
-    let mut config = load_library_config(&root);
-
-    if !config.categories.iter().any(|item| item == &old_name) {
-        return Err("Category does not exist.".to_string());
-    }
-    if old_name != new_name && config.categories.iter().any(|item| item.eq_ignore_ascii_case(&new_name)) {
-        return Err("A category with that name already exists.".to_string());
-    }
-
-    for item in config.categories.iter_mut() {
-        if item == &old_name {
-            *item = new_name.clone();
-        }
-    }
-    for record in config.images.values_mut() {
-        if record.category.as_deref() == Some(old_name.as_str()) {
-            record.category = Some(new_name.clone());
-        }
-    }
-    save_library_config(&root, &config)?;
-    scan_and_reconcile(&root)
+    change_and_rescan(&root, |config| rename_category_in(config, &old_name, &new_name))
 }
 
-#[tauri::command]
-fn delete_category(root: String, name: String) -> Result<LibraryView, String> {
-    let root = root_path(&root)?;
-    // Cross-process: image-viewer-tauri writes this same sidecar, and so does
-    // a second instance of this app. Held for the whole read-modify-write.
-    let _sidecar_lock = SidecarLock::acquire(&root);
-    let mut config = load_library_config(&root);
-    config.categories.retain(|item| item != &name);
-    for record in config.images.values_mut() {
-        if record.category.as_deref() == Some(name.as_str()) {
-            record.category = None;
-            record.classified_by = None;
+fn rename_category_in(config: &mut LibraryConfig, old_name: &str, new_name: &str) -> Result<(), String> {
+    if !config.categories.iter().any(|item| item == old_name) {
+        return Err("Category does not exist.".to_string());
+    }
+    let taken = |item: &String| item != old_name && item.eq_ignore_ascii_case(new_name);
+    if config.categories.iter().any(taken) {
+        return Err("A category with that name already exists.".to_string());
+    }
+    // The switches go by name too: a category left out of analysis stays left out under its new name.
+    let lists = [&mut config.categories, &mut config.excluded_analysis_categories];
+    for item in lists.into_iter().chain(config.text_index_categories.as_mut()).flatten() {
+        if item == old_name {
+            *item = new_name.to_string();
         }
     }
-    save_library_config(&root, &config)?;
-    scan_and_reconcile(&root)
+    for record in config.images.values_mut() {
+        if record.category.as_deref() == Some(old_name) {
+            record.category = Some(new_name.to_string());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn delete_category(root: String, name: String) -> Result<LibraryView, String> {
+    let root = root_path(&root)?;
+    change_and_rescan(&root, |config| {
+        config.categories.retain(|item| item != &name);
+        for record in config.images.values_mut() {
+            if record.category.as_deref() == Some(name.as_str()) {
+                record.category = None;
+                record.classified_by = None;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Records one manual classification and nothing else. Deliberately does NOT return a `LibraryView`:
 /// re-scanning to answer a single click meant re-reading every image in the library and shipping the
 /// whole thing back over IPC. The caller already knows which image changed and patches its own copy,
 /// so this only persists the edit and reports the timestamp it stamped.
-#[tauri::command]
+#[tauri::command(async)]
 fn assign_category(root: String, hash: String, category: Option<String>) -> Result<AssignResult, String> {
     let root = root_path(&root)?;
     // Cross-process: image-viewer-tauri writes this same sidecar, and so does
@@ -4319,9 +4406,11 @@ fn sort_waiting(app: AppHandle, control: tauri::State<'_, VisionControl>, root: 
     let app = main_handle(&app);
     std::thread::spawn(move || {
         let stopped = || app.state::<VisionControl>().cancel.load(Ordering::SeqCst);
-        let (status, message) = match catch_up_sorting(&app, &root, &stopped) {
-            Ok(sorted) => (if stopped() { "cancelled" } else { "completed" }, format!("Went through {sorted} image{}.", if sorted == 1 { "" } else { "s" })),
-            Err(error) => ("error", error),
+        let (sorted, trouble) = catch_up_sorting(&app, &root, &stopped);
+        let message = format!("Went through {}.", plural(sorted, "image", "images"));
+        let (status, message) = match trouble {
+            Some(trouble) => ("error", format!("{message} {trouble}")),
+            None => (if stopped() { "cancelled" } else { "completed" }, message),
         };
         app.state::<VisionControl>().running.store(false, Ordering::SeqCst);
         let _ = app.emit("vision-analysis-finished", TextAnalysisFinished { status: status.to_string(), message: Some(message) });
@@ -4465,6 +4554,7 @@ fn refresh_search_index(app: AppHandle, root: String) -> Result<bool, String> {
         let say = |progress: SearchIndexProgress| {
             let _ = app.emit("search-index-progress", progress);
         };
+        let as_of = search::stamp(&root);
         let config = load_library_config(&root);
         // An empty stand-in would empty the index too.
         if let Some(error) = config.unreadable {
@@ -4472,7 +4562,7 @@ fn refresh_search_index(app: AppHandle, root: String) -> Result<bool, String> {
             return;
         }
         let sources = search_sources(&config);
-        let result = search::sync(&root, &sources, |done, total| {
+        let result = search::sync(&root, &as_of, &sources, |done, total| {
             say(SearchIndexProgress { done, total, finished: false, error: None });
         });
         say(match result {
@@ -4500,23 +4590,33 @@ fn find_images(root: &Path, query: &str, snippets: usize) -> Result<search::Foun
         return Ok(search::Found::default());
     }
     let found = search::find(root, &query, snippets)?;
-    if query.ratings.is_empty() {
+    if query.ratings.is_empty() && query.unwanted_ratings.is_empty() {
         return Ok(found.unwrap_or_default());
     }
     let ratings = records::shared(root);
-    let wanted = |hash: &str| {
-        ratings.get(hash).is_some_and(|rated| query.ratings.iter().any(|name| rated.rating.key().starts_with(name.as_str())))
+    // An image nobody has rated yet has none of the ratings: not found by `rating:`, not left out by `-rating:`.
+    let is_one_of = |hash: &str, names: &[String]| {
+        ratings.get(hash).is_some_and(|rated| names.iter().any(|name| rated.rating.key().starts_with(name.as_str())))
     };
-    Ok(match found {
-        Some(mut found) => {
-            found.hits.retain(|hit| wanted(&hit.hash));
-            found
-        }
-        None => search::Found {
-            hits: ratings.keys().filter(|hash| wanted(hash)).map(|hash| search::Hit { hash: hash.clone(), snippet: None }).collect(),
-            loose: false,
-        },
-    })
+    let wanted = |hash: &str| {
+        (query.ratings.is_empty() || is_one_of(hash, &query.ratings)) && !is_one_of(hash, &query.unwanted_ratings)
+    };
+    if let Some(mut found) = found {
+        found.hits.retain(|hit| wanted(&hit.hash));
+        return Ok(found);
+    }
+    // No word to go by, so every image is a candidate, and the order is the newest first.
+    let unwanted = search::unwanted_hits(root, &query)?;
+    let config = load_library_config(root);
+    let mut hits: Vec<(&String, u64)> = config
+        .images
+        .iter()
+        .filter(|(hash, record)| !record.last_known_path.is_empty() && wanted(hash) && !unwanted.contains(*hash))
+        .map(|(hash, record)| (hash, record.modified_ms.unwrap_or(0)))
+        .collect();
+    hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let hits = hits.into_iter().map(|(hash, _)| search::Hit { hash: hash.clone(), snippet: None }).collect();
+    Ok(search::Found { hits, loose: false })
 }
 
 /// Puts refused and unusable answers back in Describe's queue — after picking another model, say.
@@ -5013,7 +5113,7 @@ fn collect_import_sources(path: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 ///
 /// Copies rather than moves: the sources belong to something else (a download folder, a phone dump,
 /// another tool's output) and emptying them out from under their owner isn't this app's call.
-#[tauri::command]
+#[tauri::command(async)]
 fn import_images(root: String, target_folder: String, paths: Vec<String>) -> Result<ImportReport, String> {
     let root_buf = root_path(&root)?;
     let target_name = validate_child_name(&target_folder, "Folder")?;
@@ -5088,19 +5188,30 @@ fn import_images(root: String, target_folder: String, paths: Vec<String>) -> Res
     })
 }
 
-/// Moves one image file into `target_folder`.
+/// Where an image went, for the window to change that one image: a scan of the whole library takes 15 seconds.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MovedImage {
+    path: String,
+    relative_path: String,
+    name: String,
+    source_folder: String,
+}
+
+/// Moves one image file into `target_folder`, which becomes a source folder if it is none: the library shows no
+/// image outside those.
 ///
 /// `relative_path` identifies *which file* to move. It can't be derived from the hash: records are
 /// keyed by hash, so duplicate files share one record whose `last_known_path` points at whichever
 /// copy the last scan happened to visit. Resolving the file from the record therefore moved the
 /// wrong copy — click Move on one duplicate and a different one silently moved instead.
-#[tauri::command]
+#[tauri::command(async)]
 fn move_image(
     root: String,
     hash: String,
     relative_path: String,
     target_folder: String,
-) -> Result<LibraryView, String> {
+) -> Result<MovedImage, String> {
     let root_buf = root_path(&root)?;
 
     // The path comes from the frontend, so confine it to the library before touching the disk.
@@ -5117,45 +5228,62 @@ fn move_image(
     if !canonical_source.is_file() {
         return Err("Source file no longer exists at the known path.".to_string());
     }
-    let source = canonical_source;
 
-    let target_name = validate_child_name(&target_folder, "Folder")?;
+    let typed = validate_child_name(&target_folder, "Folder")?;
+    if typed.starts_with('.') {
+        return Err("A folder that starts with a dot is never shown in the library.".to_string());
+    }
+    // To Windows "kela" and "Kela" are one folder, and paths are compared with the name it has.
+    let existing = fs::read_dir(&root_buf)
+        .map_err(|error| format!("Failed to read root folder: {error}"))?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .find(|name| name.to_lowercase() == typed.to_lowercase());
+    let is_new = existing.is_none();
+    let target_name = existing.unwrap_or(typed);
     let target_dir = root_buf.join(&target_name);
+
+    // Before the file moves: a scan that saves between the move and the record's new path would find neither, and
+    // forget the image. Cross-process, like every write of the sidecar.
+    let _sidecar_lock = SidecarLock::acquire(&root_buf);
+    let mut config = load_library_config(&root_buf);
+    check_readable(&root_buf, &config)?;
     fs::create_dir_all(&target_dir).map_err(|error| format!("Failed to create target folder: {error}"))?;
 
-    let file_name = path_name(&source);
-    // `source` is canonicalized (`\\?\D:\...` on Windows) so it can never compare equal to a plain
-    // `target_dir.join(name)`. Compare canonical parent to canonical target instead, or a file
-    // already sitting in the destination would be "moved" onto itself as a spurious " (2)" copy.
+    // Both canonical (`\\?\D:\...` on Windows), or a file already sitting in the destination would be "moved"
+    // onto itself as a spurious " (2)" copy.
     let canonical_target = target_dir
         .canonicalize()
         .map_err(|error| format!("Failed to resolve target folder: {error}"))?;
-    let destination = if source.parent() == Some(canonical_target.as_path()) {
-        source.clone()
+    let destination = if canonical_source.parent() == Some(canonical_target.as_path()) {
+        source
     } else {
-        let candidate = unique_destination(&target_dir, &file_name);
-        fs::rename(&source, &candidate).map_err(|error| format!("Failed to move file: {error}"))?;
+        let candidate = unique_destination(&target_dir, &path_name(&canonical_source));
+        if let Err(error) = fs::rename(&canonical_source, &candidate) {
+            if is_new {
+                let _ = fs::remove_dir(&target_dir);
+            }
+            return Err(format!("Failed to move file: {error}"));
+        }
         candidate
     };
+    let name = path_name(&destination);
+    let new_relative = format!("{target_name}/{name}");
 
-    let new_relative = destination
-        .strip_prefix(&root_buf)
-        .map(|value| value.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| format!("{target_name}/{}", path_name(&destination)));
-
-    // Cross-process: image-viewer-tauri writes this same sidecar, and so does
-    // a second instance of this app. Held for the whole read-modify-write.
-    let _sidecar_lock = SidecarLock::acquire(&root_buf);
-    let mut config = load_library_config(&root_buf);
     if let Some(record) = config.images.get_mut(&hash) {
         // Only re-point the record if it was tracking the file we actually moved; with duplicates it
         // may be tracking a different copy, which is still exactly where it was.
         if record.last_known_path == relative_path {
-            record.last_known_path = new_relative;
+            record.last_known_path = new_relative.clone();
         }
     }
-    save_library_config(&root_buf, &config)?;
-    scan_and_reconcile(&root_buf)
+    if !detect_source_folders(&root_buf, &config)?.iter().any(|(folder, _)| *folder == target_name) {
+        config.manual_source_folders.push(target_name.clone());
+    }
+    save_library_config(&root_buf, &config)
+        .map_err(|error| format!("The file is in {target_name} now, but the library could not be saved: {error}"))?;
+    Ok(MovedImage { path: destination.to_string_lossy().to_string(), relative_path: new_relative, name, source_folder: target_name })
 }
 
 #[tauri::command]
@@ -5231,7 +5359,7 @@ fn get_nsfw_model_info(app: AppHandle) -> Result<NsfwModelInfo, String> {
     nsfw_model_info(&app)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn download_nsfw_model(app: AppHandle) -> Result<NsfwModelDownloadReport, String> {
     if nsfw_model_path(&app).is_some() {
         return Ok(NsfwModelDownloadReport {
@@ -5596,7 +5724,8 @@ fn reclassify_nsfw_categories(config: &mut LibraryConfig) {
     }
 }
 
-fn run_nsfw_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunScope) {
+/// Returns what went wrong when the pass ended with an error: the nightly run has nobody to hear its event.
+fn run_nsfw_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunScope) -> Option<String> {
     let control = app.state::<NsfwControl>();
     let is_cancelled = || control.cancel.load(Ordering::SeqCst);
 
@@ -5630,6 +5759,7 @@ fn run_nsfw_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunS
         let mut results: Vec<(String, f32, f32, Vec<String>)> = Vec::new();
         let started = std::time::Instant::now();
         let mut done = 0usize;
+        let mut unreadable = 0usize;
 
         for (index, (hash, path, name)) in pending.iter().enumerate() {
             if is_cancelled() {
@@ -5642,8 +5772,9 @@ fn run_nsfw_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunS
             // `Session` would have to be moved in and out of a worker thread for every image.
             match analyze_image_nsfw(&mut session, Path::new(path)) {
                 Ok(stats) => results.push((hash.clone(), stats.score, stats.suggestive, stats.labels)),
+                // Not given a score: 0 means "looked at, and nothing found".
                 Err(e) => {
-                    results.push((hash.clone(), 0.0, 0.0, vec![format!("NSFW analysis error: {e}")]));
+                    unreadable += 1;
                     eprintln!("NSFW analysis failed for {path}: {e}");
                 }
             }
@@ -5665,7 +5796,11 @@ fn run_nsfw_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunS
         commit_nsfw_results(root_buf, &mut results)?;
         pass_timings::record(app, "nsfw", done, started.elapsed());
 
-        let message = if total == 0 { Some("No images needed NSFW analysis.".to_string()) } else { None };
+        let message = match (total, unreadable) {
+            (0, _) => Some("No images needed NSFW analysis.".to_string()),
+            (_, 0) => None,
+            _ => Some(format!("{} could not be read and will be tried again next time.", plural(unreadable, "image", "images"))),
+        };
         Ok((if cancelled { "cancelled" } else { "completed" }, message))
     })();
 
@@ -5675,7 +5810,9 @@ fn run_nsfw_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunS
         Ok((s, m)) => (s.to_string(), m),
         Err(e) => ("error".to_string(), Some(e)),
     };
+    let trouble = (status == "error").then(|| message.clone().unwrap_or_default());
     let _ = app.emit("nsfw-analysis-finished", TextAnalysisFinished { status, message });
+    trouble
 }
 
 #[tauri::command]
@@ -5712,30 +5849,26 @@ fn cancel_nsfw_analysis(control: tauri::State<'_, NsfwControl>) -> Result<(), St
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_nsfw_threshold(root: String, threshold: f32) -> Result<LibraryView, String> {
     let root_buf = root_path(&root)?;
-    // Cross-process: image-viewer-tauri writes this same sidecar, and so does
-    // a second instance of this app. Held for the whole read-modify-write.
-    let _sidecar_lock = SidecarLock::acquire(&root_buf);
-    let mut config = load_library_config(&root_buf);
-    config.nsfw_score_threshold = Some(threshold.clamp(0.0, 1.0));
-    reclassify_nsfw_categories(&mut config);
-    reclassify_text_categories(&mut config);
-    save_library_config(&root_buf, &config)?;
-    scan_and_reconcile(&root_buf)
+    change_and_rescan(&root_buf, |config| {
+        config.nsfw_score_threshold = Some(threshold.clamp(0.0, 1.0));
+        reclassify_nsfw_categories(config);
+        reclassify_text_categories(config);
+        Ok(())
+    })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_suggestive_threshold(root: String, threshold: f32) -> Result<LibraryView, String> {
     let root_buf = root_path(&root)?;
-    let _sidecar_lock = SidecarLock::acquire(&root_buf);
-    let mut config = load_library_config(&root_buf);
-    config.suggestive_score_threshold = Some(threshold.clamp(0.0, 1.0));
-    reclassify_nsfw_categories(&mut config);
-    reclassify_text_categories(&mut config);
-    save_library_config(&root_buf, &config)?;
-    scan_and_reconcile(&root_buf)
+    change_and_rescan(&root_buf, |config| {
+        config.suggestive_score_threshold = Some(threshold.clamp(0.0, 1.0));
+        reclassify_nsfw_categories(config);
+        reclassify_text_categories(config);
+        Ok(())
+    })
 }
 
 fn validate_time_of_day(value: &str) -> Result<String, String> {
@@ -6080,21 +6213,21 @@ fn set_auto_refresh_settings(
             "The title-reading time limit must be {MAX_VISION_LIMIT_MINUTES} minutes or less (0 = no limit)."
         ));
     }
-    let mut settings = load_app_settings(&app);
-    settings.auto_refresh_enabled = enabled;
-    settings.auto_refresh_time = Some(time.clone());
-    settings.auto_refresh_roots = roots;
-    settings.auto_refresh_nsfw = Some(run_nsfw);
-    settings.auto_refresh_text_analysis = Some(run_text_analysis);
-    settings.auto_refresh_text_extraction = Some(run_text_extraction);
-    settings.auto_refresh_vision = Some(run_vision);
-    settings.auto_refresh_vision_minutes = Some(vision_minutes);
-    settings.auto_refresh_titles = Some(run_titles);
-    settings.auto_refresh_titles_minutes = Some(titles_minutes);
-    settings.auto_refresh_gpu_wait = Some(gpu_wait);
-    settings.auto_refresh_low_priority = Some(low_priority);
-    settings.auto_refresh_toast = Some(toast);
-    save_app_settings(&app, &settings)?;
+    change_app_settings(&app, |settings| {
+        settings.auto_refresh_enabled = enabled;
+        settings.auto_refresh_time = Some(time.clone());
+        settings.auto_refresh_roots = roots;
+        settings.auto_refresh_nsfw = Some(run_nsfw);
+        settings.auto_refresh_text_analysis = Some(run_text_analysis);
+        settings.auto_refresh_text_extraction = Some(run_text_extraction);
+        settings.auto_refresh_vision = Some(run_vision);
+        settings.auto_refresh_vision_minutes = Some(vision_minutes);
+        settings.auto_refresh_titles = Some(run_titles);
+        settings.auto_refresh_titles_minutes = Some(titles_minutes);
+        settings.auto_refresh_gpu_wait = Some(gpu_wait);
+        settings.auto_refresh_low_priority = Some(low_priority);
+        settings.auto_refresh_toast = Some(toast);
+    })?;
     configure_scheduled_task(enabled, &time)?;
     Ok(auto_refresh_settings_view(&app))
 }
@@ -6298,7 +6431,7 @@ struct AutoRunQueue {
 }
 
 /// What tonight's run would find waiting for it, counted off the last scan of each folder.
-#[tauri::command]
+#[tauri::command(async)]
 fn get_auto_refresh_queue(app: AppHandle) -> AutoRunQueue {
     let settings = load_app_settings(&app);
     let bits = scheduled_pass_bits(&settings);
@@ -6377,6 +6510,22 @@ fn cancel_all_passes(app: &AppHandle) {
     app.state::<VisionControl>().cancel.store(true, Ordering::SeqCst);
 }
 
+/// Clears the way for one pass of the run, unless the run has been asked to stop. The supervisor marks the run
+/// and raises the passes' flags under this same lock, so no Stop is wiped by the next pass starting.
+fn begin_pass(shared: &Arc<Mutex<auto_run::RunState>>, running: &AtomicBool, cancel: &AtomicBool) -> bool {
+    let Ok(state) = shared.lock() else { return false };
+    if state.cancel_requested {
+        return false;
+    }
+    running.store(true, Ordering::SeqCst);
+    cancel.store(false, Ordering::SeqCst);
+    true
+}
+
+fn stop_requested(shared: &Arc<Mutex<auto_run::RunState>>) -> bool {
+    shared.lock().map_or(true, |state| state.cancel_requested)
+}
+
 /// Publishes the run's state once a second, and is the one place that acts on the two things that
 /// can stop it from outside the passes themselves: a stop requested by the GUI, and the vision
 /// pass's time limit.
@@ -6416,6 +6565,7 @@ fn spawn_run_supervisor(app: &AppHandle, shared: &Arc<Mutex<auto_run::RunState>>
             } else if works && window.is_some_and(|w| !w.active) && !state.cancel_requested {
                 // The window closed before the descriptions began.
                 state.cancel_requested = true;
+                state.window_closed = true;
                 state.label = "Stopping — the working window has closed".to_string();
                 cancel_all_passes(&app);
             }
@@ -6581,6 +6731,35 @@ impl PassQueue {
     }
 }
 
+/// Keeps how a run went, for the Automation panel.
+fn save_run_summary(app: &AppHandle, summary: String, no_work: bool) {
+    let saved = change_app_settings(app, |settings| {
+        settings.last_auto_refresh_at = Some(now_iso());
+        settings.last_auto_refresh_summary = Some(summary);
+        settings.last_auto_refresh_no_work = Some(no_work);
+    });
+    if let Err(error) = saved {
+        eprintln!("{error}");
+    }
+}
+
+/// A run that ends with the working window was not cancelled by anybody.
+fn stopped_summary(window_closed: bool, folders_done: usize, total: usize) -> String {
+    let folders = plural(total, "folder", "folders");
+    if window_closed {
+        format!("Stopped when the working window closed, after {folders_done} of {folders}; the rest is left for the next run.")
+    } else {
+        format!("Cancelled after {folders_done} of {folders}.")
+    }
+}
+
+/// The first sentence of a message, with its full stop. A pass's own error runs to several, and the first says
+/// what happened.
+fn first_sentence(message: &str) -> String {
+    let first = message.trim().split_inclusive(". ").next().unwrap_or_default().trim_end();
+    if first.ends_with(['.', '!', '?']) { first.to_string() } else { format!("{first}.") }
+}
+
 fn run_headless_refresh(app: &AppHandle) {
     let settings = load_app_settings(app);
 
@@ -6589,20 +6768,29 @@ fn run_headless_refresh(app: &AppHandle) {
         app.exit(0);
         return;
     }
+    if let Some(error) = &settings.unreadable {
+        // Not "switched off": the defaults say that, and they are all there is.
+        let body = format!("The nightly refresh did not run: its settings file cannot be read ({error}).");
+        eprintln!("{body}");
+        let _ = app.notification().builder().title("Image Categorizer").body(body).show();
+        app.exit(1);
+        return;
+    }
     if !settings.auto_refresh_enabled {
         eprintln!("Auto-refresh is disabled in settings; exiting.");
         app.exit(0);
         return;
     }
 
-    let roots: Vec<String> = settings
-        .auto_refresh_roots
-        .iter()
-        .filter(|root| Path::new(root).is_dir())
-        .cloned()
-        .collect();
+    let (roots, missing): (Vec<String>, Vec<String>) =
+        settings.auto_refresh_roots.iter().cloned().partition(|root| Path::new(root).is_dir());
+    // What went wrong, for the summary: a run that says "Completed 1 folder." over a failed one is believed.
+    let mut problems: Vec<String> = missing.iter().map(|root| format!("{root} was not found.")).collect();
     if roots.is_empty() {
-        eprintln!("No auto-refresh folders configured; exiting.");
+        eprintln!("No auto-refresh folders to work on; exiting.");
+        if !problems.is_empty() {
+            save_run_summary(app, format!("Nothing was done. {}", problems.join(" ")), false);
+        }
         app.exit(0);
         return;
     }
@@ -6677,7 +6865,12 @@ fn run_headless_refresh(app: &AppHandle) {
         // minutes of a run that has been asked to end.
         let scan_cancelled = {
             let shared = Arc::clone(&shared);
-            move || shared.lock().map(|state| state.cancel_requested).unwrap_or(false)
+            move || stop_requested(&shared)
+        };
+        // Only a run over several folders has to say which one.
+        let mut went_wrong = |what: &str, error: &str| {
+            let which = if total_roots > 1 { format!("{}: ", path_name(&root_buf)) } else { String::new() };
+            problems.push(format!("{which}{what} failed: {}", first_sentence(error)));
         };
         let view = match scan_and_reconcile_cancellable(&root_buf, &scan_cancelled) {
             Ok(Some(view)) => view,
@@ -6685,7 +6878,10 @@ fn run_headless_refresh(app: &AppHandle) {
                 cancelled = true;
                 break;
             }
-            Err(_) => continue,
+            Err(error) => {
+                went_wrong("The scan", &error);
+                continue;
+            }
         };
         queued.add(&view.pending);
         if run_vision_pass && sorting_in_use(&root_buf) {
@@ -6693,28 +6889,28 @@ fn run_headless_refresh(app: &AppHandle) {
             queued.unsorted += sorting::waiting(&root_buf, &wanted).unwrap_or(0);
         }
 
-        if run_nsfw && !cancelled && pending_for_passes(&view.pending, PASS_BIT_NSFW) > 0 {
-            set_run_phase(&shared, "explicit", "Explicit content analysis");
+        if run_nsfw && pending_for_passes(&view.pending, PASS_BIT_NSFW) > 0 {
             let control = app.state::<NsfwControl>();
-            control.running.store(true, Ordering::SeqCst);
-            control.cancel.store(false, Ordering::SeqCst);
-            run_nsfw_analysis(app, &root_buf, false, &RunScope::default());
-            if app.state::<NsfwControl>().cancel.load(Ordering::SeqCst) {
-                cancelled = true;
+            if begin_pass(&shared, &control.running, &control.cancel) {
+                set_run_phase(&shared, "explicit", "Explicit content analysis");
+                if let Some(error) = run_nsfw_analysis(app, &root_buf, false, &RunScope::default()) {
+                    went_wrong("Explicit analysis", &error);
+                }
             }
+            cancelled = control.cancel.load(Ordering::SeqCst) || stop_requested(&shared);
         }
         // Counted before the Explicit pass ran, so this can only over-state: scoring removes
         // images from the text queue (an explicit image is already classified) and never adds
         // any. Over-stating costs a pass that finds nothing; under-stating would skip real work.
         if run_text_analysis_pass && !cancelled && pending_for_passes(&view.pending, PASS_BIT_TEXT) > 0 {
-            set_run_phase(&shared, "text", "Text analysis");
             let control = app.state::<AnalysisControl>();
-            control.running.store(true, Ordering::SeqCst);
-            control.cancel.store(false, Ordering::SeqCst);
-            run_text_analysis(app, &root_buf, false, &RunScope::default());
-            if app.state::<AnalysisControl>().cancel.load(Ordering::SeqCst) {
-                cancelled = true;
+            if begin_pass(&shared, &control.running, &control.cancel) {
+                set_run_phase(&shared, "text", "Text analysis");
+                if let Some(error) = run_text_analysis(app, &root_buf, false, &RunScope::default()) {
+                    went_wrong("Text analysis", &error);
+                }
             }
+            cancelled = control.cancel.load(Ordering::SeqCst) || stop_requested(&shared);
         }
         // After Text, because the K-pop category only ever takes what would be Low Text, so a frame
         // needs its word count before its title can move it. One budget for the whole run, armed
@@ -6729,32 +6925,37 @@ fn run_headless_refresh(app: &AppHandle) {
                 titles_stopped_at_limit = true;
             } else {
                 arm_title_deadline(&shared, titles_minutes);
-                set_run_phase(&shared, "titles", "Reading video titles");
                 let control = app.state::<ChunkControl>();
-                control.running.store(true, Ordering::SeqCst);
-                control.cancel.store(false, Ordering::SeqCst);
-                run_chunk_scan(app, &root_buf, false, &RunScope::default());
-                let control = app.state::<ChunkControl>();
-                if control.hit_time_limit.load(Ordering::SeqCst) {
+                // Asked again behind `begin_pass`: a limit that ran out just before it had its flag cleared there.
+                let begun = begin_pass(&shared, &control.running, &control.cancel) && !title_budget_spent(&shared);
+                if begun {
+                    set_run_phase(&shared, "titles", "Reading video titles");
+                    if let Some(error) = run_chunk_scan(app, &root_buf, false, &RunScope::default()) {
+                        went_wrong("Reading video titles", &error);
+                    }
+                }
+                if control.hit_time_limit.load(Ordering::SeqCst) || (!begun && title_budget_spent(&shared)) {
                     titles_stopped_at_limit = true;
                 } else if control.cancel.load(Ordering::SeqCst) {
                     cancelled = true;
                 }
+                cancelled |= stop_requested(&shared);
             }
         }
         if run_text_extraction_pass && !cancelled && pending_for_passes(&view.pending, PASS_BIT_OCR) > 0 {
-            set_run_phase(&shared, "ocr", "Extracting OCR text");
             let control = app.state::<OcrTextControl>();
-            control.running.store(true, Ordering::SeqCst);
-            control.cancel.store(false, Ordering::SeqCst);
-            // Unscoped, as the nightly job always has been: it is the "keep everything current"
-            // pass, not the search index's own top-up.
-            run_text_extraction(app, &root_buf, false, false, &RunScope::default());
-            if app.state::<OcrTextControl>().cancel.load(Ordering::SeqCst) {
-                cancelled = true;
+            if begin_pass(&shared, &control.running, &control.cancel) {
+                set_run_phase(&shared, "ocr", "Extracting OCR text");
+                // Unscoped, as the nightly job always has been: it is the "keep everything current"
+                // pass, not the search index's own top-up.
+                if let Some(error) = run_text_extraction(app, &root_buf, false, false, &RunScope::default()) {
+                    went_wrong("Text extraction", &error);
+                }
             }
+            cancelled = control.cancel.load(Ordering::SeqCst) || stop_requested(&shared);
         }
 
+        cancelled |= stop_requested(&shared);
         folders_done += 1;
         if cancelled {
             break;
@@ -6768,6 +6969,7 @@ fn run_headless_refresh(app: &AppHandle) {
     // descriptions depend on NSFW scores: `pending_vision` skips anything not yet scored, so
     // finishing the scoring for every root first is what stops the last root's images being passed
     // over as "not yet Explicit-analyzed".
+    let window_closed = || shared.lock().is_ok_and(|state| state.window_closed);
     let vision_note = if !run_vision_pass || cancelled {
         None
     } else if queued.vision + queued.unsorted == 0 {
@@ -6788,7 +6990,7 @@ fn run_headless_refresh(app: &AppHandle) {
             HeadlessVisionOutcome::Ran => "Descriptions run.".to_string(),
             HeadlessVisionOutcome::Cancelled => {
                 cancelled = true;
-                "Descriptions cancelled.".to_string()
+                if window_closed() { "The descriptions had not begun." } else { "Descriptions cancelled." }.to_string()
             }
             HeadlessVisionOutcome::HitTimeLimit if work_window::started_this_run() => {
                 "Descriptions stopped when the working window closed; the rest is left for the next run.".to_string()
@@ -6804,20 +7006,17 @@ fn run_headless_refresh(app: &AppHandle) {
         // and a night that described 1,200 images cleanly both used to read "stopped at the
         // 120-minute limit". A skip before anything ran has nothing to count, so it adds nothing;
         // a brake between roots can come after real work, which it does report.
-        if !(skipped && tally.is_empty()) {
+        if !((skipped || window_closed()) && tally.is_empty()) {
             note.push(' ');
             note.push_str(&tally.sentence());
         }
         Some(note)
     };
 
-    let no_work = !cancelled && !queued.has_work(passes);
+    let no_work = !cancelled && problems.is_empty() && !queued.has_work(passes);
 
     let mut summary = if cancelled {
-        format!(
-            "Cancelled after {folders_done} of {total_roots} folder{}.",
-            if total_roots == 1 { "" } else { "s" }
-        )
+        stopped_summary(window_closed(), folders_done, total_roots)
     } else if no_work {
         // The acknowledgement a run with an empty queue owes. "Completed 1 folder." is what a night
         // that described a thousand images says too, so a schedule that has had nothing to do for
@@ -6843,11 +7042,11 @@ fn run_headless_refresh(app: &AppHandle) {
         summary.push_str(&note);
     }
 
-    let mut settings = load_app_settings(app);
-    settings.last_auto_refresh_at = Some(now_iso());
-    settings.last_auto_refresh_summary = Some(summary.clone());
-    settings.last_auto_refresh_no_work = Some(no_work);
-    let _ = save_app_settings(app, &settings);
+    for problem in &problems {
+        summary.push(' ');
+        summary.push_str(problem);
+    }
+    save_run_summary(app, summary.clone(), no_work);
 
     // Stop the supervisor before removing the file, or its next tick would republish a run that has
     // ended and leave the GUI showing a banner for it until the staleness window expired. Setting
@@ -6961,6 +7160,8 @@ fn run_headless_vision(
         control.paused.store(false, Ordering::SeqCst);
         match waited {
             llm_brake::Waited::Released => None,
+            // The limit stops a pass through the same flag as a Stop does, and a window can close during a pause.
+            llm_brake::Waited::Cancelled if control.hit_time_limit.load(Ordering::SeqCst) => Some(HeadlessVisionOutcome::HitTimeLimit),
             llm_brake::Waited::Cancelled => Some(HeadlessVisionOutcome::Cancelled),
             llm_brake::Waited::Held(brake) => Some(HeadlessVisionOutcome::SkippedBraked(brake)),
         }
@@ -7068,7 +7269,7 @@ fn load_chunk_plan(root: &Path) -> Option<ChunkPlan> {
 fn save_chunk_plan(root: &Path, plan: &ChunkPlan) -> Result<(), String> {
     let data = serde_json::to_string_pretty(plan)
         .map_err(|error| format!("Failed to serialize chunk plan: {error}"))?;
-    fs::write(chunk_plan_path(root), data).map_err(|error| format!("Failed to save chunk plan: {error}"))
+    geo::write_sidecar(&chunk_plan_path(root), &data, None)
 }
 
 #[derive(Debug, Serialize)]
@@ -7113,6 +7314,7 @@ fn chunk_plan_summary(root: &Path) -> ChunkPlanSummary {
 // the vision pass falls back to describing everything.
 fn rebuild_and_save_plan(root: &Path, force: bool) -> Result<ChunkPlanSummary, String> {
     let config = load_library_config(root);
+    check_readable(root, &config)?;
     let titled: Vec<(String, String)> = config
         .images
         .iter()
@@ -7142,7 +7344,7 @@ fn get_chunk_plan(root: String) -> Result<ChunkPlanSummary, String> {
     Ok(chunk_plan_summary(&root_buf))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn regenerate_chunk_plan(root: String) -> Result<ChunkPlanSummary, String> {
     let root_buf = root_path(&root)?;
     rebuild_and_save_plan(&root_buf, true)
@@ -7194,7 +7396,8 @@ fn cancel_chunk_scan(control: tauri::State<'_, ChunkControl>) -> Result<(), Stri
 
 // OCRs the title strip of every not-yet-scanned image (resumable via `video_title`), then rebuilds
 // the chunk plan (preserving frozen selections unless `force`). Mirrors the other passes' skeleton.
-fn run_chunk_scan(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunScope) {
+/// Returns what went wrong when the pass ended with an error: the nightly run has nobody to hear its event.
+fn run_chunk_scan(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunScope) -> Option<String> {
     let control = app.state::<ChunkControl>();
     let is_cancelled = || control.cancel.load(Ordering::SeqCst);
 
@@ -7242,8 +7445,8 @@ fn run_chunk_scan(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunScop
             done += 1;
             // `Some(title)` for a video; `""` means "scanned, no video marker found".
             let read = |engine: &windows::Media::Ocr::OcrEngine| {
-                match ocr::extract_title_band_with(engine, Path::new(path), TITLE_STRIP_TOP_FRACTION) {
-                    Ok(strip) => Some(clean_title(&strip).unwrap_or_default()),
+                match read_title(engine, Path::new(path)) {
+                    Ok(title) => Some(title),
                     Err(error) => {
                         eprintln!("Title-strip OCR failed for {path}: {error}");
                         None
@@ -7291,7 +7494,9 @@ fn run_chunk_scan(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunScop
         Ok((status, message)) => (status.to_string(), message),
         Err(error) => ("error".to_string(), Some(error)),
     };
+    let trouble = (status == "error").then(|| message.clone().unwrap_or_default());
     let _ = app.emit("chunk-scan-finished", TextAnalysisFinished { status, message });
+    trouble
 }
 
 // ============================================================================
@@ -7413,13 +7618,13 @@ fn set_vision_settings(
     idle_unload: bool,
     idle_minutes: u32,
 ) -> Result<VisionSettingsView, String> {
-    let mut settings = load_app_settings(&app);
-    settings.vision_endpoint = Some(endpoint.trim().to_string()).filter(|value| !value.is_empty());
-    settings.vision_model = Some(model.trim().to_string()).filter(|value| !value.is_empty());
-    settings.vision_api_key = Some(api_key.trim().to_string()).filter(|value| !value.is_empty());
-    settings.vision_idle_unload = Some(idle_unload);
-    settings.vision_idle_minutes = Some(idle_minutes.clamp(model_lease::MIN_IDLE_MINUTES, model_lease::MAX_IDLE_MINUTES));
-    save_app_settings(&app, &settings)?;
+    let settings = change_app_settings(&app, |settings| {
+        settings.vision_endpoint = Some(endpoint.trim().to_string()).filter(|value| !value.is_empty());
+        settings.vision_model = Some(model.trim().to_string()).filter(|value| !value.is_empty());
+        settings.vision_api_key = Some(api_key.trim().to_string()).filter(|value| !value.is_empty());
+        settings.vision_idle_unload = Some(idle_unload);
+        settings.vision_idle_minutes = Some(idle_minutes.clamp(model_lease::MIN_IDLE_MINUTES, model_lease::MAX_IDLE_MINUTES));
+    })?;
     apply_idle_ttl(&settings);
     Ok(vision_settings_view(&settings))
 }
@@ -7442,19 +7647,19 @@ fn note_app_activity(app: AppHandle) {
 }
 
 /// Lists the model ids the configured vision endpoint offers, for the Settings model picker.
-#[tauri::command]
+#[tauri::command(async)]
 fn list_vision_models(app: AppHandle) -> Result<Vec<String>, String> {
     let settings = load_app_settings(&app);
     let models_url = vision_models_url(&settings);
     let api_key = vision_api_key(&settings);
-    let agent = build_agent();
+    let agent = vision::build_probe_agent();
     list_models(&agent, &models_url, api_key.as_deref())
 }
 
 /// Actively loads `model` into the endpoint now (LM Studio JIT-loads it on a tiny poke), so the user
 /// can confirm the model comes up before running Describe instead of discovering mid-run that
 /// nothing was loaded. Blocks until the model responds — a cold load legitimately takes a while.
-#[tauri::command]
+#[tauri::command(async)]
 fn load_vision_model(app: AppHandle, model: String) -> Result<String, String> {
     let model = model.trim().to_string();
     if model.is_empty() {
@@ -7481,7 +7686,7 @@ fn write_vision_description(
     name: &str,
     video_title: Option<&str>,
     record: &records::Record,
-    model: &str,
+    origin: &records::Origin,
 ) -> Result<u32, String> {
     let description = record.as_description_text();
     let file = serde_json::json!({
@@ -7493,9 +7698,9 @@ fn write_vision_description(
         "description": description,
         "rating": records::rate(&record.facts),
         "record": record,
-        "model": model,
-        "promptVersion": records::PROMPT_VERSION,
-        "analyzedAt": now_iso(),
+        "model": origin.model,
+        "promptVersion": origin.prompt_version,
+        "analyzedAt": origin.analyzed_at,
     });
     let json = serde_json::to_string_pretty(&file)
         .map_err(|error| format!("Failed to serialize description: {error}"))?;
@@ -7511,6 +7716,7 @@ fn write_vision_description(
 // incrementally, so it can't drift out of sync.
 fn write_vision_index(root: &Path, desc_dir: &Path) -> Result<(), String> {
     let config = load_library_config(root);
+    check_readable(root, &config)?;
     let mut by_path = serde_json::Map::new();
     for (hash, record) in &config.images {
         if record.vision_desc_chars.is_some() && !record.last_known_path.is_empty() {
@@ -7638,7 +7844,7 @@ struct VisionTally {
     outages: usize,
     /// Images given a type, topic and title from their descriptions.
     sorted: usize,
-    /// Why sorting did not finish, when nobody stopped it.
+    /// Which step after the descriptions did not finish and why, when nobody stopped it.
     sorting_trouble: Option<String>,
     /// The pass ended with an error — a server that never came back, a model that would not load.
     ended_early: Option<String>,
@@ -7666,13 +7872,11 @@ impl VisionTally {
         *self == VisionTally::default()
     }
 
-    fn sort(&mut self, outcome: Result<usize, String>) {
-        match outcome {
-            Ok(sorted) => self.sorted += sorted,
-            Err(error) => {
-                eprintln!("{error}");
-                self.sorting_trouble = Some(error);
-            }
+    fn sort(&mut self, (sorted, trouble): (usize, Option<String>)) {
+        self.sorted += sorted;
+        if let Some(trouble) = trouble {
+            eprintln!("{trouble}");
+            self.sorting_trouble = Some(trouble);
         }
     }
 
@@ -7698,9 +7902,6 @@ impl VisionTally {
         if self.sorted > 0 {
             parts.push(format!("{} sorted by type and topic", self.sorted));
         }
-        if self.sorting_trouble.is_some() {
-            parts.push("sorting did not finish".to_string());
-        }
         let mut sentence = parts.join(", ");
         if self.outages > 0 {
             sentence.push_str(&format!(
@@ -7710,11 +7911,12 @@ impl VisionTally {
             ));
         }
         sentence.push('.');
+        if let Some(trouble) = &self.sorting_trouble {
+            sentence.push_str(&format!(" {}", first_sentence(trouble)));
+        }
         if let Some(error) = &self.ended_early {
-            // The pass's own error runs to several sentences and repeats these counts; its first
-            // sentence is the part that says what happened.
-            let first = error.find(". ").map_or(error.as_str(), |end| &error[..=end]);
-            sentence.push_str(&format!(" Ended early — {first}"));
+            // The rest of it repeats these counts.
+            sentence.push_str(&format!(" Ended early — {}", first_sentence(error)));
         }
         sentence
     }
@@ -7910,13 +8112,25 @@ fn sorting_in_use(root: &Path) -> bool {
 }
 
 /// Measures faces in new images, sorts what Describe has added, and brings the labels up to date. Nothing
-/// happens in a library that does not use those labels yet. Returns how many images were sorted.
+/// happens in a library that does not use those labels yet. Returns how many images were sorted, and which step
+/// did not finish and why, if one did not: a run that breaks off has still sorted what it sorted.
 ///
 /// What is left when `stop` says so waits for the next time: every answer is saved as it comes.
-fn catch_up_sorting(app: &AppHandle, root: &Path, stop: &(dyn Fn() -> bool + Sync)) -> Result<usize, String> {
+fn catch_up_sorting(app: &AppHandle, root: &Path, stop: &(dyn Fn() -> bool + Sync)) -> (usize, Option<String>) {
+    let mut sorted = 0;
     if !sorting_in_use(root) || stop() {
-        return Ok(0);
+        return (sorted, None);
     }
+    let trouble = sort_what_waits(app, root, stop, &mut sorted).unwrap_or_else(Some);
+    if let Some(error) = trouble {
+        return (sorted, Some(format!("Sorting did not finish: {error}")));
+    }
+    let trouble = if stop() { None } else { check_private(app, root, stop).unwrap_or_else(Some) };
+    (sorted, trouble.map(|error| format!("The check for passwords and banking did not finish: {error}")))
+}
+
+/// The sorting of [`catch_up_sorting`], counted in `sorted` as it goes. Returns what stopped it, if anything did.
+fn sort_what_waits(app: &AppHandle, root: &Path, stop: &(dyn Fn() -> bool + Sync), sorted: &mut usize) -> Result<Option<String>, String> {
     let config = load_library_config(root);
     let wanted = images_by_age(&config);
     let report = |what: &'static str| {
@@ -7931,7 +8145,6 @@ fn catch_up_sorting(app: &AppHandle, root: &Path, stop: &(dyn Fn() -> bool + Syn
         measured = sorting::measure_faces(root, &images, &model, stop, &report("measuring faces"))?.0;
     }
     drop(config);
-    let mut sorted = 0;
     let mut trouble = None;
     if !stop() && sorting::waiting(root, &wanted)? > 0 {
         let settings = load_app_settings(app);
@@ -7942,20 +8155,17 @@ fn catch_up_sorting(app: &AppHandle, root: &Path, stop: &(dyn Fn() -> bool + Syn
         });
         match outcome {
             Ok(outcome) => {
-                sorted = outcome.sorted;
+                *sorted = outcome.sorted;
                 trouble = outcome.stopped.filter(|_| !stop());
             }
             Err(error) => trouble = Some(error),
         }
     }
-    if sorted + measured > 0 {
+    if *sorted + measured > 0 {
         let _sidecar_lock = SidecarLock::acquire(root);
         sorting::use_answers(root)?;
     }
-    if !stop() && trouble.is_none() {
-        trouble = check_private(app, root, stop).unwrap_or_else(Some);
-    }
-    trouble.map_or(Ok(sorted), Err)
+    Ok(trouble)
 }
 
 /// Looks for passwords, banking and identity papers in the text of images that are new or have more to read.
@@ -7969,6 +8179,31 @@ fn check_private(app: &AppHandle, root: &Path, stop: &(dyn Fn() -> bool + Sync))
     };
     let outcome = model_lease::with_claim(app, &server.model, || private_info::run(root, &server, stop, &report))?;
     Ok(outcome.stopped.filter(|_| !stop()))
+}
+
+/// Descriptions the library does not know about yet, and how long each is: from a run that was killed between
+/// saving a record and its next commit, or that could not write the description's files. Those are written here
+/// when they are missing or an older record's — Geo and the viewers read them, and nothing else would write them
+/// again, because an image with a record is not described a second time.
+fn descriptions_not_noted(root: &Path, desc_dir: &Path, config: &LibraryConfig) -> Vec<(String, u32)> {
+    let mut found: Vec<(String, u32)> = records::described(root)
+        .into_iter()
+        .filter(|(hash, chars)| config.images.get(hash).is_some_and(|image| image.vision_desc_chars != Some(*chars)))
+        .collect();
+    let known = records::by_hash(root, found.iter().map(|(hash, _)| hash.as_str()));
+    found.retain(|(hash, _)| {
+        let (Some(record), Some(image)) = (known.get(hash), config.images.get(hash)) else { return false };
+        if fs::read_to_string(desc_dir.join(format!("{hash}.txt"))).is_ok_and(|text| text == record.as_description_text()) {
+            return true;
+        }
+        let Some(origin) = records::origin(root, hash) else { return false };
+        let name = image.last_known_path.rsplit('/').next().unwrap_or(&image.last_known_path);
+        let title = image.video_title.as_deref().filter(|title| !title.is_empty());
+        write_vision_description(desc_dir, hash, &image.last_known_path, name, title, record, &origin)
+            .map_err(|error| eprintln!("{error}"))
+            .is_ok()
+    });
+    found
 }
 
 fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &RunScope) -> VisionTally {
@@ -8013,12 +8248,8 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
                 )
             })
             .collect();
-        // Records whose description the sidecar does not know about yet: a run that was killed between
-        // saving one and its next commit. Committed with this run's first results.
-        let mut results: Vec<(String, u32)> = records::described(root_buf)
-            .into_iter()
-            .filter(|(hash, chars)| config.images.get(hash).is_some_and(|record| record.vision_desc_chars != Some(*chars)))
-            .collect();
+        // Committed with this run's first results.
+        let mut results = descriptions_not_noted(root_buf, &desc_dir, &config);
         drop(config);
 
         let total = pending.len();
@@ -8036,12 +8267,15 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
             if skipped_quarantined > 0 {
                 notes.push(format!("{skipped_quarantined} set aside for crashing the model server"));
             }
-            let message = if notes.is_empty() {
+            let mut message = if notes.is_empty() {
                 "No images needed description.".to_string()
             } else {
                 format!("Nothing to describe: {}.", notes.join(", "))
             };
-            return Ok(("completed", Some(message)));
+            if let Some(trouble) = &tally.sorting_trouble {
+                message.push_str(&format!(" {trouble}"));
+            }
+            return Ok((if is_cancelled() { "cancelled" } else { "completed" }, Some(message)));
         }
 
         let agent = build_agent();
@@ -8293,8 +8527,13 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
                                 // What this answer replaces on disk, kept in the database: 54,815 of these
                                 // were written by an earlier model and cannot be produced again.
                                 let replaced = fs::read_to_string(desc_dir.join(format!("{hash}.txt"))).ok();
-                                records::save(&db, hash, &reply, replaced.as_deref(), &model, &now_iso()).and_then(|()| {
-                                    write_vision_description(&desc_dir, hash, relative_path, name, title.as_deref(), record, &model)
+                                let origin = records::Origin {
+                                    model: model.clone(),
+                                    prompt_version: records::PROMPT_VERSION,
+                                    analyzed_at: now_iso(),
+                                };
+                                records::save(&db, hash, &reply, replaced.as_deref(), &model, &origin.analyzed_at).and_then(|()| {
+                                    write_vision_description(&desc_dir, hash, relative_path, name, title.as_deref(), record, &origin)
                                 })
                                 .map(Some)
                             }
@@ -8326,9 +8565,13 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
                     }
                     DescribeOutcome::Failed(error) => {
                         tally.failed += 1;
-                        endpoint_failures += 1;
                         eprintln!("Vision description failed for {path}: {error}");
-                        last_endpoint_error = Some(error);
+                        // A picture that cannot be opened says nothing about the server, and the same few would
+                        // lead the queue again every night.
+                        if !error.starts_with(vision::CANNOT_OPEN) {
+                            endpoint_failures += 1;
+                            last_endpoint_error = Some(error);
+                        }
                     }
                     DescribeOutcome::Quarantined(error) => {
                         tally.set_aside += 1;
@@ -8481,6 +8724,9 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
         if skipped_category > 0 {
             message.push_str(&format!(" {skipped_category} omitted by category."));
         }
+        if let Some(trouble) = &tally.sorting_trouble {
+            message.push_str(&format!(" {trouble}"));
+        }
         Ok((if cancelled { "cancelled" } else { "completed" }, Some(message)))
     })();
 
@@ -8499,36 +8745,16 @@ fn run_vision_analysis(app: &AppHandle, root_buf: &Path, force: bool, scope: &Ru
 // =================================================================================================
 // Geo layer
 //
-// A parallel axis over the vision descriptions: which country each image shows, and country sets
-// built from that. It writes only its own three sidecars (see `geo.rs`) and never touches an
-// image's `category`, so Low Text / High Text membership — the filter super-image-viewer browses
-// on — is unaffected by anything here.
+// Which country each video was filmed in, by its title, and country sets built from that. It writes only its own
+// three sidecars (see `geo.rs`) and never touches an image's `category`, so Low Text / High Text membership — the
+// filter super-image-viewer browses on — is unaffected by anything here.
 //
-// The derive is pure over data already on disk (descriptions × gazetteer × chunk plan), needs no
-// model, and takes a couple of seconds on a 10k-description library, so it is cheap to re-run after
-// every capture session.
+// The derive is pure over data already on disk (chunk plan × gazetteer), needs no model, and takes a second or
+// two, so it is cheap to re-run after every capture session.
 // =================================================================================================
 
-/// Reads every saved vision description. The `.txt` sidecar holds the same prose as the `.json` and
-/// needs no parsing, so this walks those and takes the hash from the file stem.
-fn load_descriptions(root: &Path) -> Vec<geo::DescribedImage> {
-    let desc_dir = root.join(VISION_DESC_DIR_NAME);
-    let Ok(entries) = fs::read_dir(&desc_dir) else {
-        return Vec::new();
-    };
-    let paths: Vec<PathBuf> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("txt"))
-        .collect();
-    paths
-        .par_iter()
-        .filter_map(|path| {
-            let hash = path.file_stem()?.to_str()?.to_string();
-            let description = fs::read_to_string(path).ok()?;
-            Some(geo::DescribedImage { hash, description })
-        })
-        .collect()
+fn source_groups(plan: &ChunkPlan) -> Vec<geo::SourceGroup<'_>> {
+    plan.groups.iter().map(|group| geo::SourceGroup { title: &group.title, member_hashes: &group.member_hashes }).collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -8557,45 +8783,23 @@ fn geo_summary(root: &Path, geo_file: Option<&geo::GeoFile>) -> GeoSummary {
 
 /// Rebuilds the geo records from scratch. Also rewrites the gazetteer's `unresolved` worklist —
 /// the hand-written `overrides` in that file are read, used, and preserved untouched.
-#[tauri::command]
+#[tauri::command(async)]
 fn derive_geo(root: String) -> Result<GeoSummary, String> {
     let root_buf = root_path(&root)?;
-    let descriptions = load_descriptions(&root_buf);
-    if descriptions.is_empty() {
-        return Err(
-            "No vision descriptions found. Run Describe first — geo is derived from those.".to_string(),
-        );
-    }
+    let plan = load_chunk_plan(&root_buf)
+        .filter(|plan| !plan.groups.is_empty())
+        .ok_or("No video titles read yet. Run Video Dedup first: a country comes from the title of a video.")?;
 
-    let plan = load_chunk_plan(&root_buf);
-    let groups: Vec<geo::SourceGroup<'_>> = plan
-        .as_ref()
-        .map(|plan| {
-            plan.groups
-                .iter()
-                .map(|group| geo::SourceGroup {
-                    title: &group.title,
-                    member_hashes: &group.member_hashes,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
+    // Decisions go into the same file, from the window's other commands: held from the read to the save.
+    let _sidecar_lock = SidecarLock::acquire(&root_buf);
     let mut gazetteer = geo::load_gazetteer(&root_buf);
     let previous = geo::load_geo(&root_buf);
-    let derived = geo::derive(
-        &descriptions,
-        &groups,
-        &mut gazetteer,
-        previous.as_ref(),
-        now_iso(),
-    );
+    let derived = geo::derive(&source_groups(&plan), &mut gazetteer, previous.as_ref(), now_iso());
 
     geo::save_gazetteer(&root_buf, &gazetteer)?;
     let json = serde_json::to_string_pretty(&derived)
         .map_err(|error| format!("Failed to serialize geo records: {error}"))?;
-    fs::write(geo::geo_path(&root_buf), json)
-        .map_err(|error| format!("Failed to save geo records: {error}"))?;
+    geo::write_sidecar(&geo::geo_path(&root_buf), &json, None)?;
 
     Ok(geo_summary(&root_buf, Some(&derived)))
 }
@@ -8655,6 +8859,10 @@ fn run_kind_classification(app: &AppHandle, root: &Path, force: bool) {
         let geo_file = geo::load_geo(root)
             .ok_or_else(|| "No geo records yet. Run Derive Geo first.".to_string())?;
         let mut kinds_file = kinds::load_kinds(root);
+        if kinds_file.unreadable.is_some() {
+            // Refused, and says why — before a model call is spent on labels that could not be saved.
+            kinds::save_kinds(root, &kinds_file)?;
+        }
         if force || kinds_file.prompt_version != kinds::KIND_PROMPT_VERSION {
             // A changed prompt invalidates old labels — keeping them would mix two rubrics.
             kinds_file.kinds.clear();
@@ -8688,6 +8896,9 @@ fn run_kind_classification(app: &AppHandle, root: &Path, force: bool) {
         let mut processed = 0usize;
         let mut failures = 0usize;
         let mut unparsed = 0usize;
+        // Labels from this run. Until there is one nothing is saved: the old ones may just have been cleared, and
+        // a server that is down would cost them all.
+        let mut classified = 0usize;
 
         // A Stop can land in two places now — between batches, and part-way through the model call
         // an abandoned batch was waiting on — so the "stopped" exit is a flag the loop breaks with
@@ -8766,6 +8977,7 @@ fn run_kind_classification(app: &AppHandle, root: &Path, force: bool) {
                         match label {
                             Some(kind) => {
                                 kinds_file.kinds.insert(hash.clone(), kind);
+                                classified += 1;
                             }
                             // Left unlabelled rather than guessed; the next run picks it up.
                             None => unparsed += 1,
@@ -8782,7 +8994,7 @@ fn run_kind_classification(app: &AppHandle, root: &Path, force: bool) {
                     }
                     failures += 1;
                     // A dead endpoint would otherwise burn through every batch failing identically.
-                    if failures >= VISION_FAIL_FAST_ATTEMPTS && kinds_file.kinds.is_empty() {
+                    if classified == 0 && (failures >= VISION_FAIL_FAST_ATTEMPTS || processed + chunk.len() >= total) {
                         return Err(error);
                     }
                     eprintln!("[kinds] batch failed: {error}");
@@ -8790,19 +9002,17 @@ fn run_kind_classification(app: &AppHandle, root: &Path, force: bool) {
             }
 
             processed += chunk.len();
-            kinds_file.version = kinds::KIND_SCHEMA_VERSION;
-            kinds_file.prompt_version = kinds::KIND_PROMPT_VERSION;
-            kinds_file.generated_at = now_iso();
-            kinds_file.model = model.clone();
-            kinds_file.note = kinds::KINDS_NOTE.to_string();
-            kinds::save_kinds(root, &kinds_file)?;
+            if classified > 0 {
+                stamp_kinds(&mut kinds_file, &model);
+                kinds::save_kinds(root, &kinds_file)?;
+            }
 
             let _ = app.emit(
                 "kind-classification-progress",
                 TextAnalysisProgress {
                     processed,
                     total,
-                    current_name: format!("{} classified", kinds_file.kinds.len()),
+                    current_name: format!("{classified} classified"),
                 },
             );
         }
@@ -8810,14 +9020,12 @@ fn run_kind_classification(app: &AppHandle, root: &Path, force: bool) {
         if stopped {
             // Stamp and save what the completed batches produced — a batch abandoned mid-call put
             // nothing in here, so its hashes stay unclassified and the next run redoes them.
-            kinds_file.version = kinds::KIND_SCHEMA_VERSION;
-            kinds_file.prompt_version = kinds::KIND_PROMPT_VERSION;
-            kinds_file.generated_at = now_iso();
-            kinds_file.model = model.clone();
-            kinds_file.note = kinds::KINDS_NOTE.to_string();
-            kinds::save_kinds(root, &kinds_file)?;
+            if classified > 0 {
+                stamp_kinds(&mut kinds_file, &model);
+                kinds::save_kinds(root, &kinds_file)?;
+            }
             let message = match braked {
-                Some(brake) => brake.pass_message(kinds_file.kinds.len(), "label"),
+                Some(brake) => brake.pass_message(classified, "label"),
                 None => format!("Stopped after {processed} of {total}."),
             };
             return Ok(("cancelled", Some(message)));
@@ -8825,8 +9033,8 @@ fn run_kind_classification(app: &AppHandle, root: &Path, force: bool) {
 
         let filled = propagate_and_save_kinds(root, &mut kinds_file, &model)?;
         let mut message = format!(
-            "Classified {} images, {filled} more inherited from their videos.",
-            kinds_file.kinds.len()
+            "Classified {classified} image{}, {filled} more inherited from their videos.",
+            if classified == 1 { "" } else { "s" }
         );
         if unparsed > 0 {
             message.push_str(&format!(" {unparsed} unlabelled (run again to fill in)."));
@@ -8845,6 +9053,14 @@ fn run_kind_classification(app: &AppHandle, root: &Path, force: bool) {
     let _ = app.emit("kind-classification-finished", TextAnalysisFinished { status, message });
 }
 
+fn stamp_kinds(kinds_file: &mut kinds::KindsFile, model: &str) {
+    kinds_file.version = kinds::KIND_SCHEMA_VERSION;
+    kinds_file.prompt_version = kinds::KIND_PROMPT_VERSION;
+    kinds_file.generated_at = now_iso();
+    kinds_file.model = model.to_string();
+    kinds_file.note = kinds::KINDS_NOTE.to_string();
+}
+
 /// Recomputes the inherited kinds from the chunk plan and writes the sidecar. Always rebuilt from
 /// scratch rather than accumulated, so a later classification round can revise what a video's
 /// undescribed frames inherit. Returns how many frames ended up inheriting a kind.
@@ -8857,11 +9073,7 @@ fn propagate_and_save_kinds(
         .map(|plan| plan.groups.into_iter().map(|group| group.member_hashes).collect())
         .unwrap_or_default();
     kinds_file.propagated = kinds::propagate_kinds(&kinds_file.kinds, &groups);
-    kinds_file.version = kinds::KIND_SCHEMA_VERSION;
-    kinds_file.prompt_version = kinds::KIND_PROMPT_VERSION;
-    kinds_file.generated_at = now_iso();
-    kinds_file.model = model.to_string();
-    kinds_file.note = kinds::KINDS_NOTE.to_string();
+    stamp_kinds(kinds_file, model);
     kinds::save_kinds(root, kinds_file)?;
     Ok(kinds_file.propagated.len())
 }
@@ -8879,7 +9091,7 @@ struct KindSummary {
     kinds_path: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_kind_summary(root: String) -> Result<KindSummary, String> {
     let root_buf = root_path(&root)?;
     let file = kinds::load_kinds(&root_buf);
@@ -8926,7 +9138,7 @@ struct RepropagateResult {
 /// model. That is the whole point: when the propagation RULE changes, a library does not have to
 /// re-classify ten thousand descriptions to get the benefit, and the frames a stricter rule now
 /// declines to vouch for stop being set material as soon as the sets are rebuilt.
-#[tauri::command]
+#[tauri::command(async)]
 fn repropagate_kinds(root: String) -> Result<RepropagateResult, String> {
     let root_buf = root_path(&root)?;
     let mut kinds_file = kinds::load_kinds(&root_buf);
@@ -8962,20 +9174,20 @@ fn repropagate_kinds(root: String) -> Result<RepropagateResult, String> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_geo_summary(root: String) -> Result<GeoSummary, String> {
     let root_buf = root_path(&root)?;
     let geo_file = geo::load_geo(&root_buf);
     Ok(geo_summary(&root_buf, geo_file.as_ref()))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_geo_coverage(root: String) -> Result<Option<geo::CoverageView>, String> {
     let root_buf = root_path(&root)?;
     Ok(geo::load_geo(&root_buf).map(|file| geo::coverage_view(&root_buf, &file)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn build_geo_sets(root: String, target_size: Option<usize>) -> Result<geo::GeoSetsFile, String> {
     let root_buf = root_path(&root)?;
     let geo_file = geo::load_geo(&root_buf)
@@ -8993,12 +9205,11 @@ fn build_geo_sets(root: String, target_size: Option<usize>) -> Result<geo::GeoSe
     );
     let json = serde_json::to_string_pretty(&built)
         .map_err(|error| format!("Failed to serialize geo sets: {error}"))?;
-    fs::write(geo::sets_path(&root_buf), json)
-        .map_err(|error| format!("Failed to save geo sets: {error}"))?;
+    geo::write_sidecar(&geo::sets_path(&root_buf), &json, None)?;
     Ok(built)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_geo_sets(root: String) -> Result<Option<geo::GeoSetsFile>, String> {
     let root_buf = root_path(&root)?;
     Ok(geo::load_sets(&root_buf))
@@ -9056,7 +9267,7 @@ fn get_capture_activity(days: Option<u32>) -> capture_log::CaptureActivity {
     capture_log::read(days.unwrap_or(30).clamp(1, 3650), now_ms)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_geo_status(root: String) -> Result<GeoStatusView, String> {
     let root_buf = root_path(&root)?;
     let sets = geo::load_sets(&root_buf);
@@ -9095,7 +9306,7 @@ fn get_geo_status(root: String) -> Result<GeoStatusView, String> {
 
 /// Resolves a set's member hashes to real file paths so the set can be opened or handed to a viewer.
 /// Hashes that no longer correspond to a file on disk are dropped rather than returned as blanks.
-#[tauri::command]
+#[tauri::command(async)]
 fn get_geo_set_images(root: String, set_id: String) -> Result<Vec<ImageView>, String> {
     let root_buf = root_path(&root)?;
     let sets = geo::load_sets(&root_buf).ok_or_else(|| "No geo sets have been built.".to_string())?;
@@ -9145,7 +9356,7 @@ fn description_paths(root: &Path) -> HashMap<String, String> {
         .collect()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn review_geo_sets(root: String) -> Result<review::SetReview, String> {
     let root_buf = root_path(&root)?;
     let geo_file = geo::load_geo(&root_buf)
@@ -9155,9 +9366,12 @@ fn review_geo_sets(root: String) -> Result<review::SetReview, String> {
     let kind_file = kinds::load_kinds(&root_buf);
     let kinds_map = kind_file.effective();
     let allowed = kinds::allowed_kinds(&kind_file);
-    let group_titles: Vec<String> = load_chunk_plan(&root_buf)
-        .map(|plan| plan.groups.into_iter().map(|group| group.title).collect())
-        .unwrap_or_default();
+    let mut group_titles: Vec<String> = Vec::new();
+    let mut plan_groups: HashMap<String, usize> = HashMap::new();
+    for group in load_chunk_plan(&root_buf).map(|plan| plan.groups).unwrap_or_default() {
+        plan_groups.extend(group.member_hashes.into_iter().map(|hash| (hash, group_titles.len())));
+        group_titles.push(group.title);
+    }
 
     let desc_dir = root_buf.join(VISION_DESC_DIR_NAME);
     let mut members: Vec<&String> = sets
@@ -9183,6 +9397,7 @@ fn review_geo_sets(root: String) -> Result<review::SetReview, String> {
         kinds: &kinds_map,
         allowed_kinds: &allowed,
         group_titles: &group_titles,
+        plan_groups: &plan_groups,
         descriptions: &descriptions,
         paths: &paths,
     };
@@ -9192,16 +9407,15 @@ fn review_geo_sets(root: String) -> Result<review::SetReview, String> {
 /// Writes the ticked fixes. Deliberately does NOT re-derive or rebuild: the frontend chains those
 /// through the existing commands, so a fix and a rebuild stay separately visible (and separately
 /// cancellable) rather than hiding a two-minute pipeline inside a checkbox.
-#[tauri::command]
+#[tauri::command(async)]
 fn apply_geo_review(root: String, fixes: review::ReviewApply) -> Result<review::ReviewApplied, String> {
     let root_buf = root_path(&root)?;
+    let _sidecar_lock = SidecarLock::acquire(&root_buf);
     review::apply(&root_buf, &fixes, &now_iso())
 }
 
-/// One image behind a worklist string: the hash the frontend resolves against the library it is
-/// already holding, plus what the model actually said about it. The description is the other half
-/// of the evidence — a frame can be unreadable on its own and obvious from the sentence that
-/// produced the location line.
+/// One image behind a worklist title: the hash the frontend resolves against the library it is
+/// already holding, plus what the model said about it. That is a hint for the person who decides, no more.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GeoLocationImage {
@@ -9212,56 +9426,46 @@ struct GeoLocationImage {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GeoLocationImages {
-    /// Everything that carries the string, even when `images` was capped.
+    /// Every image of the video, even when `images` was capped.
     total: usize,
     images: Vec<GeoLocationImage>,
 }
 
-/// The images whose OWN description carries one worklist string, so a decision can be made by
-/// looking at them instead of guessing at the words. Matched exactly the way `derive` matches —
-/// the raw `Location:` line, lowercased — so this is precisely the set that decision will retag.
+/// The images of the video one worklist title belongs to, so a decision can be made by looking at them
+/// instead of guessing at the words.
 ///
-/// Returns hashes rather than resolved paths: the frontend is already holding the scanned library,
-/// so this stays a description read (parallel, no library walk) instead of a second full scan.
-/// Frames that merely inherit the location from their video are deliberately absent — they are not
-/// evidence for what the string means.
-#[tauri::command]
+/// Returns hashes rather than resolved paths: the frontend is already holding the scanned library.
+#[tauri::command(async)]
 fn get_geo_location_images(
     root: String,
     location: String,
     limit: usize,
 ) -> Result<GeoLocationImages, String> {
     let root_buf = root_path(&root)?;
-    let needle = location.trim().to_lowercase();
-    if needle.is_empty() {
+    let Some(plan) = load_chunk_plan(&root_buf) else {
         return Ok(GeoLocationImages { total: 0, images: Vec::new() });
+    };
+    let mut hashes = geo::images_of_video(&source_groups(&plan), &location);
+    let total = hashes.len();
+    // Sorted, so "the third one" stays the third one every time the strip is opened.
+    hashes.sort();
+    if limit > 0 {
+        hashes.truncate(limit);
     }
-
-    let mut matches: Vec<GeoLocationImage> = load_descriptions(&root_buf)
-        .into_iter()
-        .filter(|described| {
-            geo::extract_location_line(&described.description)
-                .is_some_and(|raw| raw.trim().to_lowercase() == needle)
-        })
-        .map(|described| GeoLocationImage {
-            hash: described.hash,
-            description: described.description,
+    let desc_dir = root_buf.join(VISION_DESC_DIR_NAME);
+    let images = hashes
+        .into_par_iter()
+        .map(|hash| {
+            let description = fs::read_to_string(desc_dir.join(format!("{hash}.txt"))).unwrap_or_default();
+            GeoLocationImage { hash, description }
         })
         .collect();
-
-    // Hash order is directory order, i.e. arbitrary and unstable between calls. Sorting keeps the
-    // strip in the same order every time it is opened, so "the third one" stays the third one.
-    matches.sort_by(|a, b| a.hash.cmp(&b.hash));
-    let total = matches.len();
-    if limit > 0 {
-        matches.truncate(limit);
-    }
-    Ok(GeoLocationImages { total, images: matches })
+    Ok(GeoLocationImages { total, images })
 }
 
-/// The hand-decision table, so the worklist can show what each unresolved string has already been
+/// The hand-decision table, so the worklist can show what each title has already been
 /// decided to mean — including decisions made by editing the file directly.
-#[tauri::command]
+#[tauri::command(async)]
 fn get_geo_overrides(root: String) -> Result<BTreeMap<String, Option<String>>, String> {
     let root_buf = root_path(&root)?;
     Ok(geo::overrides(&root_buf))
@@ -9269,7 +9473,7 @@ fn get_geo_overrides(root: String) -> Result<BTreeMap<String, Option<String>>, S
 
 /// Decide one worklist line in place. Writing the gazetteer is the whole fix — the decision only
 /// reaches the records on the next derive, which is why the UI counts undrived decisions.
-#[tauri::command]
+#[tauri::command(async)]
 fn set_geo_override(
     root: String,
     location: String,
@@ -9277,6 +9481,7 @@ fn set_geo_override(
     country: Option<String>,
 ) -> Result<BTreeMap<String, Option<String>>, String> {
     let root_buf = root_path(&root)?;
+    let _sidecar_lock = SidecarLock::acquire(&root_buf);
     geo::set_override(&root_buf, &location, &action, country.as_deref())
 }
 
@@ -10307,20 +10512,8 @@ mod geo_real_library_tests {
         };
         let root = PathBuf::from(root);
 
-        let descriptions = load_descriptions(&root);
-        let plan = load_chunk_plan(&root);
-        let groups: Vec<geo::SourceGroup<'_>> = plan
-            .as_ref()
-            .map(|plan| {
-                plan.groups
-                    .iter()
-                    .map(|group| geo::SourceGroup {
-                        title: &group.title,
-                        member_hashes: &group.member_hashes,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let plan = load_chunk_plan(&root).unwrap_or_default();
+        let groups = source_groups(&plan);
 
         // Which title readings were judged the same video. Merging is the one step here that can
         // silently lose information, so the harness prints its biggest decisions to be eyeballed
@@ -10346,26 +10539,22 @@ mod geo_real_library_tests {
         println!();
 
         let mut gazetteer = geo::load_gazetteer(&root);
-        let derived = geo::derive(&descriptions, &groups, &mut gazetteer, None, "test".into());
+        let derived = geo::derive(&groups, &mut gazetteer, None, "test".into());
         let coverage = geo::coverage_view(&root, &derived);
         let stats = &derived.stats;
 
-        println!("descriptions read      {}", stats.described);
-        println!("with a Location: line  {}", stats.with_location);
-        println!("tagged (own)           {}", stats.tagged_own);
-        println!("tagged (propagated)    {}", stats.tagged_propagated);
+        println!("images with a title    {}", stats.titled);
         println!("TAGGED TOTAL           {}", stats.tagged_total);
-        println!("rejected as junk       {}", stats.rejected_junk);
-        println!("rejected ship registry {}", stats.rejected_registry_port);
         println!(
             "videos                 {} (from {} title readings — {} were OCR splits)",
             stats.sources,
             stats.source_groups,
             stats.source_groups.saturating_sub(stats.sources)
         );
-        println!("unresolved images      {}", stats.unresolved_images);
-        println!("unresolved strings     {}", stats.unresolved_strings);
+        println!("videos placed          {}", stats.videos_placed);
+        println!("news videos skipped    {}", stats.news_skipped);
         println!("fiction videos skipped {}", stats.fiction_groups_skipped);
+        println!("worklist               {} videos, {} images", stats.unplaced_videos, stats.unplaced_images);
         println!("countries seen         {}", stats.countries_seen);
         println!();
         for (tier, count) in &coverage.tiers {
@@ -10390,7 +10579,7 @@ mod geo_real_library_tests {
         if !coverage.off_reference.is_empty() {
             println!("\noff-reference countries: {:?}", coverage.off_reference);
         }
-        println!("\ntop unresolved (gazetteer worklist):");
+        println!("\ntop unplaced titles (gazetteer worklist):");
         for entry in coverage.worklist.iter().take(20) {
             println!("  {:>4}  {}", entry.images, entry.location);
         }
@@ -10466,6 +10655,192 @@ mod scan_stop_tests {
             "a stopped scan must leave the sidecar untouched, so the next run starts over"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Runs `meanwhile` once, when the scan has looked at everything in the root itself and gets to its folders —
+    /// or to the thumbnails, when it has none.
+    fn scan_while(root: &Path, meanwhile: impl Fn() + Sync) -> LibraryView {
+        let calls = AtomicUsize::new(0);
+        let in_the_root = fs::read_dir(root).unwrap().count();
+        let hook = || {
+            if calls.fetch_add(1, Ordering::SeqCst) == in_the_root {
+                meanwhile();
+            }
+            false
+        };
+        scan_and_reconcile_cancellable(root, &hook).unwrap().unwrap()
+    }
+
+    fn sorted_library(name: &str) -> (PathBuf, String) {
+        let root = temp_root(name);
+        write_image(&root, "shot.png");
+        fs::write(root.join("other.png"), b"not a picture, and an image file to the scan").unwrap();
+        change_library(&root, |config| {
+            config.categories = vec!["Maps".into(), "Cats".into()];
+            Ok(())
+        })
+        .unwrap();
+        let view = scan_and_reconcile(&root).unwrap();
+        let hash = view.images.iter().find(|image| image.name == "shot.png").unwrap().hash.clone();
+        (root, hash)
+    }
+
+    fn sort_by_hand(root: &Path, hash: &str, category: &str) {
+        assign_category(root.to_string_lossy().into_owned(), hash.to_string(), Some(category.to_string())).unwrap();
+    }
+
+    #[test]
+    fn a_moved_image_stays_in_the_library_with_its_category() {
+        let (root, hash) = sorted_library("move");
+        sort_by_hand(&root, &hash, "Maps");
+        let folder = root.to_string_lossy().into_owned();
+        let to = |from: &str, target: &str| move_image(folder.clone(), hash.clone(), from.to_string(), target.to_string());
+
+        // Into a folder that does not exist, and matches no pattern of source folders.
+        let moved = to("shot.png", "Keepers").unwrap();
+        assert_eq!((moved.relative_path.as_str(), moved.source_folder.as_str(), moved.name.as_str()), ("Keepers/shot.png", "Keepers", "shot.png"));
+        assert!(Path::new(&moved.path).is_file() && !root.join("shot.png").exists());
+        let shown = |view: &LibraryView| view.images.iter().find(|image| image.hash == hash).map(|image| (image.path.clone(), image.category.clone()));
+        let view = scan_and_reconcile(&root).unwrap();
+        assert_eq!(shown(&view), Some((moved.path.clone(), Some("Maps".into()))), "the next scan finds it where the window was told");
+
+        // The same folder in other letters is the same folder, and nothing moves onto itself.
+        assert_eq!(to("Keepers/shot.png", "keepers").unwrap().relative_path, "Keepers/shot.png");
+        assert_eq!(load_library_config(&root).manual_source_folders, ["Keepers"]);
+
+        // A name that is taken: both files stay.
+        fs::write(root.join("shot.png"), b"another picture of that name").unwrap();
+        assert_eq!(to("shot.png", "Keepers").unwrap().relative_path, "Keepers/shot (2).png");
+        assert_eq!(load_library_config(&root).images[&hash].last_known_path, "Keepers/shot.png", "that was another file");
+
+        for (from, target) in [("gone.png", "New"), ("Keepers/shot.png", "a/b"), ("Keepers/shot.png", ".hidden"), ("../shot.png", "New")] {
+            assert!(to(from, target).is_err(), "{from} to {target}");
+        }
+        assert!(!root.join("New").exists(), "a move that fails leaves no folder");
+
+        // A library file that cannot be read: the image stays where it is.
+        fs::write(root.join(SIDECAR_FILE_NAME), "{ broken").unwrap();
+        assert!(to("Keepers/shot.png", "New").is_err());
+        assert!(root.join("Keepers/shot.png").is_file() && !root.join("New").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_image_sorted_while_the_scan_runs_stays_sorted() {
+        let (root, hash) = sorted_library("sorted-meanwhile");
+        let view = scan_while(&root, || {
+            // From another thread, as another program would: the lock must be free, not just re-entered.
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let started = std::time::Instant::now();
+                    sort_by_hand(&root, &hash, "Maps");
+                    assert!(started.elapsed() < Duration::from_secs(5), "it had to wait for the scan");
+                });
+            });
+        });
+        assert_eq!(load_library_config(&root).images[&hash].category.as_deref(), Some("Maps"));
+        let shown = view.images.iter().find(|image| image.hash == hash).unwrap();
+        assert_eq!(shown.category.as_deref(), Some("Maps"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_image_moved_while_the_scan_runs_keeps_its_labels() {
+        let (root, hash) = sorted_library("moved-meanwhile");
+        fs::create_dir_all(root.join("Animals")).unwrap();
+        fs::rename(root.join("shot.png"), root.join("Animals").join("shot.png")).unwrap();
+        change_and_rescan(&root, |config| {
+            config.manual_source_folders.push("Animals".into());
+            Ok(())
+        })
+        .unwrap();
+        sort_by_hand(&root, &hash, "Cats");
+        // The other program's move, out of a folder the scan has yet to look in and into the one it is done with: it
+        // sees the image in neither.
+        let view = scan_while(&root, || {
+            fs::rename(root.join("Animals").join("shot.png"), root.join("shot.png")).unwrap();
+            change_library(&root, |config| {
+                config.images.get_mut(&hash).unwrap().last_known_path = "shot.png".into();
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert!(view.images.iter().all(|image| image.hash != hash), "the test needs a scan that missed it");
+        let record = load_library_config(&root).images[&hash].clone();
+        assert_eq!((record.last_known_path.as_str(), record.category.as_deref()), ("shot.png", Some("Cats")));
+        // The next scan has nothing left to put right.
+        let view = scan_and_reconcile(&root).unwrap();
+        assert_eq!(view.images.iter().filter(|image| image.hash == hash).count(), 1);
+        assert_eq!(load_library_config(&root).images[&hash].category.as_deref(), Some("Cats"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_does_not_end_the_scan_or_lose_its_labels() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (root, hash) = sorted_library("held");
+        sort_by_hand(&root, &hash, "Maps");
+        // Changed, so the stored hash does not do, and held by the program that is writing it.
+        let held = fs::OpenOptions::new().append(true).share_mode(0).open(root.join("shot.png")).unwrap();
+        held.set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+        write_image(&root, "new.jpg");
+        let view = scan_and_reconcile(&root).unwrap();
+        let mut names: Vec<_> = view.images.iter().map(|image| image.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["new.jpg", "other.png"]);
+        assert_eq!(load_library_config(&root).images[&hash].category.as_deref(), Some("Maps"));
+        drop(held);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_deleted_file_is_still_forgotten() {
+        let (root, hash) = sorted_library("deleted");
+        fs::remove_file(root.join("shot.png")).unwrap();
+        scan_and_reconcile(&root).unwrap();
+        assert!(!load_library_config(&root).images.contains_key(&hash));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_library_that_cannot_be_read_is_not_scanned_as_an_empty_one() {
+        let (root, _) = sorted_library("unreadable");
+        fs::write(sidecar_path(&root), "{ \"images\": ").unwrap();
+        let error = scan_and_reconcile(&root).unwrap_err();
+        assert!(error.contains("cannot be read"), "{error}");
+        assert!(rebuild_and_save_plan(&root, false).is_err());
+        assert!(build_text_index_for(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_renamed_category_keeps_its_switches() {
+        let mut config = LibraryConfig {
+            categories: vec!["Memes".into(), "Maps".into()],
+            excluded_analysis_categories: vec!["Memes".into()],
+            text_index_categories: Some(vec!["Memes".into(), "Maps".into()]),
+            images: HashMap::from([("a".to_string(), ImageRecord { category: Some("Memes".into()), ..Default::default() })]),
+            ..Default::default()
+        };
+        rename_category_in(&mut config, "Memes", "Jokes").unwrap();
+        assert_eq!(config.categories, ["Jokes", "Maps"]);
+        assert_eq!(config.excluded_analysis_categories, ["Jokes"]);
+        assert_eq!(config.text_index_categories.as_deref(), Some(&["Jokes".to_string(), "Maps".to_string()][..]));
+        assert_eq!(config.images["a"].category.as_deref(), Some("Jokes"));
+        rename_category_in(&mut config, "Jokes", "jokes").unwrap();
+        assert!(rename_category_in(&mut config, "jokes", "MAPS").is_err());
+        assert!(rename_category_in(&mut config, "gone", "x").is_err());
+    }
+
+    /// A PNG saved under the wrong ending: opened by what it is, for the thumbnail, the scores and Describe.
+    #[test]
+    fn a_picture_is_opened_by_what_is_in_it() {
+        let root = temp_root("ending");
+        write_image(&root, "real.png");
+        fs::rename(root.join("real.png"), root.join("wrong.jpg")).unwrap();
+        assert_eq!(thumbnails::open_picture(&root.join("wrong.jpg")).unwrap().width(), 2);
+        assert!(ensure_thumbnail(&root, "h", &root.join("wrong.jpg")).is_some());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -10953,6 +11328,9 @@ pub fn run() {
                     .show_menu_on_left_click(true)
                     .on_menu_event(move |app, event| {
                         if event.id() == &cancel_item_id {
+                            // Through the supervisor as well: the flags alone say nothing to a scan, and the
+                            // next pass clears its own.
+                            let _ = auto_run::request_cancel(app);
                             cancel_all_passes(app);
                         }
                     });
@@ -11211,7 +11589,8 @@ mod e2e_tests {
             assert_eq!(record.description.trim(), my_desc.trim(), "round-trip must return exactly what the model produced");
 
             let title = config.images.get(&image.hash).and_then(|r| r.video_title.clone()).filter(|t| !t.is_empty());
-            let chars = write_vision_description(&desc_dir, &image.hash, &image.relative_path, &image.name, title.as_deref(), &record, model).unwrap();
+            let origin = records::Origin { model: model.to_string(), prompt_version: records::PROMPT_VERSION, analyzed_at: now_iso() };
+            let chars = write_vision_description(&desc_dir, &image.hash, &image.relative_path, &image.name, title.as_deref(), &record, &origin).unwrap();
             commit_vision_results(root, &mut vec![(image.hash.clone(), chars)]).unwrap();
             described += 1;
             eprintln!("    DESCRIBED {} ({} chars)", image.name, chars);
@@ -11384,6 +11763,108 @@ mod content_rating_tests {
 }
 
 #[cfg(test)]
+mod settings_file_tests {
+    use super::*;
+
+    fn settings_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("icat-settings-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir.join("settings.json")
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_never_replaced_by_the_defaults() {
+        let path = settings_file("broken");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A folder list written as one string, a write cut short, and an empty file.
+        for broken in [r#"{ "lastRoot": "D:/a", "autoRefreshRoots": "D:/a" }"#, r#"{ "lastRoot": "D:/a", "vis"#, ""] {
+            fs::write(&path, broken).unwrap();
+            assert!(read_app_settings(&path).unreadable.is_some());
+            let error = change_settings_file(&path, |settings| settings.dark_mode = Some(false)).unwrap_err();
+            assert!(error.starts_with("Nothing was saved") && error.contains("settings.json"), "{error}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), broken, "left exactly as it was");
+        }
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_first_start_has_the_defaults_and_can_save() {
+        let path = settings_file("new");
+        assert!(read_app_settings(&path).unreadable.is_none());
+        change_settings_file(&path, |settings| settings.vision_model = Some("m".into())).unwrap();
+        let settings = change_settings_file(&path, |settings| settings.dark_mode = Some(false)).unwrap();
+        assert_eq!((settings.vision_model.as_deref(), settings.dark_mode), (Some("m"), Some(false)));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("unreadable"), "{text}");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The nightly run ends with a save, and somebody may be changing a setting at that moment.
+    #[test]
+    fn two_that_save_at_once_do_not_take_each_others_change_back() {
+        let path = settings_file("together");
+        std::thread::scope(|threads| {
+            for n in 0..8 {
+                let path = &path;
+                threads.spawn(move || {
+                    for m in 0..5 {
+                        change_settings_file(path, |settings| settings.known_roots.push(format!("{n}-{m}"))).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(read_app_settings(&path).known_roots.len(), 40);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+/// What the nightly run says about itself, and how it is stopped.
+#[cfg(test)]
+mod nightly_run_tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_is_not_wiped_by_the_next_pass_starting() {
+        let shared = Arc::new(Mutex::new(auto_run::RunState::default()));
+        let (running, cancel) = (AtomicBool::new(false), AtomicBool::new(true));
+        assert!(begin_pass(&shared, &running, &cancel), "an old flag is no Stop of this run");
+        assert!(running.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst));
+
+        running.store(false, Ordering::SeqCst);
+        cancel.store(true, Ordering::SeqCst);
+        shared.lock().unwrap().cancel_requested = true;
+        assert!(!begin_pass(&shared, &running, &cancel));
+        assert!(cancel.load(Ordering::SeqCst) && !running.load(Ordering::SeqCst));
+        assert!(stop_requested(&shared));
+    }
+
+    /// The night of 2026-12-29 said "sorting did not finish" and nothing about why.
+    #[test]
+    fn sorting_that_broke_off_is_counted_and_says_why() {
+        let mut tally = VisionTally { described: 3316, ..VisionTally::default() };
+        tally.sort((5000, None));
+        tally.sort((419, Some("Sorting did not finish: Model is unloaded. Load it and try again".to_string())));
+        assert_eq!(tally.sentence(), "3316 described, 5419 sorted by type and topic. Sorting did not finish: Model is unloaded.");
+    }
+
+    #[test]
+    fn a_run_that_ends_with_the_working_window_is_not_called_cancelled() {
+        assert_eq!(stopped_summary(false, 1, 1), "Cancelled after 1 of 1 folder.");
+        assert_eq!(
+            stopped_summary(true, 1, 3),
+            "Stopped when the working window closed, after 1 of 3 folders; the rest is left for the next run."
+        );
+    }
+
+    #[test]
+    fn a_problem_is_told_in_one_sentence() {
+        assert_eq!(first_sentence("NudeNet model is not installed. Open Settings, press Download."), "NudeNet model is not installed.");
+        assert_eq!(first_sentence("os error 5"), "os error 5.");
+        assert_eq!(first_sentence("Is it on?"), "Is it on?");
+    }
+}
+
+#[cfg(test)]
 mod sidecar_safety_tests {
     use super::*;
 
@@ -11399,6 +11880,107 @@ mod sidecar_safety_tests {
             images: HashMap::from([("a".to_string(), ImageRecord { category: Some("Guest safe".into()), ..Default::default() })]),
             ..Default::default()
         }
+    }
+
+    fn described(root: &Path, hash: &str, facts: records::Facts, title: &str) -> records::Record {
+        let record = records::Record { title: title.into(), description: format!("{title}, seen up close."), facts, ..Default::default() };
+        let reply = records::Reply::Record(Box::new(record.clone()));
+        records::save(&records::open(root).unwrap(), hash, &reply, None, "an-older-model", "2026-12-01T00:00:00.000Z").unwrap();
+        record
+    }
+
+    /// A description that was saved in the database and could not be written as a file: the image is not described
+    /// again, so the files have to come from the record.
+    #[test]
+    fn a_description_whose_files_were_not_written_gets_them_at_the_next_run() {
+        let root = scratch("undescribed");
+        let desc_dir = root.join(VISION_DESC_DIR_NAME);
+        fs::create_dir_all(&desc_dir).unwrap();
+        let record = described(&root, "a", records::Facts::default(), "A lake");
+        let chars = record.as_description_text().chars().count() as u32;
+        let mut config = one_image();
+        config.images.get_mut("a").unwrap().last_known_path = "2026-12/lake.png".into();
+
+        assert_eq!(descriptions_not_noted(&root, &desc_dir, &config), [("a".to_string(), chars)]);
+        assert_eq!(fs::read_to_string(desc_dir.join("a.txt")).unwrap(), record.as_description_text());
+        let file: serde_json::Value = serde_json::from_str(&fs::read_to_string(desc_dir.join("a.json")).unwrap()).unwrap();
+        assert_eq!((file["model"].as_str(), file["analyzedAt"].as_str()), (Some("an-older-model"), Some("2026-12-01T00:00:00.000Z")), "who wrote it, not who copied it");
+        assert_eq!((file["name"].as_str(), file["relativePath"].as_str()), (Some("lake.png"), Some("2026-12/lake.png")));
+
+        // An older description under the same name is replaced; one the library knows about is left alone.
+        fs::write(desc_dir.join("a.txt"), "what an earlier model said").unwrap();
+        descriptions_not_noted(&root, &desc_dir, &config);
+        assert_eq!(fs::read_to_string(desc_dir.join("a.txt")).unwrap(), record.as_description_text());
+        config.images.get_mut("a").unwrap().vision_desc_chars = Some(chars);
+        assert!(descriptions_not_noted(&root, &desc_dir, &config).is_empty());
+
+        // Still no writing it: not noted either, so the run after this one tries again.
+        config.images.get_mut("a").unwrap().vision_desc_chars = None;
+        assert!(descriptions_not_noted(&root, &root.join("no such folder"), &config).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ratings_can_be_asked_for_and_left_out_with_and_without_words() {
+        let root = scratch("ratings");
+        fs::create_dir_all(root.join(VISION_DESC_DIR_NAME)).unwrap();
+        let nude = || records::Facts { genital_object: "yes".into(), ..Default::default() };
+        assert_eq!(records::rate(&nude()), Rating::Nudity, "the test needs a picture that is rated so");
+        let mut config = LibraryConfig::default();
+        for (age, (hash, title)) in [("a", "A beach at night"), ("b", "A beach at noon"), ("c", "A forest at night"), ("d", "A forest at noon")].iter().enumerate() {
+            let facts = if age < 2 { nude() } else { records::Facts::default() };
+            described(&root, hash, facts, title);
+            let image = ImageRecord { last_known_path: format!("{hash}.png"), modified_ms: Some(age as u64), ..Default::default() };
+            config.images.insert(hash.to_string(), image);
+        }
+        // Nobody has rated this one yet.
+        config.images.insert("e".into(), ImageRecord { last_known_path: "beach_new.png".into(), modified_ms: Some(9), ..Default::default() });
+        save_library_config(&root, &config).unwrap();
+        search::sync(&root, &search::stamp(&root), &search_sources(&config), |_, _| {}).unwrap();
+        let found = |query: &str| find_images(&root, query, 0).unwrap().hits.into_iter().map(|hit| hit.hash).collect::<Vec<_>>();
+
+        assert_eq!(found("rating:nudity"), ["b", "a"], "the newest first, every time");
+        assert_eq!(found("rating:nudity -night"), ["b"]);
+        assert_eq!(found("-rating:nudity"), ["e", "d", "c"]);
+        let mut beach = found("beach -rating:nudity");
+        assert_eq!(beach, ["e"]);
+        beach = found("beach");
+        beach.sort();
+        assert_eq!(beach, ["a", "b", "e"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_mark_goes_when_its_image_is_moved_out_of_that_category() {
+        let root = scratch("marks");
+        let image = |category: &str| ImageRecord { category: Some(category.into()), classified_by: Some("manual".into()), last_known_path: "a.png".into(), ..Default::default() };
+        let mut config = LibraryConfig {
+            categories: ["Low quality", "Previously pinned", "Maps"].map(String::from).to_vec(),
+            images: ["a", "b", "c", "d"].iter().map(|hash| (hash.to_string(), image("Low quality"))).collect(),
+            ..Default::default()
+        };
+        save_library_config(&root, &config).unwrap();
+        // Set as a mark, by hand: that one has nothing to do with the category.
+        history::set_by_person(&mut history::open(&root).unwrap(), "mark", "low quality", &["d".to_string()]).unwrap();
+        let marked = || {
+            let mut found: Vec<_> = history::marked(&root).unwrap().into_iter().map(|(hash, mark)| format!("{hash} {mark}")).collect();
+            found.sort();
+            found
+        };
+        assert_eq!(marked().len(), 4);
+
+        config.images.insert("a".into(), image("Maps"));
+        config.images.insert("b".into(), image("Previously pinned"));
+        config.images.insert("d".into(), image("Maps"));
+        save_library_config(&root, &config).unwrap();
+        assert_eq!(marked(), ["b previously pinned", "c low quality", "d low quality"]);
+
+        // The category is gone, not the images from it. Nor does an image that left the library lose anything.
+        rename_category_in(&mut config, "Low quality", "Blurry").unwrap();
+        config.images.remove("b");
+        save_library_config(&root, &config).unwrap();
+        assert_eq!(marked(), ["b previously pinned", "c low quality", "d low quality"]);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

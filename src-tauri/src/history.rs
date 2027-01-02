@@ -262,6 +262,15 @@ pub struct InForce {
     pub money: Option<String>,
 }
 
+/// The marks that came with an older category, as against those set as a mark or found by a detector.
+pub fn marks_from_categories(db: &Connection) -> Result<Vec<(String, String)>, String> {
+    let mut statement = db
+        .prepare("SELECT hash, value FROM labels WHERE field = 'mark' AND value IS NOT NULL AND decided_by IN (?1, ?2)")
+        .map_err(failed)?;
+    let rows = statement.query_map([BY_HAND, BY_RESTORED], |row| Ok((row.get(0)?, row.get(1)?))).map_err(failed)?;
+    rows.collect::<Result<_, _>>().map_err(failed)
+}
+
 /// The images that carry a mark. Set in a viewer or here, or taken over from the older categories.
 pub fn marked(root: &Path) -> Result<HashMap<String, String>, String> {
     let db = open(root)?;

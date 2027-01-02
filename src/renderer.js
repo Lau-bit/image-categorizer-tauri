@@ -8,8 +8,9 @@ const state = {
   search: '',
   sort: 'newest',
   pendingCategoryRenameName: null,
-  pendingMoveHash: null,
-  pendingMoveRelativePath: null,
+  // The image the move dialog is about, and the folder the last one went to.
+  pendingMove: null,
+  lastMoveFolder: null,
   pendingImportPaths: null,
   pointerDrag: null,
   virtualImages: null,
@@ -284,6 +285,8 @@ const els = {
   dropOverlay: document.getElementById('drop-overlay'),
   moveDialog: document.getElementById('move-dialog'),
   moveForm: document.getElementById('move-form'),
+  moveFrom: document.getElementById('move-from'),
+  confirmMoveButton: document.getElementById('confirm-move-button'),
   moveFolderSelect: document.getElementById('move-folder-select'),
   moveNewFolderInput: document.getElementById('move-new-folder-input'),
   cancelMoveButton: document.getElementById('cancel-move-button'),
@@ -2277,7 +2280,7 @@ const GEO_PIPELINE_STEPS = [
     id: 'derive',
     label: 'Derive',
     checkbox: 'geoStepDerive',
-    status: 'Deriving geo from descriptions…',
+    status: 'Reading the countries from the video titles…',
     async run(root, step) {
       // A derive regenerates the worklist wholesale, so every expanded row and cached strip
       // describes a list that is about to stop existing.
@@ -2557,7 +2560,7 @@ function renderGeoStats() {
     const hint = document.createElement('div');
     hint.className = 'geo-placeholder';
     hint.textContent = state.geoSummary?.exists === false
-      ? 'No geo records yet. Press Derive Geo — it reads the descriptions already on disk and needs no model.'
+      ? 'No countries yet. Press Run: they come from the video titles, and only the scene check needs the model.'
       : 'Loading geo…';
     els.geoStats.append(hint);
     return;
@@ -2566,10 +2569,10 @@ function renderGeoStats() {
   els.geoStats.append(
     geoStatCard('images tagged', stats.taggedTotal),
     geoStatCard('countries seen', stats.countriesSeen),
-    geoStatCard('from own description', stats.taggedOwn),
-    geoStatCard('from video propagation', stats.taggedPropagated),
-    geoStatCard('unplaceable strings', stats.unresolvedStrings),
-    geoStatCard('fiction videos skipped', stats.fictionGroupsSkipped)
+    geoStatCard('videos placed', `${stats.videosPlaced} of ${stats.sources}`),
+    geoStatCard('news videos left out', stats.newsSkipped),
+    geoStatCard('game videos left out', stats.fictionGroupsSkipped),
+    geoStatCard('videos to place by hand', stats.unplacedVideos)
   );
 }
 
@@ -2681,7 +2684,6 @@ function renderGeoSets() {
 
 const GEO_REVIEW_KIND_LABELS = {
   'duplicate-video': 'Repeat frames of one video',
-  'registry-port': 'Tagged off a ship’s flag',
   'wrong-kind': 'Not an allowed scene kind',
   people: 'People, not a place',
   unclassified: 'Never scene-classified',
@@ -2722,7 +2724,7 @@ async function applyGeoReviewSelection() {
     const applied = await window.categorizerAPI.applyGeoReview(root, fixes);
     showToast(
       `Applied — ${applied.excluded} image${applied.excluded === 1 ? '' : 's'} excluded, ` +
-      `${applied.rejected} location string${applied.rejected === 1 ? '' : 's'} rejected. ` +
+      `${applied.rejected} title${applied.rejected === 1 ? '' : 's'} rejected. ` +
       'Re-derive and rebuild to see it in the sets.'
     );
     state.geoReviewSelected = new Set();
@@ -2749,15 +2751,13 @@ function geoReviewImageLine(image) {
   row.className = 'geo-review-image';
   const name = document.createElement('span');
   name.className = 'geo-review-image-name';
-  // The path is the only handle the user has on the actual file; the location string is what the
-  // finding is arguing about. Both, in that order.
+  // The path is the only handle the user has on the actual file; the title is why it has its country.
   name.textContent = image.path || image.hash;
   const why = document.createElement('span');
   why.className = 'geo-review-image-why';
   const parts = [];
-  if (image.raw) parts.push(`“${image.raw}”`);
+  if (image.video) parts.push(`“${image.video}”`);
   if (image.kind) parts.push(image.kind);
-  if (image.via) parts.push(image.via);
   why.textContent = parts.join(' · ');
   row.append(name, why);
   return row;
@@ -2904,7 +2904,7 @@ function renderGeoReview() {
   const note = document.createElement('span');
   note.className = 'geo-review-note';
   note.textContent = fixes.excludeHashes.length
-    ? `${fixes.excludeHashes.length} images, ${fixes.rejectLocations.length} location strings`
+    ? `${fixes.excludeHashes.length} images, ${fixes.rejectLocations.length} titles`
     : 'Nothing ticked';
 
   actions.append(toggleAll, apply, note);
@@ -2959,13 +2959,12 @@ function renderGeoWorklist() {
   const head = document.createElement('div');
   head.className = 'geo-section-head';
   const title = document.createElement('h2');
-  title.textContent = 'Gazetteer worklist';
+  title.textContent = 'Videos to place by hand';
   const hint = document.createElement('p');
   hint.className = 'geo-section-hint';
   hint.textContent =
-    'Location strings the resolver could not place, biggest payoff first — one decision here fixes ' +
-    'every image that mentions the string. Name the country (or “A, B” for a border crossing), or ' +
-    'reject it as non-geographic.';
+    'Titles that seem to show a place but name none the app knows, most images first. One decision covers every ' +
+    'image of the video. Click a number to see them, then type the country (or “A, B” for a trip across a border).';
   head.append(title, hint);
 
   // Deciding writes the gazetteer; only a derive pushes it into the records. Saying so — with the
@@ -3034,7 +3033,7 @@ async function toggleWorklistImages(location) {
   if (state.geoWorklistOpen.has(location)) renderGeoWorklist();
 }
 
-// The evidence strip: the frames that produced the string, each opening full-size on click, each
+// The evidence strip: frames of the video, each opening full-size on click, each
 // carrying its own description as a tooltip. This is the whole point of a worklist row — "apache
 // canyon" is unanswerable as text and obvious as pictures.
 function buildWorklistImages(entry) {
@@ -3053,7 +3052,7 @@ function buildWorklistImages(entry) {
     return strip;
   }
   if (!found.items.length) {
-    strip.textContent = 'No described frames carry this string any more — re-derive to refresh the worklist.';
+    strip.textContent = 'No image has this title any more. Run Derive to refresh the list.';
     strip.classList.add('loading');
     return strip;
   }
@@ -3063,7 +3062,7 @@ function buildWorklistImages(entry) {
     shot.type = 'button';
     shot.className = 'geo-worklist-shot';
     shot.classList.toggle('is-nsfw', isNsfw(image));
-    shot.title = `${image.name}\n\n${description.trim()}`;
+    shot.title = `${image.name}\n\n${description}`.trim();
     shot.addEventListener('click', () => imageViewer.open(found.items.map(item => item.image), image));
     const img = document.createElement('img');
     img.loading = 'lazy';
@@ -3101,7 +3100,7 @@ function buildWorklistRow(entry) {
   count.textContent = countLabel(entry.images);
   // The count IS the way in: it already says how much evidence there is, so it is the thing to
   // press to see it. A separate "view images" button would just repeat the number.
-  count.title = `${entry.images.toLocaleString()} images use this location string — click to see them`;
+  count.title = `${entry.images.toLocaleString()} images of this video. Click to see them`;
   count.setAttribute('aria-expanded', String(open));
   count.addEventListener('click', () => toggleWorklistImages(entry.location));
   count.classList.toggle('open', open);
@@ -3162,7 +3161,7 @@ function buildWorklistRow(entry) {
   reject.type = 'button';
   reject.className = 'button compact secondary';
   reject.textContent = 'Not a place';
-  reject.title = 'Record this string as non-geographic, so it stops returning to the worklist';
+  reject.title = 'This video belongs to no country, so it leaves the list';
   reject.disabled = busy;
   reject.addEventListener('click', () => applyGeoDecision(entry.location, 'reject'));
 
@@ -3296,6 +3295,7 @@ async function assignCategory(hash, category) {
   const root = state.library?.root;
   if (!root) return;
   try {
+    const before = state.library.images.find(image => image.hash === hash)?.category;
     const result = await inLibraryTurn(root, () => window.categorizerAPI.assignCategory(root, hash, category));
     // Records are keyed by hash but the grid has one card per FILE, so duplicate files share a single
     // record: every card carrying this hash is patched, because the one save governs all of them.
@@ -3309,6 +3309,8 @@ async function assignCategory(hash, category) {
     const learned = result?.learnedTitles || [];
     const joined = new Set(result?.joinedKpop || []);
     if (joined.size) setOnImages(root, joined, { category: 'K-pop', classifiedBy: 'auto-kpop' });
+    // These two categories give their images a mark, and take it back when an image leaves.
+    if ([before, category].some(name => name === 'Low quality' || name === 'Previously pinned')) await imageTypes.reload();
     render();
     if (learned.length) {
       const titles = learned.map(title => `“${title}”`).join(', ');
@@ -3432,38 +3434,68 @@ function closeCategoryRenameDialog() {
 }
 
 function openMoveDialog(image) {
-  state.pendingMoveHash = image.hash;
-  // Duplicates share a hash, so remember the exact file this card stands for.
-  state.pendingMoveRelativePath = image.relativePath;
-  const folders = (state.library?.sourceFolders || []).filter(folder => folder.name !== 'Root');
-  els.moveFolderSelect.replaceChildren(
-    ...folders.map(folder => new Option(folder.name, folder.name, false, folder.name === image.sourceFolder))
-  );
+  if (state.analyzing) {
+    showToast('Analysis is running. Wait for it to finish before moving an image.');
+    return;
+  }
+  state.pendingMove = image;
+  const here = image.sourceFolder || 'Root';
+  els.moveFrom.textContent = `${image.name} is in ${here === 'Root' ? 'the root folder' : here}. Its category and everything the analyses found stay with it.`;
+  const folders = (state.library?.sourceFolders || []).map(folder => folder.name).filter(name => name !== 'Root' && name !== here);
+  // The last one used first: images are often moved one after another to the same place.
+  const last = folders.includes(state.lastMoveFolder) ? state.lastMoveFolder : folders[0];
+  els.moveFolderSelect.replaceChildren(...folders.map(name => new Option(name, name, false, name === last)));
+  els.moveFolderSelect.classList.toggle('hidden', !folders.length);
   els.moveNewFolderInput.value = '';
   openDialog(els.moveDialog);
 }
 
 function closeMoveDialog() {
-  state.pendingMoveHash = null;
-  state.pendingMoveRelativePath = null;
+  state.pendingMove = null;
   els.moveDialog.close();
 }
 
 async function submitMove() {
-  if (!state.pendingMoveHash || !state.library) return;
+  const image = state.pendingMove;
+  const root = state.library?.root;
   const targetFolder = els.moveNewFolderInput.value.trim() || els.moveFolderSelect.value;
-  if (!targetFolder) return;
-  const relativePath = state.pendingMoveRelativePath;
-  const { root } = state.library;
-  const hash = state.pendingMoveHash;
+  if (!image || !root || !targetFolder) return;
+  els.confirmMoveButton.disabled = true;
   try {
-    if (!await takeLibrary(root, () => window.categorizerAPI.moveImage(root, hash, relativePath, targetFolder))) return;
-    closeMoveDialog();
+    const moved = await inLibraryTurn(root, () => window.categorizerAPI.moveImage(root, image.hash, image.relativePath, targetFolder));
+    if (state.pendingMove === image) closeMoveDialog();
+    if (openRoot() !== root) return;
+    noteMoved(image, moved);
+    state.lastMoveFolder = moved.sourceFolder;
     render();
-    showToast(`Moved to ${targetFolder}`);
+    showToast(`Moved to ${moved.sourceFolder}`);
   } catch (error) {
-    showToast(errorText(error));
+    showToast(errorText(error), { sticky: true });
+  } finally {
+    els.confirmMoveButton.disabled = false;
   }
+}
+
+/** Gives one image its new place, and the folders their new counts. By path: duplicates share a hash. */
+function noteMoved(image, moved) {
+  const from = image.relativePath;
+  const same = (state.library.images || []).filter(other => other.hash === image.hash && other.relativePath === from);
+  for (const one of new Set([...same, image])) Object.assign(one, moved);
+  const folders = state.library.sourceFolders || [];
+  const count = (name, by) => {
+    const folder = folders.find(other => other.name === name);
+    if (folder) folder.imageCount += by;
+    return folder;
+  };
+  const before = from.includes('/') ? from.split('/')[0] : 'Root';
+  if (before !== moved.sourceFolder) {
+    count(before, -1);
+    if (!count(moved.sourceFolder, 1)) {
+      folders.push({ name: moved.sourceFolder, relativePath: moved.sourceFolder, isManual: true, imageCount: 1, includedInAnalysis: true });
+      folders.sort((a, b) => a.name.localeCompare(b.name));
+    }
+  }
+  imageViewer.renamed(image);
 }
 
 // Imports land in a month-stamped folder by default, so a drop needs no decision to go somewhere

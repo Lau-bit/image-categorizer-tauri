@@ -72,7 +72,7 @@ pub fn create_session(model_path: &Path) -> Result<Session, String> {
 }
 
 pub fn analyze_image_nsfw(session: &mut Session, path: &Path) -> Result<NsfwStats, String> {
-    let img = image::open(path)
+    let img = crate::thumbnails::open_picture(path)
         .map_err(|e| format!("Cannot open image: {e}"))?
         .into_rgb8();
 
@@ -206,14 +206,14 @@ pub fn distinct_faces(mut faces: Vec<Face>) -> Vec<Face> {
 /// Every box the detector takes for a face, several for the same one. The model tells women's from men's; here
 /// they are the same.
 pub fn find_faces(session: &mut Session, path: &Path) -> Result<Vec<Face>, String> {
-    let img = image::open(path).map_err(|e| format!("Cannot open image: {e}"))?.into_rgb8();
+    let img = crate::thumbnails::open_picture(path).map_err(|e| format!("Cannot open image: {e}"))?.into_rgb8();
     faces_in(session, &img)
 }
 
 /// The faces found by looking at one part of the picture after the other. The detector sees everything at 320
 /// pixels: in a whole screenshot a face a tenth of its height is 18 of them, and half hidden it is missed.
 pub fn find_faces_closer(session: &mut Session, path: &Path) -> Result<Vec<Face>, String> {
-    let img = image::open(path).map_err(|e| format!("Cannot open image: {e}"))?.into_rgb8();
+    let img = crate::thumbnails::open_picture(path).map_err(|e| format!("Cannot open image: {e}"))?.into_rgb8();
     let (width, height) = img.dimensions();
     let side = ((width.min(height) as f32 * CLOSER_LOOK) as u32).max(1);
     let mut found = Vec::new();

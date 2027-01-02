@@ -355,6 +355,7 @@
               <div class="geo-section-head">
                 <h2>Country Sets</h2>
                 <p class="geo-section-hint">
+                  The country comes from the title of the video, never from what a model says a picture shows.
                   One frame per video wherever the country can afford it. Sets that had to reuse
                   videos are badged <span class="geo-badge limited">limited</span> — still good as
                   reference, not as practice.
@@ -829,13 +830,13 @@
 
     <dialog class="dialog" id="move-dialog">
       <form method="dialog" id="move-form">
-        <h2>Move Image on Disk</h2>
-        <p class="dialog-hint">Physically moves the file. This is independent from its virtual category.</p>
+        <h2>Move to a folder</h2>
+        <p class="dialog-hint" id="move-from"></p>
         <select id="move-folder-select" class="dialog-input"></select>
         <input id="move-new-folder-input" class="dialog-input" autocomplete="off" placeholder="Or type a new folder name">
         <div class="dialog-actions">
           <button class="button secondary" value="cancel" type="button" id="cancel-move-button">Cancel</button>
-          <button class="button" value="default" type="submit">Move</button>
+          <button class="button" value="default" type="submit" id="confirm-move-button">Move</button>
         </div>
       </form>
     </dialog>
@@ -1068,6 +1069,7 @@
         <span class="viewer-count" id="viewer-count"></span>
         <button class="button compact secondary hidden" id="viewer-whole" type="button" title="Show the whole image again. The keys + and - zoom, 0 or C does this.">Whole image</button>
         <button class="button compact secondary toggle-button" id="viewer-read" type="button" aria-pressed="false" title="Everything the analyses wrote about this image">Analysis</button>
+        <button class="button compact secondary" id="viewer-move" type="button" title="Move the file to another folder of the library">Move…</button>
         <button class="button compact secondary" id="viewer-float" type="button" title="Keep this image in its own window on top. Dragging it out of the app does the same.">Float</button>
         <button class="button compact secondary" id="viewer-close" type="button" title="Close. So does a double-click on the image. (Esc)">Close</button>
       </div>

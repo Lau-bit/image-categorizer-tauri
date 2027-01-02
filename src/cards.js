@@ -14,6 +14,7 @@ const cards = (() => {
   const ICONS = {
     read: '<path d="M3 4h10M3 8h10M3 12h6"/>',
     open: '<path d="M9.500 2.800h3.700v3.700M13 3 7.500 8.500M11.800 9.500v2.700a1 1 0 0 1-1 1H3.800a1 1 0 0 1-1-1V5.200a1 1 0 0 1 1-1h2.700"/>',
+    move: '<path d="M7 13H3.200a1 1 0 0 1-1-1V4.200a1 1 0 0 1 1-1h2.900l1.400 1.600h5.300a1 1 0 0 1 1 1v1.400M8.500 10.500h5.300M11.600 8.300l2.200 2.200-2.200 2.200"/>',
     show: '<path d="M2.200 12V4.200a1 1 0 0 1 1-1h2.900l1.400 1.600h5.300a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3.200a1 1 0 0 1-1-1z"/>',
   };
   const QUICK = `
@@ -22,6 +23,7 @@ const cards = (() => {
         ['read', 'Read all', 'Read everything the analyses wrote: the description, the text on screen and the labels'],
         ['open', 'Open', 'Open in the default viewer'],
         ['show', 'Show', 'Show the file in Explorer'],
+        ['move', 'Move', 'Move the file to another folder of the library'],
       ].map(([key, name, title]) => `
         <button class="card-icon" type="button" data-do="${key}" aria-label="${name}" title="${title}">
           <svg viewBox="0 0 16 16" aria-hidden="true">${ICONS[key]}</svg>
@@ -221,19 +223,20 @@ const cards = (() => {
 
     wire(card, image, {
       read: part('[data-do="read"]'), open: part('[data-do="open"]'), show: part('[data-do="show"]'),
-      text: part('.card-text'),
+      move: part('[data-do="move"]'), text: part('.card-text'),
     });
     return card;
   }
 
   /** What a card does, whatever it looks like: its buttons, a click on the picture or the text, dragging. */
-  function wire(card, image, { read, open, show, text }) {
+  function wire(card, image, { read, open, show, move, text }) {
     card.dataset.hash = image.hash;
     card.dataset.path = image.path;
     card.dataset.name = image.name;
     read.addEventListener('click', () => imageViewer.read(state.virtualImages, image));
     open.addEventListener('click', () => openImage(image.path));
     show.addEventListener('click', () => revealImage(image.path));
+    move?.addEventListener('click', () => openMoveDialog(image));
     card.addEventListener('pointerdown', event => startPointerDrag(event, card));
     // By where it landed: the press is captured by the card for dragging, so the click is the card's as well.
     const on = (element, event) => {

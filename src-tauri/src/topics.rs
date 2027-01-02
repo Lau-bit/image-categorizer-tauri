@@ -386,7 +386,27 @@ pub fn ask(
 
 /// Records one bucket's answer.
 #[allow(clippy::too_many_arguments)]
-pub fn record(
+/// Puts one bucket's answer into the file as it is on disk now. The panel and `icat` can both be naming buckets,
+/// each for minutes, and one that saved the file as it was when it began would drop what the other had added.
+#[allow(clippy::too_many_arguments)]
+pub fn keep(
+    root: &Path,
+    width_hours: u32,
+    bucket: &Bucket,
+    topics: Vec<String>,
+    notable: Vec<String>,
+    sampled: usize,
+    model: &str,
+    now_iso: &str,
+) -> Result<(), String> {
+    let _lock = crate::SidecarLock::acquire(root);
+    let mut file = load(root);
+    record(&mut file, width_hours, bucket, topics, notable, sampled, model, now_iso);
+    save(root, &file)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record(
     file: &mut TopicsFile,
     width_hours: u32,
     bucket: &Bucket,
@@ -497,6 +517,25 @@ mod tests {
         std::fs::write(topics_path(&dir), whole.replace("\"promptVersion\": 1", "\"promptVersion\": 0")).unwrap();
         let old = load(&dir);
         assert!(old.widths.is_empty() && old.unreadable.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn two_that_name_buckets_at_once_keep_each_others() {
+        let dir = std::env::temp_dir().join(format!("icat-topics-together-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::thread::scope(|threads| {
+            for who in ["panel", "icat"] {
+                let dir = &dir;
+                threads.spawn(move || {
+                    for n in 0..10 {
+                        keep(dir, 48, &bucket(&format!("{who}-{n}"), &["h"]), vec!["t".into()], vec![], 1, "m", "now").unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(load(&dir).widths["48h"].len(), 20);
         std::fs::remove_dir_all(&dir).ok();
     }
 

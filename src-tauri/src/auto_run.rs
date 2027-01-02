@@ -112,6 +112,8 @@ pub struct RunState {
     /// "Stopping…" instead of looking like the Stop button did nothing — a pass only notices a
     /// cancel between images, which for a vision pass is several seconds.
     pub cancel_requested: bool,
+    /// It was the working window closing that asked for it, before the descriptions had begun.
+    pub window_closed: bool,
     /// Set by the supervisor when the run stops itself at the time limit rather than being
     /// cancelled, so the summary can tell the two apart.
     pub hit_time_limit: bool,

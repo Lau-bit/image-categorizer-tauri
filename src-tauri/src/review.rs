@@ -57,10 +57,8 @@ pub struct ReviewImage {
     pub hash: String,
     /// Relative path inside the library, when the description index still knows it.
     pub path: String,
-    /// The location line this image's country came from.
-    pub raw: String,
-    /// The video it came from, for a propagated tag.
-    pub via: String,
+    /// The title its country came from.
+    pub video: String,
     pub kind: String,
 }
 
@@ -72,7 +70,7 @@ pub struct ReviewFix {
     /// Human-readable summary of the write, shown next to the checkbox.
     pub label: String,
     pub exclude_hashes: Vec<String>,
-    /// Location strings to map to `null` in the gazetteer — rejected as non-geographic.
+    /// Titles to map to `null` in the gazetteer: no place.
     pub reject_locations: Vec<String>,
     /// Video titles to add to the fiction denylist.
     pub fiction_titles: Vec<String>,
@@ -143,8 +141,11 @@ pub struct ReviewInput<'a> {
     /// hash -> scene kind (own + inherited), exactly what set building filtered against.
     pub kinds: &'a BTreeMap<String, String>,
     pub allowed_kinds: &'a [String],
-    /// Chunk-plan group titles, indexed the same way `GeoRecord::source_group` is.
+    /// Titles of the chunk plan's groups, as the plan is now.
     pub group_titles: &'a [String],
+    /// hash -> its group in that plan. Not `GeoRecord::source_group`: that is a number from the plan the records
+    /// were derived with, and every rebuild numbers the groups anew.
+    pub plan_groups: &'a HashMap<String, usize>,
     /// hash -> description prose, for set members only.
     pub descriptions: &'a HashMap<String, String>,
     /// hash -> relative path, for showing the user which file a finding is about.
@@ -164,10 +165,7 @@ fn review_image(
     ReviewImage {
         hash: hash.to_string(),
         path: input.paths.get(hash).cloned().unwrap_or_default(),
-        raw: record.map(|record| record.raw.clone()).unwrap_or_default(),
-        via: record
-            .and_then(|record| record.via.clone())
-            .unwrap_or_default(),
+        video: record.map(|record| record.title.clone()).unwrap_or_default(),
         kind: input.kinds.get(hash).cloned().unwrap_or_default(),
     }
 }
@@ -176,14 +174,17 @@ fn review_image(
 pub fn review(input: &ReviewInput<'_>, now: String) -> SetReview {
     let mut findings: Vec<ReviewFinding> = Vec::new();
 
-    // Records store the plan group a frame came from, and on sets built before source merging that
-    // is a *title reading*, not a video. Re-deriving the canonical map here rather than trusting the
-    // stored index is what lets the review find duplicate videos in old sets at all.
+    // A plan group is a *title reading*, not a video, and OCR reads one title many ways. The canonical map is
+    // what makes the readings of one video one source.
     let titles: Vec<&str> = input.group_titles.iter().map(String::as_str).collect();
     let canonical = geo::canonical_groups(&titles);
     let video_of = |hash: &str| -> String {
+        if let Some(&index) = input.plan_groups.get(hash) {
+            return format!("v{}", canonical.get(index).copied().unwrap_or(index));
+        }
+        // No longer in the plan. The stored numbers still compare with each other, and with nothing else.
         match input.geo.images.get(hash).and_then(|record| record.source_group) {
-            Some(index) => format!("v{}", canonical.get(index).copied().unwrap_or(index)),
+            Some(index) => format!("derived{index}"),
             None => format!("s{hash}"),
         }
     };
@@ -216,7 +217,6 @@ pub fn review(input: &ReviewInput<'_>, now: String) -> SetReview {
         }
 
         findings.extend(duplicate_video_finding(set, input, &video_of));
-        findings.extend(registry_port_finding(set, input));
         findings.extend(not_a_place_findings(set, input));
         findings.extend(short_set_finding(set, input));
     }
@@ -267,6 +267,10 @@ fn duplicate_video_finding(
         by_video.entry(video_of(hash)).or_default().push(hash.clone());
     }
     let distinct_videos = by_video.len();
+    // A country with few videos has several frames of each, says so, and is marked limited.
+    if distinct_videos >= set.sources {
+        return Vec::new();
+    }
     let duplicates: Vec<(String, Vec<String>)> = by_video
         .into_iter()
         .filter(|(_video, hashes)| hashes.len() > 1)
@@ -313,76 +317,6 @@ fn duplicate_video_finding(
             label: format!("Exclude {}", plural(redundant.len(), "repeat frame", "repeat frames")),
             exclude_hashes: redundant,
             reject_locations: Vec::new(),
-            fiction_titles: Vec::new(),
-        }),
-    }]
-}
-
-/// Members whose country came off a ship's stern rather than out of the scenery.
-fn registry_port_finding(set: &GeoSet, input: &ReviewInput<'_>) -> Vec<ReviewFinding> {
-    let mut hits: Vec<String> = Vec::new();
-    let mut excludable: Vec<String> = Vec::new();
-    let mut locations: BTreeSet<String> = BTreeSet::new();
-    for hash in &set.members {
-        let Some(record) = input.geo.images.get(hash) else {
-            continue;
-        };
-        let Some(description) = input.descriptions.get(hash) else {
-            continue;
-        };
-        if !geo::is_registry_port_reading(description, &record.raw) {
-            continue;
-        }
-        hits.push(hash.clone());
-        locations.insert(record.raw.to_lowercase());
-        // A frame whose video ALSO resolved to a real country is a good image with one bad tag —
-        // a ship registered in Panama filmed on a Vietnamese river belongs in Vietnam. Rejecting
-        // the string drops the wrong country on the next derive; excluding the image would throw
-        // away the right one too.
-        if record.countries.len() == 1 {
-            excludable.push(hash.clone());
-        }
-    }
-    if hits.is_empty() {
-        return Vec::new();
-    }
-    let images: Vec<ReviewImage> = hits.iter().map(|hash| review_image(hash, input)).collect();
-    let label = if excludable.is_empty() {
-        format!(
-            "Reject {} — the images belong to their other country",
-            plural(locations.len(), "location string", "location strings")
-        )
-    } else {
-        format!(
-            "Exclude {} and reject the location string",
-            plural(excludable.len(), "member", "members")
-        )
-    };
-    vec![ReviewFinding {
-        id: format!("registry-port:{}", set.id),
-        kind: "registry-port".to_string(),
-        severity: "high".to_string(),
-        country: set.country.clone(),
-        set_id: set.id.clone(),
-        set_title: set.title.clone(),
-        title: format!(
-            "{} tagged from a ship's port of registry",
-            plural(hits.len(), "member", "members")
-        ),
-        detail: format!(
-            "The location line is the flag painted on a vessel ({}), not where the footage was \
-             shot — a container ship registered in {} filmed anywhere in the world reads as {}. \
-             Re-deriving removes these automatically; the fix here also rejects the location \
-             string outright so nothing else can pick it up.",
-            locations.iter().cloned().collect::<Vec<_>>().join(", "),
-            set.country,
-            set.country
-        ),
-        images,
-        fix: Some(ReviewFix {
-            label,
-            exclude_hashes: excludable,
-            reject_locations: locations.into_iter().collect(),
             fiction_titles: Vec::new(),
         }),
     }]
@@ -536,7 +470,7 @@ fn single_video_country_findings(
         let titles: BTreeSet<String> = hashes
             .iter()
             .filter_map(|hash| input.geo.images.get(hash))
-            .filter_map(|record| record.via.clone())
+            .map(|record| record.title.clone())
             .collect();
         let images = hashes.iter().take(8).map(|hash| review_image(hash, input)).collect();
         findings.push(ReviewFinding {
@@ -614,10 +548,7 @@ pub fn apply(
             );
             applied.excluded += 1;
         }
-        let json = serde_json::to_string_pretty(&excluded)
-            .map_err(|error| format!("Failed to serialize the exclusion list: {error}"))?;
-        std::fs::write(geo::excluded_path(root), json)
-            .map_err(|error| format!("Failed to save the exclusion list: {error}"))?;
+        geo::save_excluded(root, &excluded)?;
     }
 
     if !request.reject_locations.is_empty() || !request.fiction_titles.is_empty() {
@@ -655,15 +586,13 @@ mod tests {
     use super::*;
     use crate::geo::{GeoRecord, GeoSetsFile, GeoStats};
 
-    fn record(country: &str, raw: &str, group: Option<usize>) -> GeoRecord {
-        GeoRecord {
-            countries: vec![country.to_string()],
-            raw: raw.to_string(),
-            source: "own".into(),
-            via: Some("A video".into()),
-            source_group: group,
-            confidence: "high".into(),
-        }
+    fn record(country: &str, title: &str, group: Option<usize>) -> GeoRecord {
+        GeoRecord { countries: vec![country.to_string()], title: title.to_string(), source_group: group }
+    }
+
+    /// The plan as it was when the records were derived.
+    fn plan_of(geo: &GeoFile) -> HashMap<String, usize> {
+        geo.images.iter().filter_map(|(hash, record)| Some((hash.clone(), record.source_group?))).collect()
     }
 
     fn geo_file(images: BTreeMap<String, GeoRecord>) -> GeoFile {
@@ -727,6 +656,7 @@ mod tests {
             kinds: &kinds,
             allowed_kinds: &allowed,
             group_titles: &group_titles,
+            plan_groups: &plan_of(&geo),
             descriptions: &descriptions,
             paths: &paths,
         };
@@ -740,11 +670,60 @@ mod tests {
         assert_eq!(finding.fix.as_ref().unwrap().exclude_hashes, vec!["h1".to_string()]);
     }
 
+    /// The records say 0, 1 and 0; the plan has been rebuilt since and numbers its groups by size again.
+    #[test]
+    fn repeat_frames_go_by_the_plan_as_it_is_now() {
+        let mut images = BTreeMap::new();
+        images.insert("h0".to_string(), record("Japan", "Kyoto", Some(0)));
+        images.insert("h1".to_string(), record("Japan", "Kyoto", Some(1)));
+        images.insert("h2".to_string(), record("Japan", "Osaka", Some(0)));
+        images.insert("h3".to_string(), record("Japan", "Nara", Some(0)));
+        let geo = geo_file(images);
+        let members = ["h0", "h1", "h2", "h3"].map(String::from).to_vec();
+        let sets = GeoSetsFile { version: 1, generated_at: "now".into(), target_size: 4, sets: vec![set("s1", "Japan", members, 4)] };
+        let group_titles =
+            vec!["Driving across Osaka bay bridge at sunset".to_string(), "Walking through Kyoto at night in the rain".to_string()];
+        // h3 has left the plan, so nothing says it is a repeat of anything.
+        let plan_groups = HashMap::from([("h0".to_string(), 1), ("h1".to_string(), 1), ("h2".to_string(), 0)]);
+        let kinds = geo.images.keys().map(|hash| (hash.clone(), "outdoor".to_string())).collect();
+        let review = review(
+            &ReviewInput {
+                geo: &geo,
+                sets: &sets,
+                kinds: &kinds,
+                allowed_kinds: &["outdoor".to_string()],
+                group_titles: &group_titles,
+                plan_groups: &plan_groups,
+                descriptions: &HashMap::new(),
+                paths: &HashMap::new(),
+            },
+            "now".into(),
+        );
+        let repeats: Vec<_> = review.findings.iter().filter(|finding| finding.kind == "duplicate-video").collect();
+        assert_eq!(repeats.len(), 1);
+        assert_eq!(repeats[0].fix.as_ref().unwrap().exclude_hashes, ["h1"]);
+    }
+
+    #[test]
+    fn nothing_is_applied_over_a_file_that_cannot_be_read() {
+        let dir = std::env::temp_dir().join(format!("icat-review-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (list, table) = ("{ \"excluded\": { \"h9\": {}, } }", "{ \"overrides\": { \"panama\": \"Panama\", } }");
+        std::fs::write(geo::excluded_path(&dir), list).unwrap();
+        std::fs::write(geo::gazetteer_path(&dir), table).unwrap();
+        let exclude = ReviewApply { exclude_hashes: vec!["h0".into()], ..Default::default() };
+        let reject = ReviewApply { reject_locations: vec!["monrovia".into()], ..Default::default() };
+        assert!(apply(&dir, &exclude, "now").unwrap_err().starts_with("Nothing was saved"));
+        assert!(apply(&dir, &reject, "now").unwrap_err().starts_with("Nothing was saved"));
+        assert_eq!(std::fs::read_to_string(geo::excluded_path(&dir)).unwrap(), list);
+        assert_eq!(std::fs::read_to_string(geo::gazetteer_path(&dir)).unwrap(), table);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_set_that_is_all_one_video_reviews_instead_of_panicking() {
-        // The Liberia shape: sixteen frames, one video, `sources: 1`. Reporting "1 video, 15
-        // repeats" used to compute `sources - redundant` in usize and abort the whole app on the
-        // underflow — an arithmetic overflow in a report is still a crash.
+        // Sixteen frames, one video. Reporting "15 repeats" of two used to compute `sources - redundant` in
+        // usize and abort the whole app on the underflow — an arithmetic overflow in a report is still a crash.
         let mut images = BTreeMap::new();
         let members: Vec<String> = (0..16)
             .map(|index| {
@@ -758,8 +737,9 @@ mod tests {
             version: 1,
             generated_at: "now".into(),
             target_size: 16,
-            sets: vec![set("s1", "Liberia", members, 1)],
+            sets: vec![set("s1", "Liberia", members, 2)],
         };
+        let honest = GeoSetsFile { sets: vec![GeoSet { sources: 1, ..sets.sets[0].clone() }], ..sets.clone() };
         let kinds = BTreeMap::new();
         let allowed = vec!["outdoor".to_string()];
         let group_titles = vec!["Extreme Shipspotting in a tight river bend".to_string()];
@@ -771,6 +751,7 @@ mod tests {
             kinds: &kinds,
             allowed_kinds: &allowed,
             group_titles: &group_titles,
+            plan_groups: &plan_of(&geo),
             descriptions: &descriptions,
             paths: &paths,
         };
@@ -781,49 +762,8 @@ mod tests {
             .find(|finding| finding.kind == "duplicate-video")
             .expect("fifteen of the sixteen slots are repeats");
         assert_eq!(finding.fix.as_ref().unwrap().exclude_hashes.len(), 15);
-    }
-
-    #[test]
-    fn a_ship_registry_tag_is_reported_with_the_string_to_reject() {
-        let mut images = BTreeMap::new();
-        images.insert("h0".to_string(), record("Liberia", "Monrovia", Some(0)));
-        let geo = geo_file(images);
-        let sets = GeoSetsFile {
-            version: 1,
-            generated_at: "now".into(),
-            target_size: 1,
-            sets: vec![set("s1", "Liberia", vec!["h0".into()], 1)],
-        };
-        let mut descriptions = HashMap::new();
-        descriptions.insert(
-            "h0".to_string(),
-            "A container ship heels hard into a tight river bend.".to_string(),
-        );
-        let mut kinds = BTreeMap::new();
-        kinds.insert("h0".to_string(), "outdoor".to_string());
-        let allowed = vec!["outdoor".to_string()];
-        let group_titles = vec!["Extreme Shipspotting".to_string()];
-        let paths = HashMap::new();
-        let input = ReviewInput {
-            geo: &geo,
-            sets: &sets,
-            kinds: &kinds,
-            allowed_kinds: &allowed,
-            group_titles: &group_titles,
-            descriptions: &descriptions,
-            paths: &paths,
-        };
-        let review = review(&input, "now".into());
-        let finding = review
-            .findings
-            .iter()
-            .find(|finding| finding.kind == "registry-port")
-            .expect("a bare port of registry over a ship is not a location");
-        let fix = finding.fix.as_ref().unwrap();
-        assert_eq!(fix.exclude_hashes, vec!["h0".to_string()]);
-        assert_eq!(fix.reject_locations, vec!["monrovia".to_string()]);
-        // The same country also trips the one-video rule, which is the other half of the story.
-        assert!(review.findings.iter().any(|f| f.kind == "single-video-country"));
+        let review = super::review(&ReviewInput { sets: &honest, ..input }, "now".into());
+        assert!(review.findings.iter().all(|finding| finding.kind != "duplicate-video"), "a set that says it is one video is right");
     }
 
     #[test]

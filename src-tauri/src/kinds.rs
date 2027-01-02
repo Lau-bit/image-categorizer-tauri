@@ -26,17 +26,19 @@ pub const KIND_SCHEMA_VERSION: u32 = 1;
 /// v2 added the reposted-clip and person-in-front-of-a-street rules — see `CLASSIFY_PROMPT`.
 /// Bumping this makes the next run clear every stored label and reclassify, which is the point: a
 /// library labelled half by one prompt and half by another cannot be reasoned about.
+///
+/// Still 2 after the first rule was added (2026-12-30): the labels mean what they meant. It is there for the
+/// descriptions written since 2026-12-22, which open with "a screenshot of a YouTube video" where the older ones went
+/// straight to the scene, and had streets labelled screen.
 pub const KIND_PROMPT_VERSION: u32 = 2;
 
 /// How many descriptions go into one request. Each is a few hundred characters, so twenty is a
 /// comfortable prompt while cutting the request count by 20x versus one-at-a-time.
 pub const DEFAULT_BATCH_SIZE: usize = 20;
 
-/// Token ceiling per batch. The *answer* is tiny — one `"12: outdoor"` line per item — but the
-/// local models here are reasoning models that spend hundreds to thousands of tokens in a separate
-/// `reasoning_content` channel before writing anything. Budgeted at 600 the whole reply came back
-/// empty with `finish_reason: length`, which is the same trap `vision.rs` documents. A ceiling only
-/// caps runaway generations, so being generous costs nothing on the normal path.
+/// Token ceiling per batch. The *answer* is tiny — one `"12: outdoor"` line per item, 91 tokens for twenty — and
+/// `vision::chat_text` asks for no thinking before it. A model that does so all the same needs room: budgeted at 600
+/// the whole reply came back empty. A ceiling only caps runaway generations, so being generous costs nothing.
 pub const MAX_COMPLETION_TOKENS: u32 = 6000;
 
 pub const KIND_OUTDOOR: &str = "outdoor";
@@ -91,6 +93,9 @@ chart, a table, a game, a logo, or text and graphics, rather than a photographed
 other = anything else, or too unclear to tell.
 
 Rules:
+- Every description is of a screenshot, and most say so. Look past that: a frame of a video is \
+labelled by what the video shows, however the description begins (\"a screenshot of a YouTube video \
+showing...\"). It is screen only when the interface, text or graphics are what fills the picture.
 - Judge the SCENE THAT IS DESCRIBED, never the video title. A description whose title names a \
 country but whose scene is a shop interior is indoor, not outdoor.
 - A photographed outdoor place stays outdoor even when a person is in it, as long as the place is \

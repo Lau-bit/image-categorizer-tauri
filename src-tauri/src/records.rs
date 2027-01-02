@@ -28,10 +28,13 @@ use serde::{Deserialize, Serialize};
 
 pub const DB_FILE_NAME: &str = ".image-categorizer-records.db";
 /// Bump together with `record_prompt.txt` or `record_schema.json`; stored on every record.
-pub const PROMPT_VERSION: u32 = 2;
+pub const PROMPT_VERSION: u32 = 3;
 pub const MAX_COMPLETION_TOKENS: u32 = 1500;
 
-/// Exactly the wording and format that passed the 915-image test of 2026-12-22.
+/// The wording and format that passed the 915-image test of 2026-12-22. Since version 3 (2026-12-30) `location` is
+/// only a place that is written on the screen: on 50 images that gave 13 places where there were 6 and none made
+/// up, while "the place it shows" was answered with guesses. The ratings it gave 48 others differ from version 2's
+/// no more than version 2's do from one run to the next.
 pub fn prompt() -> String {
     include_str!("record_prompt.txt").replace("\r\n", "\n")
 }
@@ -509,6 +512,22 @@ pub fn described(root: &Path) -> Vec<(String, u32)> {
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
+}
+
+/// Which model wrote a record, under which version of the prompt, and when.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Origin {
+    pub model: String,
+    pub prompt_version: u32,
+    pub analyzed_at: String,
+}
+
+pub fn origin(root: &Path, hash: &str) -> Option<Origin> {
+    open_to_read(root)?
+        .query_row("SELECT model, prompt_version, analyzed_at FROM records WHERE hash = ?1 AND status = 'ok'", [hash], |row| {
+            Ok(Origin { model: row.get(0)?, prompt_version: row.get(1)?, analyzed_at: row.get(2)? })
+        })
+        .ok()
 }
 
 /// When each good record was written — enough to tell whether anything made from it is out of date.
